@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local runtime configs & secrets (API keys)
+config.json
+*.local.json
+.env
+.env.*
+
+# Logs & temporary files
+/logs/
+*.log
+*.tmp
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

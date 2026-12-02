@@ -1,0 +1,193 @@
+import { Theme } from "theme.slint";
+
+export struct SubtitleItem {
+    speaker-id: string,
+    speaker-color: color,
+    source-lang: string,
+    original-text: string,
+    translated-text: string,
+    is-final: bool,
+}
+
+export component TranslateHud inherits Window {
+    width: 960px;
+    height: 540px;
+    background: transparent;
+    default-font-family: "Microsoft YaHei UI";
+
+    in property <string> status-text: "监听中";
+    in property <int> status-level: 0; // 0=idle, 1=ok, 2=warn, 3=err
+    in property <bool> show-original: true;
+    in property <bool> locked: false;
+    in property <bool> resize-highlight: false;
+    in property <[SubtitleItem]> items: [];
+
+    callback close-clicked;
+    callback toggle-lock;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-panel;
+        background: Theme.panel-bg;
+        border-width: root.resize-highlight ? 2.5px : 1.5px;
+        border-color: root.resize-highlight ? Theme.border-active : Theme.border-color;
+        clip: true;
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            // Minimal top bar
+            Rectangle {
+                height: 40px;
+                border-radius: 10px;
+                background: Theme.header-bg;
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+
+                        Rectangle {
+                            width: 11px;
+                            height: 11px;
+                            border-radius: 6px;
+                            y: (parent.height - self.height) / 2;
+                            background: root.status-level == 1 ? Theme.status-ok
+                                : root.status-level == 2 ? Theme.status-warn
+                                : root.status-level == 3 ? Theme.status-err
+                                : Theme.status-idle;
+                        }
+
+                        Text {
+                            text: "Translate · " + root.status-text;
+                            color: Theme.text-primary;
+                            font-size: 17px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        Rectangle {
+                            width: 64px;
+                            height: 28px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: lock-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                            lock-touch := TouchArea {
+                                clicked => { root.toggle-lock(); }
+                            }
+                            Text {
+                                text: root.locked ? "已锁" : "锁定";
+                                color: Theme.text-primary;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 64px;
+                            height: 28px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: close-touch.has-hover ? Theme.accent-danger-hover : Theme.accent-danger;
+                            close-touch := TouchArea {
+                                clicked => { root.close-clicked(); }
+                            }
+                            Text {
+                                text: "关闭";
+                                color: Theme.text-primary;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Subtitle list
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                if root.items.length == 0 : Text {
+                    text: "等待 VRChat 语音输入...";
+                    color: Theme.text-muted;
+                    font-size: 20px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    for item in root.items : Rectangle {
+                        border-radius: 10px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                Rectangle {
+                                    width: 44px;
+                                    height: 22px;
+                                    border-radius: Theme.radius-chip;
+                                    background: item.speaker-color;
+                                    Text {
+                                        text: item.speaker-id;
+                                        color: #0b1018;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Text {
+                                    text: item.source-lang;
+                                    color: Theme.text-muted;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Text {
+                                text: item.translated-text;
+                                color: item.is-final ? Theme.text-primary : Theme.text-secondary;
+                                font-size: 21px;
+                                wrap: word-wrap;
+                            }
+
+                            if root.show-original && item.original-text != "" : Text {
+                                text: item.original-text;
+                                color: Theme.text-secondary;
+                                font-size: 15px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

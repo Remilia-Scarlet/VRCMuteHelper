@@ -1,0 +1,84 @@
+# 02. OpenVR FFI 桥接、双独立键位与手柄交互设计
+
+## 1. Rust OpenVR 封装策略
+
+由于 OpenVR 官方在 Windows 上仅支持 MSVC ABI（不支持 MinGW，见 [openvr crates.io](https://crates.io/crates/openvr)），且社区高层 crate 对新版 `IVROverlay` / `IVRInput` 覆盖不全，项目采用 **薄安全封装层（`vrc-openvr`）** 策略：
+
+- 仅对本工具实际使用的接口做安全 Rust 封装：`IVRSystem`（头显与手柄位姿、退出事件）、`IVROverlay`（窗口与独立光标的创建/显隐/变换/透明度/`SetOverlayRaw` 像素提交/`ComputeOverlayIntersection` 射线求交）、`IVRApplications`（`.vrmanifest` 应用清单注册）和 `IVRInput`（Action Manifest 加载与左右手布尔/位姿读取）。
+- 所有 `unsafe` FFI 调用严格收敛在 `vrc-openvr::ffi` 内部模块，对外仅暴露安全结构体与 `Result<T, OpenVrError>`。
+
+## 2. 双 HUD 相对头显定位与独立光标 Overlay
+
+启动时以 `VRApplication_Overlay` 模式初始化 OpenVR，注册 `assets/openvr/vrcmutehelper.vrmanifest`（`IVRApplications::AddApplicationManifest`，确保 SteamVR 控制器绑定界面能正确保存自定义按键并支持随 SteamVR 自启），并创建三个默认隐藏的 Overlay：
+
+- `vrcmutehelper.speak`（Speak HUD）
+- `vrcmutehelper.translate`（Translate HUD）
+- `vrcmutehelper.cursor`（独立射线光标，共用）
+
+两块 HUD 均通过 `SetOverlayTransformTrackedDeviceRelative` 绑定到头显（`k_unTrackedDeviceIndex_Hmd = 0`）：
+
+- 使用 `glam` 数学库由配置的 `(offset_x, offset_y, offset_z)`（单位：米，头显正前方为 `-Z`）与 `(pitch_deg, yaw_deg)` 构造 `HmdMatrix34_t`。
+- 通过 `SetOverlayWidthInMeters` 控制物理宽度，由像素缓冲区宽高比决定高度；通过 `SetOverlayRaw` 提交 CPU 离屏渲染好的 RGBA 像素帧（配合脏标记，画面未变时不重复提交）。
+- **独立光标 Overlay（`vrcmutehelper.cursor`）**：程序启动时仅需通过 `SetOverlayRaw` 上传一次极小的 `32 × 32` 抗锯齿半透明圆点纹理，并通过 `SetOverlaySortOrder` 将其排序层级设高于两块 HUD。交互期间只需根据射线交点调用轻量 `SetOverlayTransformAbsolute`（48 字节矩阵）贴合到交点沿法线微偏 `1~2mm` 处，彻底避免手柄抖动触发 HUD 2MB 整帧重绘与上传。
+
+## 3. SteamVR Input 双独立键位（`actions.json`）
+
+遵循 [SteamVR Input](https://github.com/ValveSoftware/openvr/wiki/SteamVR-Input) 与 [OpenVR Action Manifest](https://github.com/ValveSoftware/openvr/wiki/Action-manifest) 规范，在 `assets/openvr/actions.json` 注册独立动作集 `/actions/main`，让用户在 SteamVR 控制器绑定界面中分别绑定两个窗口的开关与交互键：
+
+| Action 路径 | 类型 | 用途 |
+| :--- | :--- | :--- |
+| `/actions/main/in/ToggleSpeakWindow` | `boolean` | 独立开关 Speak 窗口（上升沿触发） |
+| `/actions/main/in/ToggleTranslateWindow` | `boolean` | 独立开关 Translate 窗口（上升沿触发） |
+| `/actions/main/in/UiClick` | `boolean` | 射线悬停按钮时触发点击 |
+| `/actions/main/in/UiDrag` | `boolean` | 射线命中拖拽区/边框时按住移动或拉边缩放 |
+| `/actions/main/in/PointerPose` | `pose` | 获取左右手柄射线起点与朝向 |
+
+### `actions.json` 结构规范
+
+```json
+{
+  "default_bindings": [
+    {
+      "controller_type": "oculus_touch",
+      "binding_url": "default_bindings_oculus_touch.json"
+    },
+    {
+      "controller_type": "knuckles",
+      "binding_url": "default_bindings_knuckles.json"
+    }
+  ],
+  "actions": [
+    { "name": "/actions/main/in/ToggleSpeakWindow", "type": "boolean" },
+    { "name": "/actions/main/in/ToggleTranslateWindow", "type": "boolean" },
+    { "name": "/actions/main/in/UiClick", "type": "boolean" },
+    { "name": "/actions/main/in/UiDrag", "type": "boolean" },
+    { "name": "/actions/main/in/PointerPose", "type": "pose" }
+  ],
+  "action_sets": [
+    { "name": "/actions/main", "usage": "single" }
+  ],
+  "localization": [
+    {
+      "language_tag": "zh_CN",
+      "/actions/main": "VRCMuteHelper",
+      "/actions/main/in/ToggleSpeakWindow": "开关 Speak 窗口",
+      "/actions/main/in/ToggleTranslateWindow": "开关 Translate 窗口",
+      "/actions/main/in/UiClick": "HUD 点击按钮",
+      "/actions/main/in/UiDrag": "HUD 拖拽移动/缩放",
+      "/actions/main/in/PointerPose": "手柄射线位姿"
+    }
+  ]
+}
+```
+
+## 4. 手柄射线交互与拖边缩放状态机
+
+当任一 HUD 可见时，交互循环按 ~60–90Hz 运行（两窗口均隐藏时降频至 ~20Hz 仅轮询开关按键）：
+
+1. **左右手射线求交**：初始化时获取左右手输入源句柄（`GetInputSourceHandle("/user/hand/left")` 与 `"/user/hand/right"`），每帧通过 `ulRestrictToDevice` 分别查询左右手的 `PointerPose`、`UiClick` 与 `UiDrag`，对可见 HUD Overlay 调用 `ComputeOverlayIntersection`，得到归一化坐标 `(u, v) ∈ [0, 1] × [0, 1]`、3D 交点 `vPoint`、法线 `vNormal` 与距离 `d`（双窗口或双手同时命中时优先取正在操作或距离更近者）。
+2. **坐标映射与光标定位**：将 `(u, v)` 转换为 Slint 逻辑像素坐标 `(x = u * logical_w, y = (1.0 - v) * logical_h)`，同时判断落点是否位于边框缩放热区（外沿 6% 宽度）或顶部拖拽条；命中任意 HUD 时用 `vPoint + vNormal * 0.002` 更新 `vrcmutehelper.cursor` 的绝对位姿并显示，未命中时隐藏光标 Overlay。
+3. **三态交互**：
+   - **`Hover / Click`（交由 Slint 控件处理）**：当不在拖拽中时，把 `(x, y)` 与对应手柄的 `UiClick` 边沿事件注入 Slint 的 `MinimalSoftwareWindow`，驱动按钮悬停高亮与点击回调（仅当按钮状态或文本真正变化时才会触发 HUD 重绘）。
+   - **`Moving`（拖移窗口）**：命中拖拽区并按住 `UiDrag` 时，保持窗口到头显的距离 `R`，将手柄射线在距离 `R` 处的世界坐标乘以头显位姿逆矩阵 `Hmd^-1`，实时更新 `(offset_x, offset_y, offset_z)` 并微调朝向头显中心。
+   - **`Resizing`（拉边/拉角缩放）**：命中边框/角点热区并按住 `UiDrag` 时，按落点相对中心增量更新 `width_meters`（钳制 `0.15m ~ 0.90m`）与宽高比（钳制 `1.0 ~ 3.5`）。
+4. **防抖持久化**：松开 `UiDrag` 时发出 `TransformCommitted` 事件，通知配置服务防抖写回 `config.json`。

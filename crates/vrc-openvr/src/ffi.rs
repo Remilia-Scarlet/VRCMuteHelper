@@ -1,0 +1,347 @@
+//! Minimal, strictly isolated OpenVR 2.x C-ABI (`FnTable`) dynamic bindings.
+//!
+//! All `unsafe` FFI calls are confined to this module. Function pointer table
+//! layouts match Valve's `openvr_capi.h` (`IVRSystem_026`, `IVRApplications_008`,
+//! `IVROverlay_028`, `IVRInput_011`).
+
+#![allow(non_camel_case_types, non_snake_case, dead_code)]
+
+use std::ffi::{c_char, c_void, CString};
+use std::path::{Path, PathBuf};
+
+use libloading::{Library, Symbol};
+
+use crate::math::Matrix34;
+use crate::OpenVrError;
+
+pub const VR_APPLICATION_OVERLAY: i32 = 2;
+pub const TRACKING_UNIVERSE_STANDING: i32 = 1;
+pub const TRACKED_DEVICE_INDEX_HMD: u32 = 0;
+pub const VR_EVENT_QUIT: u32 = 700;
+/// `k_nActionSetOverlayGlobalPriorityMin` from `openvr_capi.h` — required for an Overlay
+/// app to receive button/trigger input while a Scene app (VRChat) is running in foreground.
+pub const OVERLAY_GLOBAL_PRIORITY: i32 = 16_777_216;
+
+pub const FNTABLE_IVRSYSTEM: &[u8] = b"FnTable:IVRSystem_026\0";
+pub const FNTABLE_IVRAPPLICATIONS: &[u8] = b"FnTable:IVRApplications_008\0";
+pub const FNTABLE_IVROVERLAY: &[u8] = b"FnTable:IVROverlay_028\0";
+pub const FNTABLE_IVRINPUT: &[u8] = b"FnTable:IVRInput_011\0";
+
+pub type VROverlayHandle_t = u64;
+pub type VRActionSetHandle_t = u64;
+pub type VRActionHandle_t = u64;
+pub type VRInputValueHandle_t = u64;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HmdVector3_t {
+    pub v: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HmdVector2_t {
+    pub v: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TrackedDevicePose_t {
+    pub mDeviceToAbsoluteTracking: Matrix34,
+    pub vVelocity: HmdVector3_t,
+    pub vAngularVelocity: HmdVector3_t,
+    pub eTrackingResult: i32,
+    pub bPoseIsValid: bool,
+    pub bDeviceIsConnected: bool,
+}
+
+impl Default for TrackedDevicePose_t {
+    fn default() -> Self {
+        Self {
+            mDeviceToAbsoluteTracking: Matrix34 {
+                m: [[0.0; 4]; 3],
+            },
+            vVelocity: HmdVector3_t::default(),
+            vAngularVelocity: HmdVector3_t::default(),
+            eTrackingResult: 0,
+            bPoseIsValid: false,
+            bDeviceIsConnected: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VROverlayIntersectionParams_t {
+    pub vSource: HmdVector3_t,
+    pub vDirection: HmdVector3_t,
+    pub eOrigin: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VROverlayIntersectionResults_t {
+    pub vPoint: HmdVector3_t,
+    pub vNormal: HmdVector3_t,
+    pub vUVs: HmdVector2_t,
+    pub fDistance: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VRActiveActionSet_t {
+    pub ulActionSet: VRActionSetHandle_t,
+    pub ulRestrictedToDevice: VRInputValueHandle_t,
+    pub ulSecondaryActionSet: VRActionSetHandle_t,
+    pub unPadding: u32,
+    pub nPriority: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputDigitalActionData_t {
+    pub bActive: bool,
+    pub activeOrigin: VRInputValueHandle_t,
+    pub bState: bool,
+    pub bChanged: bool,
+    pub fUpdateTime: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputPoseActionData_t {
+    pub bActive: bool,
+    pub activeOrigin: VRInputValueHandle_t,
+    pub pose: TrackedDevicePose_t,
+}
+
+/// Oversized POD buffer for `VREvent_t` (OpenVR checks `uncbVREvent` and writes `eventType` first).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VREvent_t {
+    pub eventType: u32,
+    pub trackedDeviceIndex: u32,
+    pub eventAgeSeconds: f32,
+    pub data: [u64; 8],
+}
+
+impl Default for VREvent_t {
+    fn default() -> Self {
+        Self {
+            eventType: 0,
+            trackedDeviceIndex: 0,
+            eventAgeSeconds: 0.0,
+            data: [0; 8],
+        }
+    }
+}
+
+#[repr(C)]
+pub struct VR_IVRSystem_FnTable {
+    _pad0: [*const c_void; 12],
+    pub GetDeviceToAbsoluteTrackingPose:
+        extern "system" fn(i32, f32, *mut TrackedDevicePose_t, u32),
+    _pad1: [*const c_void; 17],
+    pub PollNextEvent: extern "system" fn(*mut VREvent_t, u32) -> bool,
+    _pad2: [*const c_void; 16],
+    pub AcknowledgeQuit_Exiting: extern "system" fn(),
+}
+
+#[repr(C)]
+pub struct VR_IVRApplications_FnTable {
+    pub AddApplicationManifest: extern "system" fn(*const c_char, bool) -> i32,
+}
+
+#[repr(C)]
+pub struct VR_IVROverlay_FnTable {
+    _slot0_find_overlay: *const c_void,
+    pub CreateOverlay:
+        extern "system" fn(*const c_char, *const c_char, *mut VROverlayHandle_t) -> i32,
+    _slot2_create_subview: *const c_void,
+    pub DestroyOverlay: extern "system" fn(VROverlayHandle_t) -> i32,
+    _pad_4_to_15: [*const c_void; 12],
+    pub SetOverlayAlpha: extern "system" fn(VROverlayHandle_t, f32) -> i32,
+    _pad_17_to_19: [*const c_void; 3],
+    pub SetOverlaySortOrder: extern "system" fn(VROverlayHandle_t, u32) -> i32,
+    _slot21_get_sort_order: *const c_void,
+    pub SetOverlayWidthInMeters: extern "system" fn(VROverlayHandle_t, f32) -> i32,
+    _pad_23_to_32: [*const c_void; 10],
+    pub SetOverlayTransformAbsolute:
+        extern "system" fn(VROverlayHandle_t, i32, *const Matrix34) -> i32,
+    _slot34_get_abs: *const c_void,
+    pub SetOverlayTransformTrackedDeviceRelative:
+        extern "system" fn(VROverlayHandle_t, u32, *const Matrix34) -> i32,
+    _pad_36_to_42: [*const c_void; 7],
+    pub ShowOverlay: extern "system" fn(VROverlayHandle_t) -> i32,
+    pub HideOverlay: extern "system" fn(VROverlayHandle_t) -> i32,
+    pub IsOverlayVisible: extern "system" fn(VROverlayHandle_t) -> bool,
+    _pad_46_to_52: [*const c_void; 7],
+    pub ComputeOverlayIntersection: extern "system" fn(
+        VROverlayHandle_t,
+        *const VROverlayIntersectionParams_t,
+        *mut VROverlayIntersectionResults_t,
+    ) -> bool,
+    _pad_54_to_61: [*const c_void; 8],
+    pub SetOverlayRaw:
+        extern "system" fn(VROverlayHandle_t, *const c_void, u32, u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct VR_IVRInput_FnTable {
+    pub SetActionManifestPath: extern "system" fn(*const c_char) -> i32,
+    pub GetActionSetHandle: extern "system" fn(*const c_char, *mut VRActionSetHandle_t) -> i32,
+    pub GetActionHandle: extern "system" fn(*const c_char, *mut VRActionHandle_t) -> i32,
+    pub GetInputSourceHandle: extern "system" fn(*const c_char, *mut VRInputValueHandle_t) -> i32,
+    pub UpdateActionState: extern "system" fn(*mut VRActiveActionSet_t, u32, u32) -> i32,
+    pub GetDigitalActionData: extern "system" fn(
+        VRActionHandle_t,
+        *mut InputDigitalActionData_t,
+        u32,
+        VRInputValueHandle_t,
+    ) -> i32,
+    _slot6_analog: *const c_void,
+    _slot7_pose_rel: *const c_void,
+    pub GetPoseActionDataForNextFrame: extern "system" fn(
+        VRActionHandle_t,
+        i32,
+        *mut InputPoseActionData_t,
+        u32,
+        VRInputValueHandle_t,
+    ) -> i32,
+}
+
+type VrInitInternalFn = unsafe extern "C" fn(*mut i32, i32) -> u32;
+type VrShutdownInternalFn = unsafe extern "C" fn();
+type VrGetGenericInterfaceFn = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
+
+pub struct OpenVrApi {
+    _lib: Library,
+    shutdown_fn: VrShutdownInternalFn,
+    pub system: *const VR_IVRSystem_FnTable,
+    pub applications: *const VR_IVRApplications_FnTable,
+    pub overlay: *const VR_IVROverlay_FnTable,
+    pub input: *const VR_IVRInput_FnTable,
+}
+
+impl OpenVrApi {
+    /// Dynamically load `openvr_api.dll` and initialize an `VRApplication_Overlay` session.
+    pub fn init() -> Result<Self, OpenVrError> {
+        let lib = load_openvr_dll()?;
+
+        unsafe {
+            let init_fn: Symbol<VrInitInternalFn> = lib
+                .get(b"VR_InitInternal\0")
+                .map_err(|e| OpenVrError::InitFailed(format!("missing VR_InitInternal: {e}")))?;
+            let shutdown_fn: VrShutdownInternalFn = *lib
+                .get::<VrShutdownInternalFn>(b"VR_ShutdownInternal\0")
+                .map_err(|e| {
+                    OpenVrError::InitFailed(format!("missing VR_ShutdownInternal: {e}"))
+                })?;
+            let get_iface: Symbol<VrGetGenericInterfaceFn> = lib
+                .get(b"VR_GetGenericInterface\0")
+                .map_err(|e| {
+                    OpenVrError::InitFailed(format!("missing VR_GetGenericInterface: {e}"))
+                })?;
+
+            let mut err: i32 = 0;
+            init_fn(&mut err, VR_APPLICATION_OVERLAY);
+            if err != 0 {
+                return Err(if err == 108 || err == 110 || err == 126 {
+                    OpenVrError::NotRunning
+                } else {
+                    OpenVrError::InitFailed(format!("VR_InitInternal returned EVRInitError({err})"))
+                });
+            }
+
+            let system = query_fntable::<VR_IVRSystem_FnTable>(&get_iface, FNTABLE_IVRSYSTEM)?;
+            let applications =
+                query_fntable::<VR_IVRApplications_FnTable>(&get_iface, FNTABLE_IVRAPPLICATIONS)?;
+            let overlay = query_fntable::<VR_IVROverlay_FnTable>(&get_iface, FNTABLE_IVROVERLAY)?;
+            let input = query_fntable::<VR_IVRInput_FnTable>(&get_iface, FNTABLE_IVRINPUT)?;
+
+            Ok(Self {
+                _lib: lib,
+                shutdown_fn,
+                system,
+                applications,
+                overlay,
+                input,
+            })
+        }
+    }
+}
+
+impl Drop for OpenVrApi {
+    fn drop(&mut self) {
+        unsafe {
+            (self.shutdown_fn)();
+        }
+    }
+}
+
+unsafe fn query_fntable<T>(
+    get_iface: &Symbol<VrGetGenericInterfaceFn>,
+    name: &[u8],
+) -> Result<*const T, OpenVrError> {
+    let mut err: i32 = 0;
+    let ptr = get_iface(name.as_ptr().cast::<c_char>(), &mut err);
+    if err != 0 || ptr.is_null() {
+        let label = String::from_utf8_lossy(name);
+        return Err(OpenVrError::InitFailed(format!(
+            "VR_GetGenericInterface({label}) failed with EVRInitError({err})"
+        )));
+    }
+    Ok(ptr.cast::<T>())
+}
+
+/// Candidate paths for `openvr_api.dll` on Windows.
+fn candidate_dll_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("openvr_api.dll"));
+            paths.push(dir.join("assets").join("openvr").join("openvr_api.dll"));
+        }
+    }
+
+    paths.push(PathBuf::from("assets/openvr/openvr_api.dll"));
+
+    // Read SteamVR runtime path from %LOCALAPPDATA%\openvr\openvrpaths.vrpath if present.
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let vrpath = Path::new(&local_app_data)
+            .join("openvr")
+            .join("openvrpaths.vrpath");
+        if let Ok(raw) = std::fs::read_to_string(&vrpath) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(runtimes) = json.get("runtime").and_then(|v| v.as_array()) {
+                    for rt in runtimes.iter().filter_map(|v| v.as_str()) {
+                        paths.push(Path::new(rt).join("bin").join("win64").join("openvr_api.dll"));
+                    }
+                }
+            }
+        }
+    }
+
+    paths.push(PathBuf::from("openvr_api.dll"));
+    paths
+}
+
+fn load_openvr_dll() -> Result<Library, OpenVrError> {
+    let mut last_err = String::new();
+    for path in candidate_dll_paths() {
+        match unsafe { Library::new(&path) } {
+            Ok(lib) => return Ok(lib),
+            Err(err) => {
+                last_err = format!("{}: {err}", path.display());
+            }
+        }
+    }
+    Err(OpenVrError::InitFailed(format!(
+        "could not load openvr_api.dll (place Valve's win64 openvr_api.dll next to vrc-app.exe or in assets/openvr/): {last_err}"
+    )))
+}
+
+pub fn to_cstring(s: &str) -> Result<CString, OpenVrError> {
+    CString::new(s).map_err(|e| OpenVrError::InitFailed(format!("invalid C string '{s}': {e}")))
+}

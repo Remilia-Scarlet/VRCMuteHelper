@@ -1,0 +1,50 @@
+{
+  "action_manifest_version": 0,
+  "category": "steamvr_input",
+  "controller_type": "knuckles",
+  "name": "VRCMuteHelper Default (Valve Index)",
+  "bindings": {
+    "/actions/main": {
+      "poses": [
+        {
+          "output": "/actions/main/in/PointerPose",
+          "path": "/user/hand/left/pose/tip"
+        },
+        {
+          "output": "/actions/main/in/PointerPose",
+          "path": "/user/hand/right/pose/tip"
+        }
+      ],
+      "sources": [
+        {
+          "inputs": {
+            "click": { "output": "/actions/main/in/UiClick" }
+          },
+          "mode": "trigger",
+          "path": "/user/hand/right/input/trigger"
+        },
+        {
+          "inputs": {
+            "click": { "output": "/actions/main/in/UiClick" }
+          },
+          "mode": "trigger",
+          "path": "/user/hand/left/input/trigger"
+        },
+        {
+          "inputs": {
+            "click": { "output": "/actions/main/in/UiDrag" }
+          },
+          "mode": "force_sensor",
+          "path": "/user/hand/right/input/grip"
+        },
+        {
+          "inputs": {
+            "click": { "output": "/actions/main/in/UiDrag" }
+          },
+          "mode": "force_sensor",
+          "path": "/user/hand/left/input/grip"
+        }
+      ]
+    }
+  }
+}

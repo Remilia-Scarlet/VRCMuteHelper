@@ -1,0 +1,21 @@
+{
+  "source": "builtin",
+  "applications": [
+    {
+      "app_key": "vrcmutehelper.overlay",
+      "launch_type": "binary",
+      "binary_path_windows": "vrc-app.exe",
+      "is_dashboard_overlay": false,
+      "strings": {
+        "en_us": {
+          "name": "VRCMuteHelper",
+          "description": "Lightweight VRChat speech & live translation HUD overlay"
+        },
+        "zh_cn": {
+          "name": "VRCMuteHelper",
+          "description": "轻量级 VRChat 语音输入与实时翻译 HUD"
+        }
+      }
+    }
+  ]
+}

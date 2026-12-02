@@ -1,0 +1,198 @@
+pub mod platform;
+
+use std::rc::Rc;
+
+use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor};
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{LogicalPosition, PhysicalSize};
+use thiserror::Error;
+
+pub use platform::VrcSlintPlatform;
+pub use slint::{Color, ComponentHandle, ModelRc, VecModel};
+
+slint::include_modules!();
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("Slint platform error: {0}")]
+    Platform(#[from] slint::PlatformError),
+    #[error("failed to capture MinimalSoftwareWindow for created Slint component")]
+    MissingWindowAdapter,
+}
+
+/// Offscreen pure-CPU RGBA8 render surface bound to a Slint `MinimalSoftwareWindow`.
+pub struct OffscreenSurface {
+    window: Rc<MinimalSoftwareWindow>,
+    width: u32,
+    height: u32,
+    pixels: Vec<PremultipliedRgbaColor>,
+    rgba_bytes: Vec<u8>,
+}
+
+impl OffscreenSurface {
+    pub fn new(window: Rc<MinimalSoftwareWindow>, width: u32, height: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        window.set_size(PhysicalSize::new(width, height));
+        let pixel_count = (width as usize) * (height as usize);
+        Self {
+            window,
+            width,
+            height,
+            pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
+            rgba_bytes: vec![0u8; pixel_count * 4],
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Resize the backing pixel buffer (call debounced after drag-resize finishes).
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.width == width && self.height == height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.window.set_size(PhysicalSize::new(width, height));
+        let pixel_count = (width as usize) * (height as usize);
+        self.pixels
+            .resize(pixel_count, PremultipliedRgbaColor::default());
+        self.rgba_bytes.resize(pixel_count * 4, 0);
+    }
+
+    /// Advance Slint timers/animations and render only if the window has dirty regions.
+    ///
+    /// Returns `Some(&[u8])` containing RGBA8 bytes when redrawn, or `None` if nothing changed.
+    pub fn render_if_needed(&mut self) -> Option<&[u8]> {
+        slint::platform::update_timers_and_animations();
+
+        let width = self.width as usize;
+        let pixels = &mut self.pixels;
+        let redrawn = self.window.draw_if_needed(|renderer| {
+            renderer.render(pixels, width);
+        });
+
+        if !redrawn {
+            return None;
+        }
+
+        for (px, dst) in self.pixels.iter().zip(self.rgba_bytes.chunks_exact_mut(4)) {
+            dst[0] = px.red;
+            dst[1] = px.green;
+            dst[2] = px.blue;
+            dst[3] = px.alpha;
+        }
+        Some(&self.rgba_bytes)
+    }
+
+    pub fn inject_pointer_moved(&self, x: f32, y: f32) {
+        self.window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+    }
+
+    pub fn inject_pointer_pressed(&self, x: f32, y: f32) {
+        self.window.dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
+        });
+    }
+
+    pub fn inject_pointer_released(&self, x: f32, y: f32) {
+        self.window.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
+        });
+    }
+
+    pub fn inject_pointer_exited(&self) {
+        self.window.dispatch_event(WindowEvent::PointerExited);
+    }
+}
+
+/// Offscreen renderer host for the Speak HUD.
+pub struct SpeakHudHost {
+    pub ui: SpeakHud,
+    pub surface: OffscreenSurface,
+}
+
+impl SpeakHudHost {
+    pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
+        let ui = SpeakHud::new()?;
+        let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;
+        let surface = OffscreenSurface::new(window, width, height);
+        ui.window().show()?;
+        Ok(Self { ui, surface })
+    }
+}
+
+/// Offscreen renderer host for the Translate HUD.
+pub struct TranslateHudHost {
+    pub ui: TranslateHud,
+    pub surface: OffscreenSurface,
+}
+
+impl TranslateHudHost {
+    pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
+        let ui = TranslateHud::new()?;
+        let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;
+        let surface = OffscreenSurface::new(window, width, height);
+        ui.window().show()?;
+        Ok(Self { ui, surface })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offscreen_speak_and_translate_render_non_empty_frames() {
+        let _ = VrcSlintPlatform::install();
+
+        let mut speak = SpeakHudHost::new(960, 400).expect("create SpeakHudHost");
+        let empty_frame = speak
+            .surface
+            .render_if_needed()
+            .expect("first render should produce a frame")
+            .to_vec();
+        assert_eq!(empty_frame.len(), 960 * 400 * 4);
+        assert!(empty_frame.iter().any(|&b| b != 0), "rendered frame should not be blank");
+
+        // Second render with no changes should be skipped by dirty tracking.
+        assert!(speak.surface.render_if_needed().is_none());
+
+        // Dynamic CJK/Japanese/Cantonese text not present in `.slint` must actually change pixels.
+        speak.ui.set_preview_text("你好こんばんは係呀".into());
+        speak.ui.set_char_count(9);
+        let text_frame = speak
+            .surface
+            .render_if_needed()
+            .expect("dynamic CJK text should trigger redraw");
+        let diff_pixels = empty_frame
+            .chunks_exact(4)
+            .zip(text_frame.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_pixels > 500,
+            "expected dynamic CJK text to rasterize visibly (diff_pixels={diff_pixels})"
+        );
+
+        let mut translate = TranslateHudHost::new(960, 540).expect("create TranslateHudHost");
+        let t_frame = translate
+            .surface
+            .render_if_needed()
+            .expect("first translate render should produce a frame");
+        assert_eq!(t_frame.len(), 960 * 540 * 4);
+        assert!(t_frame.iter().any(|&b| b != 0));
+    }
+}

@@ -1,0 +1,327 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use directories::BaseDirs;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to determine config directory")]
+    NoConfigDir,
+    #[error("failed to read config file {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to write config file {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse config JSON {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("failed to serialize config JSON: {0}")]
+    Serialize(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppConfig {
+    pub osc: OscConfig,
+    pub audio: AudioConfig,
+    pub speak_provider: SpeakProviderConfig,
+    pub translate_provider: TranslateProviderConfig,
+    pub windows: WindowsConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            osc: OscConfig::default(),
+            audio: AudioConfig::default(),
+            speak_provider: SpeakProviderConfig::default(),
+            translate_provider: TranslateProviderConfig::default(),
+            windows: WindowsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OscConfig {
+    pub host: String,
+    pub port: u16,
+    pub send_typing_indicator: bool,
+    pub max_chars_per_message: usize,
+    pub min_send_interval_ms: u64,
+}
+
+impl Default for OscConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 9000,
+            send_typing_indicator: true,
+            max_chars_per_message: 144,
+            min_send_interval_ms: 1500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateCaptureMode {
+    ProcessLoopback,
+    PlaybackDevice,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub microphone_device: String,
+    pub translate_capture_mode: TranslateCaptureMode,
+    pub target_process_name: String,
+    pub fallback_playback_device: String,
+    pub vad_sensitivity: f32,
+    pub vad_silence_threshold_ms: u64,
+    pub pre_roll_ms: u64,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            microphone_device: "default".to_string(),
+            translate_capture_mode: TranslateCaptureMode::ProcessLoopback,
+            target_process_name: "VRChat.exe".to_string(),
+            fallback_playback_device: "default".to_string(),
+            vad_sensitivity: 0.5,
+            vad_silence_threshold_ms: 600,
+            pre_roll_ms: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SpeakProviderConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub language_hints: Vec<String>,
+}
+
+impl Default for SpeakProviderConfig {
+    fn default() -> Self {
+        Self {
+            provider: "dashscope_paraformer".to_string(),
+            base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".to_string(),
+            api_key: String::new(),
+            model: "paraformer-realtime-v2".to_string(),
+            language_hints: vec!["zh".to_string(), "en".to_string()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TranslateProviderConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub target_language: String,
+    pub enable_speaker_diarization: bool,
+    pub skip_chinese_translation: bool,
+    pub show_original_text: bool,
+}
+
+impl Default for TranslateProviderConfig {
+    fn default() -> Self {
+        Self {
+            provider: "dashscope_live_translate".to_string(),
+            base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
+            api_key: String::new(),
+            model: "qwen3.5-livetranslate-flash-realtime".to_string(),
+            target_language: "zh".to_string(),
+            enable_speaker_diarization: true,
+            skip_chinese_translation: true,
+            show_original_text: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WindowsConfig {
+    pub speak: SpeakWindowConfig,
+    pub translate: TranslateWindowConfig,
+}
+
+impl Default for WindowsConfig {
+    fn default() -> Self {
+        Self {
+            speak: SpeakWindowConfig::default(),
+            translate: TranslateWindowConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SpeakWindowConfig {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub offset_z: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
+    pub width_meters: f32,
+    pub aspect_ratio: f32,
+    pub opacity: f32,
+    pub font_size: f32,
+    pub locked: bool,
+}
+
+impl Default for SpeakWindowConfig {
+    fn default() -> Self {
+        Self {
+            offset_x: 0.0,
+            offset_y: -0.18,
+            offset_z: -0.85,
+            pitch_deg: 8.0,
+            yaw_deg: 0.0,
+            width_meters: 0.42,
+            aspect_ratio: 2.4,
+            opacity: 0.78,
+            font_size: 22.0,
+            locked: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TranslateWindowConfig {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub offset_z: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
+    pub width_meters: f32,
+    pub aspect_ratio: f32,
+    pub opacity: f32,
+    pub font_size: f32,
+    pub max_visible_lines: usize,
+    pub locked: bool,
+}
+
+impl Default for TranslateWindowConfig {
+    fn default() -> Self {
+        Self {
+            offset_x: -0.22,
+            offset_y: 0.14,
+            offset_z: -0.95,
+            pitch_deg: -4.0,
+            yaw_deg: 12.0,
+            width_meters: 0.48,
+            aspect_ratio: 1.8,
+            opacity: 0.72,
+            font_size: 20.0,
+            max_visible_lines: 5,
+            locked: false,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Resolve the default config path:
+    /// 1. Portable mode: `config.json` next to the executable if it already exists.
+    /// 2. Standard mode: `%AppData%\VRCMuteHelper\config.json`.
+    pub fn resolve_path() -> Result<PathBuf, ConfigError> {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let portable = exe_dir.join("config.json");
+                if portable.exists() {
+                    return Ok(portable);
+                }
+            }
+        }
+
+        let base_dirs = BaseDirs::new().ok_or(ConfigError::NoConfigDir)?;
+        Ok(base_dirs
+            .config_dir()
+            .join("VRCMuteHelper")
+            .join("config.json"))
+    }
+
+    /// Load config from `path`, or create and persist default config if missing.
+    pub fn load_or_create(path: &Path) -> Result<Self, ConfigError> {
+        if !path.exists() {
+            let cfg = Self::default();
+            cfg.save(path)?;
+            return Ok(cfg);
+        }
+        Self::load(path)
+    }
+
+    /// Load config from an existing JSON file.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Atomically write config JSON (write temp file then rename).
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, json).map_err(|source| ConfigError::Write {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        fs::rename(&tmp_path, path).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_round_trip() {
+        let dir = std::env::temp_dir().join("vrcmutehelper_test_config");
+        let path = dir.join("config.json");
+        let _ = fs::remove_file(&path);
+
+        let created = AppConfig::load_or_create(&path).expect("create default config");
+        assert_eq!(created, AppConfig::default());
+
+        let loaded = AppConfig::load(&path).expect("reload config");
+        assert_eq!(loaded, created);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+}

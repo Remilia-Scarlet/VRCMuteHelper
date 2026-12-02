@@ -1,0 +1,83 @@
+import { Theme } from "theme.slint";
+
+export component SettingsWindow inherits Window {
+    title: "VRCMuteHelper 设置";
+    width: 640px;
+    height: 480px;
+    background: #111620;
+    default-font-family: "Microsoft YaHei UI";
+
+    in property <string> config-path: "";
+    in property <string> osc-endpoint: "127.0.0.1:9000";
+
+    callback reset-window-pose;
+    callback save-clicked;
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+
+        Text {
+            text: "VRCMuteHelper 设置（Phase 1 骨架）";
+            color: Theme.text-primary;
+            font-size: 22px;
+            font-weight: 700;
+        }
+
+        Text {
+            text: "配置文件: " + root.config-path;
+            color: Theme.text-secondary;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: "OSC 目标: " + root.osc-endpoint;
+            color: Theme.text-secondary;
+            font-size: 14px;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: end;
+
+            Rectangle {
+                width: 140px;
+                height: 38px;
+                border-radius: 8px;
+                background: reset-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                reset-touch := TouchArea {
+                    clicked => { root.reset-window-pose(); }
+                }
+                Text {
+                    text: "重置窗口位置";
+                    color: Theme.text-primary;
+                    font-size: 15px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                width: 110px;
+                height: 38px;
+                border-radius: 8px;
+                background: save-touch.has-hover ? Theme.accent-primary-hover : Theme.accent-primary;
+                save-touch := TouchArea {
+                    clicked => { root.save-clicked(); }
+                }
+                Text {
+                    text: "保存设置";
+                    color: Theme.text-primary;
+                    font-size: 15px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vrc-core",
+    "crates/vrc-openvr",
+    "crates/vrc-render",
+    "crates/vrc-audio",
+    "crates/vrc-speech",
+    "crates/vrc-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Async & concurrency
+tokio = { version = "1", features = ["full"] }
+
+# Serialization & config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "5"
+
+# Error handling & logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Networking & OSC
+rosc = "0.10"
+
+# Math
+glam = "0.29"
+
+# OpenVR dynamic loader (zero CMake/LLVM build dependency)
+libloading = "0.8"
+
+# UI (Slint pure software renderer with dynamic Windows system fonts for CJK)
+slint = { version = "1.9", default-features = false, features = ["compat-1-2", "std", "renderer-software", "software-renderer-systemfonts"] }
+slint-build = "1.9"
+
+# Internal workspace crates
+vrc-core = { path = "crates/vrc-core" }
+vrc-openvr = { path = "crates/vrc-openvr" }
+vrc-render = { path = "crates/vrc-render" }
+vrc-audio = { path = "crates/vrc-audio" }
+vrc-speech = { path = "crates/vrc-speech" }
