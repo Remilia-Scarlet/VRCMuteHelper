@@ -2,18 +2,20 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use tracing::{debug, info, warn};
-use vrc_core::HudKind;
+use vrc_core::{HudKind, WindowPose};
 
 use crate::cursor::{generate_cursor_rgba, CURSOR_SIZE_PX, CURSOR_WIDTH_METERS};
+#[cfg(windows)]
+use crate::d3d11::D3d11Uploader;
 use crate::ffi::{
-    self, InputDigitalActionData_t, InputPoseActionData_t, OpenVrApi, TrackedDevicePose_t,
-    VRActionHandle_t, VRActionSetHandle_t, VRActiveActionSet_t, VREvent_t, VRInputValueHandle_t,
-    VROverlayHandle_t, VROverlayIntersectionParams_t, VROverlayIntersectionResults_t,
+    self, InputDigitalActionData_t, InputPoseActionData_t, OpenVrApi, Texture_t,
+    TrackedDevicePose_t, VRActionHandle_t, VRActionSetHandle_t, VRActiveActionSet_t, VREvent_t,
+    VRInputValueHandle_t, VROverlayHandle_t, COLOR_SPACE_AUTO, TEXTURE_TYPE_DIRECTX,
     TRACKED_DEVICE_INDEX_HMD, TRACKING_UNIVERSE_STANDING, VR_EVENT_QUIT,
 };
-use crate::math::{cursor_matrix34, matrix34_to_mat4, Matrix34};
+use crate::math::{cursor_matrix34, intersect_hud_quad, matrix34_to_mat4, Matrix34};
 use crate::{
     Hand, HandInputState, InputFrame, IntersectionHit, OpenVrBackend, OpenVrError,
     ACTION_POINTER_POSE, ACTION_SET_MAIN, ACTION_TOGGLE_SPEAK, ACTION_TOGGLE_TRANSLATE,
@@ -25,6 +27,8 @@ use crate::{
 /// Live SteamVR overlay & input runtime backed by `openvr_api.dll`.
 pub struct SteamVrRuntime {
     api: OpenVrApi,
+    #[cfg(windows)]
+    d3d11: Option<D3d11Uploader>,
     speak_overlay: VROverlayHandle_t,
     translate_overlay: VROverlayHandle_t,
     cursor_overlay: VROverlayHandle_t,
@@ -126,10 +130,24 @@ impl SteamVrRuntime {
             );
         }
 
+        #[cfg(windows)]
+        let d3d11 = match D3d11Uploader::new() {
+            Ok(uploader) => {
+                info!("Initialized D3D11 texture uploader (SetOverlayTexture path)");
+                Some(uploader)
+            }
+            Err(err) => {
+                warn!(%err, "D3D11 uploader unavailable; falling back to SetOverlayRaw");
+                None
+            }
+        };
+
         info!("Connected to SteamVR and initialized 3 overlays (speak, translate, cursor)");
 
         Ok(Self {
             api,
+            #[cfg(windows)]
+            d3d11,
             speak_overlay,
             translate_overlay,
             cursor_overlay,
@@ -141,8 +159,8 @@ impl SteamVrRuntime {
             action_pointer_pose,
             left_hand_source,
             right_hand_source,
-            speak_tex_size: (960, 400),
-            translate_tex_size: (960, 533),
+            speak_tex_size: (0, 0),
+            translate_tex_size: (0, 0),
             cursor_visible: false,
         })
     }
@@ -190,29 +208,48 @@ impl SteamVrRuntime {
         quit
     }
 
-    /// Compute the closest ray intersection between active hands and visible HUDs.
+    /// Compute the closest ray intersection between active hands and visible HUDs
+    /// using exact analytical ray-quad intersection against each HUD's HMD-relative pose
+    /// and current texture aspect ratio.
     pub fn compute_closest_intersection(
         &self,
         input: &InputFrame,
+        hmd_world: Option<Mat4>,
         speak_visible: bool,
         translate_visible: bool,
+        speak_pose: &WindowPose,
+        translate_pose: &WindowPose,
     ) -> Option<IntersectionHit> {
+        let hmd = hmd_world?;
         let mut best: Option<IntersectionHit> = None;
         let hands = [(Hand::Right, input.right), (Hand::Left, input.left)];
         let huds = [
-            (HudKind::Speak, speak_visible),
-            (HudKind::Translate, translate_visible),
+            (HudKind::Speak, speak_visible, speak_pose, self.speak_tex_size),
+            (
+                HudKind::Translate,
+                translate_visible,
+                translate_pose,
+                self.translate_tex_size,
+            ),
         ];
 
         for (hand, state) in hands {
             if !state.pose_valid {
                 continue;
             }
-            for (hud, visible) in huds {
+            for (hud, visible, pose, tex_size) in huds {
                 if !visible {
                     continue;
                 }
-                if let Some(hit) = self.intersect_overlay(hud, hand, state.origin, state.forward) {
+                if let Some(hit) = intersect_hud_quad(
+                    hud,
+                    hand,
+                    state.origin,
+                    state.forward,
+                    hmd,
+                    pose,
+                    tex_size,
+                ) {
                     if best.map_or(true, |b| hit.distance < b.distance) {
                         best = Some(hit);
                     }
@@ -220,67 +257,6 @@ impl SteamVrRuntime {
             }
         }
         best
-    }
-
-    fn intersect_overlay(
-        &self,
-        hud: HudKind,
-        hand: Hand,
-        origin: Vec3,
-        forward: Vec3,
-    ) -> Option<IntersectionHit> {
-        let params = VROverlayIntersectionParams_t {
-            vSource: ffi::HmdVector3_t {
-                v: [origin.x, origin.y, origin.z],
-            },
-            vDirection: ffi::HmdVector3_t {
-                v: [forward.x, forward.y, forward.z],
-            },
-            eOrigin: TRACKING_UNIVERSE_STANDING,
-        };
-        let mut results = VROverlayIntersectionResults_t::default();
-        let hit = unsafe {
-            ((*self.api.overlay).ComputeOverlayIntersection)(
-                self.hud_handle(hud),
-                &params,
-                &mut results,
-            )
-        };
-        if !hit {
-            return None;
-        }
-
-        // OpenVR's `ComputeOverlayIntersection` evaluates against a 1:1 square
-        // (`width_meters x width_meters`) when textures are submitted via `SetOverlayRaw`,
-        // while the compositor displays the actual `tex_w : tex_h` rectangle centered at V=0.5.
-        // Remap `raw_v` from `[0.5 - half_v, 0.5 + half_v]` into `[0.0, 1.0]` and reject hits
-        // in the empty letterbox space above/below the visual HUD.
-        let (tex_w, tex_h) = match hud {
-            HudKind::Speak => self.speak_tex_size,
-            HudKind::Translate => self.translate_tex_size,
-        };
-        let raw_u = results.vUVs.v[0];
-        let raw_v = results.vUVs.v[1];
-        let (u, v) = if tex_w >= tex_h && tex_w > 0 && tex_h > 0 {
-            let half_v = 0.5 * (tex_h as f32 / tex_w as f32);
-            let mapped_v = (raw_v - (0.5 - half_v)) / (2.0 * half_v);
-            if !(0.0..=1.0).contains(&mapped_v) || !(0.0..=1.0).contains(&raw_u) {
-                return None;
-            }
-            (raw_u, mapped_v)
-        } else {
-            (raw_u, raw_v)
-        };
-
-        Some(IntersectionHit {
-            hud,
-            hand,
-            u,
-            v,
-            distance: results.fDistance,
-            world_point: Vec3::from_array(results.vPoint.v),
-            world_normal: Vec3::from_array(results.vNormal.v),
-        })
     }
 
     fn read_hand_state(&self, restrict: VRInputValueHandle_t) -> HandInputState {
@@ -371,15 +347,53 @@ impl OpenVrBackend for SteamVrRuntime {
                 rgba.len()
             )));
         }
-        let rc = unsafe {
-            ((*self.api.overlay).SetOverlayRaw)(
-                self.hud_handle(hud),
-                rgba.as_ptr().cast::<c_void>(),
-                width,
-                height,
-                4,
-            )
+        let handle = self.hud_handle(hud);
+
+        #[cfg(windows)]
+        if let Some(uploader) = self.d3d11.as_mut() {
+            let overlay_fn = self.api.overlay;
+            uploader
+                .upload_and_submit(hud, width, height, rgba, |raw_tex_ptr| {
+                    let tex = Texture_t {
+                        handle: raw_tex_ptr,
+                        eType: TEXTURE_TYPE_DIRECTX,
+                        eColorSpace: COLOR_SPACE_AUTO,
+                    };
+                    let rc = unsafe { ((*overlay_fn).SetOverlayTexture)(handle, &tex) };
+                    if rc != 0 {
+                        return Err(format!(
+                            "SetOverlayTexture failed with EVROverlayError({rc})"
+                        ));
+                    }
+                    Ok(())
+                })
+                .map_err(OpenVrError::Overlay)?;
+
+            match hud {
+                HudKind::Speak => self.speak_tex_size = (width, height),
+                HudKind::Translate => self.translate_tex_size = (width, height),
+            }
+            return Ok(());
+        }
+
+        let prev_size = match hud {
+            HudKind::Speak => self.speak_tex_size,
+            HudKind::Translate => self.translate_tex_size,
         };
+        let mut rc = unsafe {
+            let ovr = &*self.api.overlay;
+            if prev_size != (0, 0) && prev_size != (width, height) {
+                let _ = (ovr.ClearOverlayTexture)(handle);
+            }
+            (ovr.SetOverlayRaw)(handle, rgba.as_ptr().cast::<c_void>(), width, height, 4)
+        };
+        if rc == 23 {
+            rc = unsafe {
+                let ovr = &*self.api.overlay;
+                let _ = (ovr.ClearOverlayTexture)(handle);
+                (ovr.SetOverlayRaw)(handle, rgba.as_ptr().cast::<c_void>(), width, height, 4)
+            };
+        }
         if rc != 0 {
             return Err(OpenVrError::Overlay(format!(
                 "SetOverlayRaw failed with EVROverlayError({rc})"
@@ -458,6 +472,8 @@ impl Drop for SteamVrRuntime {
     fn drop(&mut self) {
         unsafe {
             let ovr = &*self.api.overlay;
+            let _ = (ovr.ClearOverlayTexture)(self.speak_overlay);
+            let _ = (ovr.ClearOverlayTexture)(self.translate_overlay);
             let _ = (ovr.DestroyOverlay)(self.speak_overlay);
             let _ = (ovr.DestroyOverlay)(self.translate_overlay);
             let _ = (ovr.DestroyOverlay)(self.cursor_overlay);

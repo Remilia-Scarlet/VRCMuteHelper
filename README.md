@@ -48,8 +48,8 @@ VRCMuteHelper/
 ## 实施路线（Roadmap）
 
 1. **Phase 1 — Rust Workspace 与双 HUD 骨架** ✅：搭建 Cargo Workspace、Slint 离屏 `SoftwareRenderer`（系统字体支持中日粤动态渲染）、OpenVR 双窗口显隐、SteamVR `.vrmanifest` + 双独立按键与 `config.json` 原子读写。
-2. **Phase 2 — 手柄射线交互与 OSC 联调** 🚧（基础已通，待收尾 3 项已知问题）：打通 OpenVR 射线求交（含 `SetOverlayRaw` 1:1 纵横比 V 坐标映射修正）→ 独立 `32x32` 准星 Overlay → Slint 虚拟指针注入、Speak/Translate 按钮点击、双窗口拖移/拉边缩放、VRChat OSC 发送及 `--debug` 文件日志（`logs/debug.log`）。
-3. **Phase 3 — Speak 语音识别闭环**：接入麦克风、本地 VAD 与云端流式 STT（`paraformer-realtime-v2`），实现唤起即听、确认发送、关闭即停。
+2. **Phase 2 — 手柄射线交互与 OSC 联调** ✅：打通解析射线-平面求交（`intersect_hud_quad`）→ 独立 `32×32` 准星 Overlay → Slint 虚拟指针注入、Speak/Translate 按钮点击、双窗口拖移与四边单向调宽/调高 + 四角等比实时缩放、D3D11 `ID3D11Texture2D` + `SetOverlayTexture` 稳定上传、VRChat OSC 发送及 `--debug` 文件日志（`logs/debug.log`）。
+3. **Phase 3 — Speak 语音识别闭环** 🔜：接入麦克风、本地 VAD 与云端流式 STT（`paraformer-realtime-v2`），实现唤起即听、确认发送、关闭即停。
 4. **Phase 4 — Translate 监听翻译与设置窗**：接入 `VRChat.exe` 进程环回捕获、百炼实时说话人分离与翻译（`qwen3.5-livetranslate-flash-realtime`），并补全 Slint 桌面托盘设置界面。
 
 ## 调试运行方式
@@ -62,12 +62,6 @@ cargo run --bin vrc-app -- --demo
 cargo run --bin vrc-app -- --demo --debug
 ```
 
-## 当前待处理问题（Phase 2 收尾）
+## 后续打磨待办（UI / 体验）
 
-1. **窗口文字偏小**：当前 `960px` 画布下 [ui/speak_hud.slint](ui/speak_hud.slint) 与 [ui/translate_hud.slint](ui/translate_hud.slint) 字号偏桌面端（如 `14px`–`21px`），在 VR 头显中阅读偏小，需整体放大字号与按钮尺寸。
-2. **拖动左右边变成等比缩放，无法单独调窄**：
-   - [crates/vrc-openvr/src/interaction.rs](crates/vrc-openvr/src/interaction.rs) 中拉边缩放逻辑仅在拖动上下边时更新 `aspect_ratio`，拖动左右边时沿用了原比例导致等比缩放；需改为拖左右边保持高度不变、同步更新 `aspect_ratio`。
-   - 同步评估是否放宽 [crates/vrc-openvr/src/math.rs](crates/vrc-openvr/src/math.rs) 中 `MIN_ASPECT_RATIO = 1.0` 下限，以及拖动过程中是否实时调整纵横比显示。
-3. **`SetOverlayRaw` 偶发 `EVROverlayError(23)` 导致进程退出**：
-   - `EVROverlayError(23)`（`VROverlayError_RequestFailed`）常见于 SteamVR 合成器瞬时繁忙或 resize 变更纹理尺寸时的 IPC 提交失败。
-   - 当前 [crates/vrc-app/src/main.rs](crates/vrc-app/src/main.rs) 中 `upload_if_dirty(...)?` 直接将瞬时错误当作致命错误退出；需改为记录 `warn!`、保留脏标记在下一帧重试，并在纹理尺寸变化时考虑先调用 `ClearOverlayTexture`。
+- **窗口字号放大**：当前 [ui/speak_hud.slint](ui/speak_hud.slint) 与 [ui/translate_hud.slint](ui/translate_hud.slint) 字号在 VR 中略偏小，后续结合真实语音/字幕测试统一调大一档并接入 `config.json` 中的 `font_size`。

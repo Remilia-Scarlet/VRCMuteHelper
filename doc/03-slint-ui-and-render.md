@@ -17,9 +17,9 @@ Rust 侧不接触任何像素排版细节，只负责：
 
 由于 Slint 的 `slint::platform::set_platform(...)` 是进程级全局单例，项目采用**单进程统一软渲染**方案：在自定义 `Platform` 中同时托管两个离屏 VR HUD 与一个按需显示的桌面设置窗，全部使用 [`MinimalSoftwareWindow`](https://docs.rs/slint/latest/slint/platform/trait.WindowAdapter.html) + [`SoftwareRenderer`](https://docs.rs/i-slint-renderer-software)，彻底避免后端冲突并保持零 GPU 占用：
 
-1. **像素缓冲分配**：为 Speak（默认如 `960 × 400`）与 Translate（默认如 `960 × 540`）各自维护一块常驻 `Vec<slint::platform::software_renderer::PremultipliedRgbaColor>` 内存缓冲（开启预乘 Alpha，确保半透明边缘在 VR 中无黑边杂色）。
-2. **按需脏区重绘**：每帧调用 `slint::platform::update_timers_and_animations()` 后，仅当 `window.draw_if_needed(...)` 判定存在脏区时，才调用 `SoftwareRenderer::render` 将变化区域光栅化到像素缓冲，并将字节切片通过 OpenVR `SetOverlayRaw` 提交上屏。由于射线光标已拆分为独立 OpenVR Overlay，手柄晃动时只要未触发按钮悬停态切换，HUD 保持零光栅化、零上传。
-3. **缩放防抖重分配**：用户拉边缩放调整宽高比时，拖动过程中优先实时更新 OpenVR 物理宽度，松手后若逻辑宽高比变化超过阈值再重建对应分辨率的离屏缓冲，避免拖拽掉帧。
+1. **按恒定像素密度动态分配缓冲**：为 Speak 与 Translate 按近似恒定物理像素密度（`2000 px/m`，最小 `440×240`、最大宽 `1024px`、总像素上限 `520,000 px`）分配常驻 `Vec<PremultipliedRgbaColor>` 预乘 Alpha 缓冲；`.slint` 窗口使用 `preferred-width` / `preferred-height`（不锁死固定宽高），确保调窄时文字自动换行且物理字号保持稳定。
+2. **按需脏区重绘 + D3D11 轻量纹理上传**：每帧仅当 `window.draw_if_needed(...)` 判定存在脏区（或上传失败重试标记）时，才调用 `SoftwareRenderer::render` 将变化区域光栅化到内存缓冲，再通过 `vrc-openvr` 维护的极简 D3D11 `ID3D11Texture2D`（`UpdateSubresource` + `Flush` 纯内存拷贝，无着色器与 3D 渲染开销）经 OpenVR `SetOverlayTexture` 提交上屏（规避 SteamVR `SetOverlayRaw` 高频提交 ~200 次后永久报 `EVROverlayError(23)` 的 IPC 资源上限问题；仅 `32×32` 静态准星在启动时单次使用 `SetOverlayRaw`）。
+3. **拖动节流实时重绘**：拉边缩放过程中按 `80ms` / `≥16px` 节流调用 `OffscreenSurface::resize`（内部显式 `request_redraw()`）实时重排并上传，松手时再精确对齐最终尺寸并防抖落盘。
 
 ## 3. VR 手柄射线事件注入
 

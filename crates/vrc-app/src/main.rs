@@ -16,8 +16,20 @@ use vrc_render::{
     VecModel, VrcSlintPlatform,
 };
 
-const BASE_HUD_WIDTH_PX: u32 = 960;
+const HUD_PIXELS_PER_METER: f32 = 2000.0;
+const MIN_HUD_WIDTH_PX: f32 = 440.0;
+const MIN_HUD_HEIGHT_PX: f32 = 240.0;
+const MAX_HUD_WIDTH_PX: f32 = 1024.0;
+const MAX_HUD_PIXELS: f32 = 520_000.0; // ~2.08 MB RGBA8, safely within SteamVR SetOverlayRaw IPC limits
+const LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(80);
+const LIVE_RESIZE_MIN_DELTA_PX: u32 = 16;
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct HudUploadState {
+    next_retry_at: Option<Instant>,
+    consecutive_failures: u32,
+}
 
 fn resolve_openvr_assets_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -31,11 +43,36 @@ fn resolve_openvr_assets_dir() -> PathBuf {
     PathBuf::from("assets/openvr")
 }
 
-fn hud_height_for_aspect(aspect_ratio: f32) -> u32 {
-    let clamped = aspect_ratio.clamp(1.0, 3.5);
-    ((BASE_HUD_WIDTH_PX as f32) / clamped)
-        .round()
-        .clamp(270.0, 960.0) as u32
+/// Compute offscreen HUD pixel dimensions using a roughly constant physical pixel density
+/// (`HUD_PIXELS_PER_METER`) while respecting readable minimums and a total pixel cap (~2 MB).
+fn hud_pixel_size_for_pose(pose: &WindowPose) -> (u32, u32) {
+    let aspect = pose.aspect_ratio.clamp(1.0, 3.5);
+    let mut w = pose.width_meters.max(0.15) * HUD_PIXELS_PER_METER;
+    let mut h = w / aspect;
+
+    if w < MIN_HUD_WIDTH_PX {
+        w = MIN_HUD_WIDTH_PX;
+        h = w / aspect;
+    }
+    if h < MIN_HUD_HEIGHT_PX {
+        h = MIN_HUD_HEIGHT_PX;
+        w = h * aspect;
+    }
+
+    if w > MAX_HUD_WIDTH_PX {
+        w = MAX_HUD_WIDTH_PX;
+        h = w / aspect;
+    }
+    let pixels = w * h;
+    if pixels > MAX_HUD_PIXELS {
+        let scale = (MAX_HUD_PIXELS / pixels).sqrt();
+        w *= scale;
+        h *= scale;
+    }
+
+    let w_px = ((w / 2.0).round() as u32 * 2).max(2);
+    let h_px = ((h / 2.0).round() as u32 * 2).max(2).min(w_px);
+    (w_px, h_px)
 }
 
 fn speak_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
@@ -85,12 +122,27 @@ fn apply_pose_to_cfg(cfg: &mut AppConfig, hud: HudKind, pose: WindowPose) {
     }
 }
 
-fn maybe_resize_surface_for_aspect(surface: &mut OffscreenSurface, target_aspect: f32) {
-    let cur_aspect = surface.width() as f32 / surface.height().max(1) as f32;
-    if ((cur_aspect - target_aspect) / cur_aspect).abs() > 0.05 {
-        let new_h = hud_height_for_aspect(target_aspect);
-        info!(width = BASE_HUD_WIDTH_PX, height = new_h, "Resizing HUD offscreen buffer after drag-resize");
-        surface.resize(BASE_HUD_WIDTH_PX, new_h);
+fn maybe_resize_surface_for_pose(
+    surface: &mut OffscreenSurface,
+    pose: &WindowPose,
+    min_delta_px: u32,
+) -> bool {
+    let (target_w, target_h) = hud_pixel_size_for_pose(pose);
+    let dw = surface.width().abs_diff(target_w);
+    let dh = surface.height().abs_diff(target_h);
+    if dw >= min_delta_px || dh >= min_delta_px {
+        debug!(
+            old_w = surface.width(),
+            old_h = surface.height(),
+            new_w = target_w,
+            new_h = target_h,
+            aspect = pose.aspect_ratio,
+            "Resizing HUD offscreen buffer"
+        );
+        surface.resize(target_w, target_h);
+        true
+    } else {
+        false
     }
 }
 
@@ -98,13 +150,64 @@ fn upload_if_dirty(
     vr: &mut SteamVrRuntime,
     hud: HudKind,
     surface: &mut OffscreenSurface,
-) -> Result<()> {
-    let (w, h) = (surface.width(), surface.height());
-    if let Some(rgba) = surface.render_if_needed() {
-        debug!(?hud, width = w, height = h, bytes = rgba.len(), "Slint dirty redraw -> SetOverlayRaw");
-        vr.upload_hud_rgba(hud, w, h, rgba)?;
+    state: &mut HudUploadState,
+) {
+    if let Some(retry_at) = state.next_retry_at {
+        if Instant::now() < retry_at {
+            return;
+        }
     }
-    Ok(())
+
+    let (w, h) = (surface.width(), surface.height());
+    let (byte_len, upload_res) = {
+        let Some(rgba) = surface.render_if_needed() else {
+            return;
+        };
+        let byte_len = rgba.len();
+        debug!(
+            ?hud,
+            width = w,
+            height = h,
+            bytes = byte_len,
+            "Slint dirty redraw -> upload HUD texture"
+        );
+        (byte_len, vr.upload_hud_rgba(hud, w, h, rgba))
+    };
+
+    match upload_res {
+        Ok(()) => {
+            if state.consecutive_failures > 0 {
+                info!(
+                    ?hud,
+                    width = w,
+                    height = h,
+                    recovered_after = state.consecutive_failures,
+                    "HUD texture upload recovered"
+                );
+                state.consecutive_failures = 0;
+            }
+            state.next_retry_at = None;
+        }
+        Err(err) => {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            surface.mark_upload_failed();
+            let shift = (state.consecutive_failures - 1).min(4);
+            let backoff_ms = (50u64 << shift).min(500);
+            state.next_retry_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
+            if state.consecutive_failures <= 3 || state.consecutive_failures % 20 == 0 {
+                warn!(
+                    ?hud,
+                    width = w,
+                    height = h,
+                    bytes = byte_len,
+                    failures = state.consecutive_failures,
+                    backoff_ms,
+                    %err,
+                    "HUD texture upload failed; queued for retry"
+                );
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -125,16 +228,18 @@ fn main() -> Result<()> {
 
     VrcSlintPlatform::install()?;
 
-    let initial_speak_h = hud_height_for_aspect(config.borrow().windows.speak.aspect_ratio);
-    let initial_translate_h = hud_height_for_aspect(config.borrow().windows.translate.aspect_ratio);
+    let mut cur_speak_pose = speak_pose_from_cfg(&config.borrow());
+    let mut cur_translate_pose = translate_pose_from_cfg(&config.borrow());
+    let (initial_speak_w, initial_speak_h) = hud_pixel_size_for_pose(&cur_speak_pose);
+    let (initial_translate_w, initial_translate_h) = hud_pixel_size_for_pose(&cur_translate_pose);
 
-    let mut speak_hud = SpeakHudHost::new(BASE_HUD_WIDTH_PX, initial_speak_h)?;
+    let mut speak_hud = SpeakHudHost::new(initial_speak_w, initial_speak_h)?;
     speak_hud
         .ui
         .set_max_chars(config.borrow().osc.max_chars_per_message as i32);
     speak_hud.ui.set_locked(config.borrow().windows.speak.locked);
 
-    let mut translate_hud = TranslateHudHost::new(BASE_HUD_WIDTH_PX, initial_translate_h)?;
+    let mut translate_hud = TranslateHudHost::new(initial_translate_w, initial_translate_h)?;
     translate_hud
         .ui
         .set_show_original(config.borrow().translate_provider.show_original_text);
@@ -263,8 +368,8 @@ fn main() -> Result<()> {
         }
     };
 
-    let mut cur_speak_pose = speak_pose_from_cfg(&config.borrow());
-    let mut cur_translate_pose = translate_pose_from_cfg(&config.borrow());
+    let mut speak_upload_state = HudUploadState::default();
+    let mut translate_upload_state = HudUploadState::default();
 
     // Apply initial HMD-relative transforms and upload initial frames
     vr.set_hud_transform(
@@ -273,7 +378,12 @@ fn main() -> Result<()> {
         cur_speak_pose.width_meters,
         config.borrow().windows.speak.opacity,
     )?;
-    upload_if_dirty(&mut vr, HudKind::Speak, &mut speak_hud.surface)?;
+    upload_if_dirty(
+        &mut vr,
+        HudKind::Speak,
+        &mut speak_hud.surface,
+        &mut speak_upload_state,
+    );
 
     vr.set_hud_transform(
         HudKind::Translate,
@@ -281,13 +391,19 @@ fn main() -> Result<()> {
         cur_translate_pose.width_meters,
         config.borrow().windows.translate.opacity,
     )?;
-    upload_if_dirty(&mut vr, HudKind::Translate, &mut translate_hud.surface)?;
+    upload_if_dirty(
+        &mut vr,
+        HudKind::Translate,
+        &mut translate_hud.surface,
+        &mut translate_upload_state,
+    );
 
     let mut interaction = InteractionController::new();
     let mut applied_speak_vis = false;
     let mut applied_translate_vis = false;
     let mut hovered_hud: Option<HudKind> = None;
     let mut active_resize_highlight: Option<HudKind> = None;
+    let mut last_live_resize = Instant::now() - LIVE_RESIZE_INTERVAL;
     let mut last_debug_log = Instant::now();
 
     info!("Entering OpenVR overlay loop (press SteamVR bindings to toggle Speak / Translate HUD)");
@@ -345,8 +461,15 @@ fn main() -> Result<()> {
 
         let any_visible = cur_speak || cur_translate;
         if any_visible {
-            let hit = vr.compute_closest_intersection(&input, cur_speak, cur_translate);
             let hmd_world = vr.get_hmd_world_pose();
+            let hit = vr.compute_closest_intersection(
+                &input,
+                hmd_world,
+                cur_speak,
+                cur_translate,
+                &cur_speak_pose,
+                &cur_translate_pose,
+            );
 
             let periodic_log = last_debug_log.elapsed() >= Duration::from_millis(250);
             if periodic_log {
@@ -414,12 +537,33 @@ fn main() -> Result<()> {
                         config.borrow().windows.translate.opacity
                     }
                 };
-                vr.set_hud_transform(
+                if let Err(err) = vr.set_hud_transform(
                     hud,
                     &pose_to_hmd_matrix34(&new_pose),
                     new_pose.width_meters,
                     opacity,
-                )?;
+                ) {
+                    warn!(?hud, %err, "Failed to update live HUD transform");
+                }
+                // Throttled live offscreen resize while dragging edges so narrowing/widening
+                // visibly reflows in real time rather than jumping only on release.
+                if last_live_resize.elapsed() >= LIVE_RESIZE_INTERVAL {
+                    let resized = match hud {
+                        HudKind::Speak => maybe_resize_surface_for_pose(
+                            &mut speak_hud.surface,
+                            &new_pose,
+                            LIVE_RESIZE_MIN_DELTA_PX,
+                        ),
+                        HudKind::Translate => maybe_resize_surface_for_pose(
+                            &mut translate_hud.surface,
+                            &new_pose,
+                            LIVE_RESIZE_MIN_DELTA_PX,
+                        ),
+                    };
+                    if resized {
+                        last_live_resize = Instant::now();
+                    }
+                }
             }
 
             // Update border highlight only when state changes (avoids spurious redraws)
@@ -433,24 +577,30 @@ fn main() -> Result<()> {
                     .set_resize_highlight(active_resize_highlight == Some(HudKind::Translate));
             }
 
-            // Commit final pose on drag release (resize offscreen buffer if aspect changed + debounce save)
+            // Commit final pose on drag release (snap offscreen buffer to final size + debounce save)
             if let Some((hud, committed)) = inter.committed_pose {
                 apply_pose_to_cfg(&mut config.borrow_mut(), hud, committed);
-                match hud {
+                let (w, h) = match hud {
                     HudKind::Speak => {
                         cur_speak_pose = committed;
-                        maybe_resize_surface_for_aspect(&mut speak_hud.surface, committed.aspect_ratio);
+                        maybe_resize_surface_for_pose(&mut speak_hud.surface, &committed, 1);
+                        (speak_hud.surface.width(), speak_hud.surface.height())
                     }
                     HudKind::Translate => {
                         cur_translate_pose = committed;
-                        maybe_resize_surface_for_aspect(
-                            &mut translate_hud.surface,
-                            committed.aspect_ratio,
-                        );
+                        maybe_resize_surface_for_pose(&mut translate_hud.surface, &committed, 1);
+                        (translate_hud.surface.width(), translate_hud.surface.height())
                     }
-                }
+                };
                 *config_dirty_since.borrow_mut() = Some(Instant::now());
-                info!(?hud, width = committed.width_meters, aspect = committed.aspect_ratio, "Committed HUD transform");
+                info!(
+                    ?hud,
+                    width = committed.width_meters,
+                    aspect = committed.aspect_ratio,
+                    tex_w = w,
+                    tex_h = h,
+                    "Committed HUD transform"
+                );
             }
 
             // Update cursor overlay and forward pointer events only when not dragging
@@ -506,10 +656,20 @@ fn main() -> Result<()> {
             }
 
             if cur_speak {
-                upload_if_dirty(&mut vr, HudKind::Speak, &mut speak_hud.surface)?;
+                upload_if_dirty(
+                    &mut vr,
+                    HudKind::Speak,
+                    &mut speak_hud.surface,
+                    &mut speak_upload_state,
+                );
             }
             if cur_translate {
-                upload_if_dirty(&mut vr, HudKind::Translate, &mut translate_hud.surface)?;
+                upload_if_dirty(
+                    &mut vr,
+                    HudKind::Translate,
+                    &mut translate_hud.surface,
+                    &mut translate_upload_state,
+                );
             }
 
             // Debounced atomic config persistence
@@ -540,4 +700,45 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pose(width_meters: f32, aspect_ratio: f32) -> WindowPose {
+        WindowPose {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            offset_z: -0.9,
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            width_meters,
+            aspect_ratio,
+        }
+    }
+
+    #[test]
+    fn narrowing_keeps_pixel_height_stable_and_shrinks_width() {
+        let wide = hud_pixel_size_for_pose(&make_pose(0.42, 2.4)); // 0.42m x 0.175m
+        let narrow = hud_pixel_size_for_pose(&make_pose(0.25, 0.25 / 0.175)); // 0.25m x 0.175m
+        assert_eq!(wide, (840, 350));
+        assert_eq!(narrow, (500, 350));
+    }
+
+    #[test]
+    fn large_hud_respects_pixel_budget_and_aspect_ratio() {
+        let (w, h) = hud_pixel_size_for_pose(&make_pose(0.90, 1.0));
+        assert!(w >= h);
+        assert!((w as u64) * (h as u64) <= MAX_HUD_PIXELS as u64 + 2048);
+        assert_eq!(w, h);
+    }
+
+    #[test]
+    fn tiny_hud_respects_minimum_readable_dimensions() {
+        let (w, h) = hud_pixel_size_for_pose(&make_pose(0.15, 1.0));
+        assert!(w >= MIN_HUD_WIDTH_PX as u32);
+        assert!(h >= MIN_HUD_HEIGHT_PX as u32);
+        assert!(w >= h);
+    }
 }

@@ -1,5 +1,7 @@
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use vrc_core::WindowPose;
+use vrc_core::{HudKind, WindowPose};
+
+use crate::{Hand, IntersectionHit};
 
 /// Row-major 3x4 affine matrix matching OpenVR's `HmdMatrix34_t`.
 #[repr(C)]
@@ -67,9 +69,122 @@ pub fn matrix34_to_mat4(m: &Matrix34) -> Mat4 {
     ])
 }
 
+/// Analytically intersect a controller ray against an HMD-relative HUD quad using
+/// the exact physical width and uploaded texture aspect ratio (`tex_w : tex_h`).
+///
+/// This guarantees pixel-accurate `[0, 1] x [0, 1]` UV coordinates (`u=0` left, `v=0` bottom)
+/// regardless of whether the overlay uses `SetOverlayTexture` or `SetOverlayRaw`.
+pub fn intersect_hud_quad(
+    hud: HudKind,
+    hand: Hand,
+    ray_origin: Vec3,
+    ray_forward: Vec3,
+    hmd_world: Mat4,
+    pose: &WindowPose,
+    tex_size: (u32, u32),
+) -> Option<IntersectionHit> {
+    let hud_local = matrix34_to_mat4(&pose_to_hmd_matrix34(pose));
+    let hud_world = hmd_world * hud_local;
+    let plane_origin = hud_world.transform_point3(Vec3::ZERO);
+    let plane_right = hud_world.transform_vector3(Vec3::X).normalize_or_zero();
+    let plane_up = hud_world.transform_vector3(Vec3::Y).normalize_or_zero();
+    let plane_normal = hud_world.transform_vector3(Vec3::Z).normalize_or_zero();
+
+    // Only intersect the front face (+Z faces the HMD).
+    let denom = ray_forward.dot(plane_normal);
+    if denom >= -1e-5 {
+        return None;
+    }
+
+    let t = (plane_origin - ray_origin).dot(plane_normal) / denom;
+    if !(0.01..=5.0).contains(&t) {
+        return None;
+    }
+
+    let world_point = ray_origin + ray_forward * t;
+    let rel = world_point - plane_origin;
+    let local_x = rel.dot(plane_right);
+    let local_y = rel.dot(plane_up);
+
+    let width = pose.width_meters.max(0.05);
+    let height = if tex_size.0 > 0 && tex_size.1 > 0 {
+        width * (tex_size.1 as f32 / tex_size.0 as f32)
+    } else {
+        width / pose.aspect_ratio.max(0.1)
+    };
+
+    let u = local_x / width + 0.5;
+    let v = local_y / height + 0.5;
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+
+    Some(IntersectionHit {
+        hud,
+        hand,
+        u,
+        v,
+        distance: t,
+        world_point,
+        world_normal: plane_normal,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intersect_hud_quad_hits_center_and_rejects_outside() {
+        let pose = WindowPose {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            offset_z: -1.0,
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            width_meters: 0.40,
+            aspect_ratio: 2.0,
+        };
+        let hit = intersect_hud_quad(
+            HudKind::Speak,
+            Hand::Right,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Mat4::IDENTITY,
+            &pose,
+            (800, 400),
+        )
+        .expect("center ray should hit");
+        assert!((hit.u - 0.5).abs() < 1e-5);
+        assert!((hit.v - 0.5).abs() < 1e-5);
+        assert!((hit.distance - 1.0).abs() < 1e-5);
+
+        // Top-right inside edge: local_x = +0.18 (u=0.95), local_y = +0.09 (v=0.95)
+        let hit_tr = intersect_hud_quad(
+            HudKind::Speak,
+            Hand::Right,
+            Vec3::ZERO,
+            Vec3::new(0.18, 0.09, -1.0).normalize(),
+            Mat4::IDENTITY,
+            &pose,
+            (800, 400),
+        )
+        .expect("top-right ray should hit");
+        assert!((hit_tr.u - 0.95).abs() < 1e-3);
+        assert!((hit_tr.v - 0.95).abs() < 1e-3);
+
+        // Above visual quad (local_y = +0.15 > half_h = 0.10): must miss!
+        let miss = intersect_hud_quad(
+            HudKind::Speak,
+            Hand::Right,
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.15, -1.0).normalize(),
+            Mat4::IDENTITY,
+            &pose,
+            (800, 400),
+        );
+        assert!(miss.is_none());
+    }
 
     #[test]
     fn pose_translation_maps_to_last_column() {

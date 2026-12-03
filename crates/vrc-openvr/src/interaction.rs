@@ -1,7 +1,10 @@
 use glam::{Mat4, Vec3};
 use vrc_core::{HudKind, WindowPose};
 
-use crate::math::{clamp_pose, matrix34_to_mat4, pose_to_hmd_matrix34};
+use crate::math::{
+    clamp_pose, matrix34_to_mat4, pose_to_hmd_matrix34, MAX_ASPECT_RATIO, MAX_WIDTH_METERS,
+    MIN_ASPECT_RATIO, MIN_WIDTH_METERS,
+};
 use crate::{Hand, InputFrame, IntersectionHit};
 
 /// Outer horizontal border thickness (in normalized UV) treated as a resize hotzone.
@@ -289,30 +292,44 @@ impl InteractionController {
                         let dx = cur_x - *start_local_x;
                         let dy = cur_y - *start_local_y;
 
-                        let mut new_width = start_pose.width_meters;
-                        if edges.right {
-                            new_width += dx * 2.0;
-                        } else if edges.left {
-                            new_width -= dx * 2.0;
-                        }
-
+                        let start_width = start_pose.width_meters;
                         let start_height = start_pose.width_meters / start_pose.aspect_ratio;
-                        let mut new_height = start_height;
-                        if edges.top {
-                            new_height += dy * 2.0;
-                        } else if edges.bottom {
-                            new_height -= dy * 2.0;
-                        }
+                        let has_horiz = edges.left || edges.right;
+                        let has_vert = edges.top || edges.bottom;
 
-                        let clamped_width = new_width.clamp(0.15, 0.90);
-                        let new_aspect = if edges.top || edges.bottom {
-                            clamped_width / new_height.max(0.05)
+                        let (new_width, new_aspect) = if has_horiz && has_vert {
+                            // Corner drag: uniform scale keeping aspect ratio fixed.
+                            let signed_dx = if edges.right { dx } else { -dx };
+                            let signed_dy = if edges.top { dy } else { -dy };
+                            let scale_x = (start_width + signed_dx * 2.0) / start_width.max(0.05);
+                            let scale_y = (start_height + signed_dy * 2.0) / start_height.max(0.05);
+                            let scale = 0.5 * (scale_x + scale_y);
+                            let w = (start_width * scale).clamp(MIN_WIDTH_METERS, MAX_WIDTH_METERS);
+                            (w, start_pose.aspect_ratio)
+                        } else if has_horiz {
+                            // Left/right edge drag: change width only, keep physical height constant.
+                            let signed_dx = if edges.right { dx } else { -dx };
+                            let desired_width = start_width + signed_dx * 2.0;
+                            let min_w = MIN_WIDTH_METERS.max(start_height * MIN_ASPECT_RATIO);
+                            let max_w = MAX_WIDTH_METERS.min(start_height * MAX_ASPECT_RATIO);
+                            let w = if min_w <= max_w {
+                                desired_width.clamp(min_w, max_w)
+                            } else {
+                                desired_width.clamp(MIN_WIDTH_METERS, MAX_WIDTH_METERS)
+                            };
+                            (w, w / start_height.max(0.05))
                         } else {
-                            start_pose.aspect_ratio
+                            // Top/bottom edge drag: change height only, keep physical width constant.
+                            let signed_dy = if edges.top { dy } else { -dy };
+                            let desired_height = start_height + signed_dy * 2.0;
+                            let min_h = (start_width / MAX_ASPECT_RATIO).max(0.05);
+                            let max_h = (start_width / MIN_ASPECT_RATIO).max(min_h);
+                            let h = desired_height.clamp(min_h, max_h);
+                            (start_width, start_width / h)
                         };
 
                         let next = clamp_pose(WindowPose {
-                            width_meters: clamped_width,
+                            width_meters: new_width,
                             aspect_ratio: new_aspect,
                             ..*start_pose
                         });
@@ -470,16 +487,93 @@ mod tests {
         let out1 = ctrl.update(&input, Some(&hit), Some(hmd), pose, pose, false, false);
         assert_eq!(out1.resize_highlight, Some(HudKind::Speak));
 
-        // Drag right edge further right by +0.1m -> width grows by +0.2m (0.40 -> 0.60)
+        // Drag right edge further right by +0.1m -> width grows by +0.2m (0.40 -> 0.60),
+        // physical height stays constant at 0.20m -> aspect_ratio grows from 2.0 to 3.0.
         input.right.forward = Vec3::new(0.3, 0.0, -1.0).normalize();
         let out2 = ctrl.update(&input, None, Some(hmd), pose, pose, false, false);
         let (_, resized) = out2.pose_update.expect("expected resize update");
         assert!((resized.width_meters - 0.60).abs() < 0.01);
+        assert!((resized.aspect_ratio - 3.0).abs() < 0.05);
+        assert!(((resized.width_meters / resized.aspect_ratio) - 0.20).abs() < 0.005);
+
+        // Drag right edge inward by -0.05m from start -> width narrows to 0.30m, height stays 0.20m.
+        input.right.forward = Vec3::new(0.15, 0.0, -1.0).normalize();
+        let out_narrow = ctrl.update(&input, None, Some(hmd), resized, pose, false, false);
+        let (_, narrowed) = out_narrow.pose_update.expect("expected narrow update");
+        assert!((narrowed.width_meters - 0.30).abs() < 0.01);
+        assert!((narrowed.aspect_ratio - 1.5).abs() < 0.05);
+        assert!(((narrowed.width_meters / narrowed.aspect_ratio) - 0.20).abs() < 0.005);
 
         input.right.ui_drag = false;
-        let out3 = ctrl.update(&input, None, Some(hmd), resized, pose, false, false);
+        let out3 = ctrl.update(&input, None, Some(hmd), narrowed, pose, false, false);
         assert!(out3.committed_pose.is_some());
         assert_eq!(out3.resize_highlight, None);
+    }
+
+    #[test]
+    fn top_edge_resize_changes_height_only() {
+        let mut ctrl = InteractionController::new();
+        let pose = sample_pose(); // 0.40m x 0.20m (aspect 2.0)
+        let hmd = Mat4::IDENTITY;
+
+        let mut input = InputFrame::default();
+        input.right = HandInputState {
+            ui_drag: true,
+            pose_valid: true,
+            origin: Vec3::ZERO,
+            forward: Vec3::new(0.0, 0.10, -1.0).normalize(),
+            ..Default::default()
+        };
+        let hit = IntersectionHit {
+            hud: HudKind::Speak,
+            hand: Hand::Right,
+            u: 0.5,
+            v: 0.98,
+            distance: 1.0,
+            world_point: Vec3::new(0.0, 0.10, -1.0),
+            world_normal: Vec3::Z,
+        };
+
+        let _ = ctrl.update(&input, Some(&hit), Some(hmd), pose, pose, false, false);
+        // Drag top edge upward by +0.05m -> height grows from 0.20m to 0.30m, width stays 0.40m.
+        input.right.forward = Vec3::new(0.0, 0.15, -1.0).normalize();
+        let out = ctrl.update(&input, None, Some(hmd), pose, pose, false, false);
+        let (_, resized) = out.pose_update.expect("expected vertical resize update");
+        assert!((resized.width_meters - 0.40).abs() < 0.005);
+        assert!(((resized.width_meters / resized.aspect_ratio) - 0.30).abs() < 0.01);
+    }
+
+    #[test]
+    fn corner_resize_scales_uniformly() {
+        let mut ctrl = InteractionController::new();
+        let pose = sample_pose(); // 0.40m x 0.20m (aspect 2.0)
+        let hmd = Mat4::IDENTITY;
+
+        let mut input = InputFrame::default();
+        input.right = HandInputState {
+            ui_drag: true,
+            pose_valid: true,
+            origin: Vec3::ZERO,
+            forward: Vec3::new(0.20, 0.10, -1.0).normalize(),
+            ..Default::default()
+        };
+        let hit = IntersectionHit {
+            hud: HudKind::Speak,
+            hand: Hand::Right,
+            u: 0.98,
+            v: 0.98,
+            distance: 1.0,
+            world_point: Vec3::new(0.20, 0.10, -1.0),
+            world_normal: Vec3::Z,
+        };
+
+        let _ = ctrl.update(&input, Some(&hit), Some(hmd), pose, pose, false, false);
+        // Drag top-right corner outward to 1.5x (0.30, 0.15) -> width 0.60m, aspect stays 2.0.
+        input.right.forward = Vec3::new(0.30, 0.15, -1.0).normalize();
+        let out = ctrl.update(&input, None, Some(hmd), pose, pose, false, false);
+        let (_, resized) = out.pose_update.expect("expected corner resize update");
+        assert!((resized.width_meters - 0.60).abs() < 0.01);
+        assert!((resized.aspect_ratio - 2.0).abs() < 0.01);
     }
 
     #[test]

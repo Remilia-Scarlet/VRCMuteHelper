@@ -18,6 +18,8 @@ pub const VR_APPLICATION_OVERLAY: i32 = 2;
 pub const TRACKING_UNIVERSE_STANDING: i32 = 1;
 pub const TRACKED_DEVICE_INDEX_HMD: u32 = 0;
 pub const VR_EVENT_QUIT: u32 = 700;
+pub const TEXTURE_TYPE_DIRECTX: i32 = 0;
+pub const COLOR_SPACE_AUTO: i32 = 0;
 /// `k_nActionSetOverlayGlobalPriorityMin` from `openvr_capi.h` — required for an Overlay
 /// app to receive button/trigger input while a Scene app (VRChat) is running in foreground.
 pub const OVERLAY_GLOBAL_PRIORITY: i32 = 16_777_216;
@@ -76,6 +78,14 @@ pub struct VROverlayIntersectionParams_t {
     pub vSource: HmdVector3_t,
     pub vDirection: HmdVector3_t,
     pub eOrigin: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Texture_t {
+    pub handle: *mut c_void,
+    pub eType: i32,
+    pub eColorSpace: i32,
 }
 
 #[repr(C)]
@@ -181,7 +191,9 @@ pub struct VR_IVROverlay_FnTable {
         *const VROverlayIntersectionParams_t,
         *mut VROverlayIntersectionResults_t,
     ) -> bool,
-    _pad_54_to_61: [*const c_void; 8],
+    _pad_54_to_59: [*const c_void; 6],
+    pub SetOverlayTexture: extern "system" fn(VROverlayHandle_t, *const Texture_t) -> i32,
+    pub ClearOverlayTexture: extern "system" fn(VROverlayHandle_t) -> i32,
     pub SetOverlayRaw:
         extern "system" fn(VROverlayHandle_t, *const c_void, u32, u32, u32) -> i32,
 }

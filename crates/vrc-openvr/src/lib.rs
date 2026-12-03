@@ -1,4 +1,6 @@
 pub mod cursor;
+#[cfg(windows)]
+mod d3d11;
 mod ffi;
 pub mod interaction;
 pub mod math;

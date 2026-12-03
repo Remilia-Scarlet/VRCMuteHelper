@@ -75,10 +75,10 @@
 
 当任一 HUD 可见时，交互循环按 ~60–90Hz 运行（两窗口均隐藏时降频至 ~20Hz 仅轮询开关按键）：
 
-1. **左右手射线求交**：初始化时获取左右手输入源句柄（`GetInputSourceHandle("/user/hand/left")` 与 `"/user/hand/right"`），每帧通过 `ulRestrictToDevice` 分别查询左右手的 `PointerPose`、`UiClick` 与 `UiDrag`，对可见 HUD Overlay 调用 `ComputeOverlayIntersection`，得到归一化坐标 `(u, v) ∈ [0, 1] × [0, 1]`、3D 交点 `vPoint`、法线 `vNormal` 与距离 `d`（双窗口或双手同时命中时优先取正在操作或距离更近者）。
-2. **坐标映射与光标定位**：将 `(u, v)` 转换为 Slint 逻辑像素坐标 `(x = u * logical_w, y = (1.0 - v) * logical_h)`，同时判断落点是否位于边框缩放热区（外沿 6% 宽度）或顶部拖拽条；命中任意 HUD 时用 `vPoint + vNormal * 0.002` 更新 `vrcmutehelper.cursor` 的绝对位姿并显示，未命中时隐藏光标 Overlay。
+1. **左右手解析射线求交**：初始化时获取左右手输入源句柄（`GetInputSourceHandle("/user/hand/left")` 与 `"/user/hand/right"`），每帧通过 `ulRestrictToDevice` 分别查询左右手的 `PointerPose`、`UiClick` 与 `UiDrag`，并基于当帧 HMD 世界位姿、HUD 相对矩阵与实际纹理宽高比执行解析射线-平面求交（`intersect_hud_quad`），得到精确的 `(u, v) ∈ [0, 1] × [0, 1]`、3D 交点 `world_point`、法线 `world_normal` 与距离 `d`（双窗口或双手同时命中时优先取距离更近者）。
+2. **坐标映射与光标定位**：将 `(u, v)` 转换为 Slint 逻辑像素坐标 `(x = u * logical_w, y = (1.0 - v) * logical_h)`，同时判断落点是否位于边框缩放热区（左右 2.5% / 上下 3.5%）或顶部拖拽条；命中任意 HUD 时用 `world_point + world_normal * 0.002` 更新 `vrcmutehelper.cursor` 的绝对位姿并显示，未命中时隐藏光标 Overlay。
 3. **三态交互**：
    - **`Hover / Click`（交由 Slint 控件处理）**：当不在拖拽中时，把 `(x, y)` 与对应手柄的 `UiClick` 边沿事件注入 Slint 的 `MinimalSoftwareWindow`，驱动按钮悬停高亮与点击回调（仅当按钮状态或文本真正变化时才会触发 HUD 重绘）。
    - **`Moving`（拖移窗口）**：命中拖拽区并按住 `UiDrag` 时，保持窗口到头显的距离 `R`，将手柄射线在距离 `R` 处的世界坐标乘以头显位姿逆矩阵 `Hmd^-1`，实时更新 `(offset_x, offset_y, offset_z)` 并微调朝向头显中心。
-   - **`Resizing`（拉边/拉角缩放）**：命中边框/角点热区并按住 `UiDrag` 时，按落点相对中心增量更新 `width_meters`（钳制 `0.15m ~ 0.90m`）与宽高比（钳制 `1.0 ~ 3.5`）。
+   - **`Resizing`（四边单向调形 + 四角等比缩放）**：命中左右边时保持物理高度不变、仅调宽并同步更新 `aspect_ratio`；命中上下边时保持物理宽度不变、仅调高并同步更新 `aspect_ratio`；命中四角时按原纵横比做等比整体缩放（受 `width ∈ [0.15m, 0.90m]`、`aspect ∈ [1.0, 3.5]` 保护）。
 4. **防抖持久化**：松开 `UiDrag` 时发出 `TransformCommitted` 事件，通知配置服务防抖写回 `config.json`。

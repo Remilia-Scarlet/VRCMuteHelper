@@ -27,6 +27,7 @@ pub struct OffscreenSurface {
     height: u32,
     pixels: Vec<PremultipliedRgbaColor>,
     rgba_bytes: Vec<u8>,
+    retry_upload: bool,
 }
 
 impl OffscreenSurface {
@@ -41,6 +42,7 @@ impl OffscreenSurface {
             height,
             pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
             rgba_bytes: vec![0u8; pixel_count * 4],
+            retry_upload: false,
         }
     }
 
@@ -66,11 +68,21 @@ impl OffscreenSurface {
         self.pixels
             .resize(pixel_count, PremultipliedRgbaColor::default());
         self.rgba_bytes.resize(pixel_count * 4, 0);
+        // Explicitly request redraw so Slint re-renders immediately on the next frame
+        // (essential for live drag-resize preview when no UI properties changed).
+        self.window.request_redraw();
+        self.retry_upload = false;
     }
 
-    /// Advance Slint timers/animations and render only if the window has dirty regions.
+    /// Re-queue the last rendered RGBA buffer for upload after a transient backend failure.
+    pub fn mark_upload_failed(&mut self) {
+        self.retry_upload = true;
+    }
+
+    /// Advance Slint timers/animations and render only if the window has dirty regions
+    /// (or a previous upload was marked failed and needs retry).
     ///
-    /// Returns `Some(&[u8])` containing RGBA8 bytes when redrawn, or `None` if nothing changed.
+    /// Returns `Some(&[u8])` containing RGBA8 bytes when ready to upload, or `None` if nothing changed.
     pub fn render_if_needed(&mut self) -> Option<&[u8]> {
         slint::platform::update_timers_and_animations();
 
@@ -80,17 +92,23 @@ impl OffscreenSurface {
             renderer.render(pixels, width);
         });
 
-        if !redrawn {
-            return None;
+        if redrawn {
+            for (px, dst) in self.pixels.iter().zip(self.rgba_bytes.chunks_exact_mut(4)) {
+                dst[0] = px.red;
+                dst[1] = px.green;
+                dst[2] = px.blue;
+                dst[3] = px.alpha;
+            }
+            self.retry_upload = false;
+            return Some(&self.rgba_bytes);
         }
 
-        for (px, dst) in self.pixels.iter().zip(self.rgba_bytes.chunks_exact_mut(4)) {
-            dst[0] = px.red;
-            dst[1] = px.green;
-            dst[2] = px.blue;
-            dst[3] = px.alpha;
+        if self.retry_upload {
+            self.retry_upload = false;
+            return Some(&self.rgba_bytes);
         }
-        Some(&self.rgba_bytes)
+
+        None
     }
 
     pub fn inject_pointer_moved(&self, x: f32, y: f32) {
@@ -170,6 +188,15 @@ mod tests {
         // Second render with no changes should be skipped by dirty tracking.
         assert!(speak.surface.render_if_needed().is_none());
 
+        // Marking a transient upload failure must re-emit the buffered frame once.
+        speak.surface.mark_upload_failed();
+        let retried = speak
+            .surface
+            .render_if_needed()
+            .expect("retry after mark_upload_failed should re-emit buffer");
+        assert_eq!(retried, empty_frame.as_slice());
+        assert!(speak.surface.render_if_needed().is_none());
+
         // Dynamic CJK/Japanese/Cantonese text not present in `.slint` must actually change pixels.
         speak.ui.set_preview_text("你好こんばんは係呀".into());
         speak.ui.set_char_count(9);
@@ -194,5 +221,19 @@ mod tests {
             .expect("first translate render should produce a frame");
         assert_eq!(t_frame.len(), 960 * 540 * 4);
         assert!(t_frame.iter().any(|&b| b != 0));
+
+        // Resizing must immediately request a redraw and adapt both right & bottom borders.
+        speak.surface.resize(520, 460);
+        let resized = speak
+            .surface
+            .render_if_needed()
+            .expect("resize must trigger an immediate redraw");
+        assert_eq!(resized.len(), 520 * 460 * 4);
+        let right_mid_alpha = resized[(230 * 520 + 518) * 4 + 3];
+        let bottom_mid_alpha = resized[(458 * 520 + 260) * 4 + 3];
+        assert!(
+            right_mid_alpha > 0 && bottom_mid_alpha > 0,
+            "resized panel must reach right & bottom edges (right_a={right_mid_alpha}, bottom_a={bottom_mid_alpha})"
+        );
     }
 }
