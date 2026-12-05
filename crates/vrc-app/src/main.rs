@@ -1,3 +1,5 @@
+mod preview;
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,9 +23,9 @@ const MIN_HUD_WIDTH_PX: f32 = 440.0;
 const MIN_HUD_HEIGHT_PX: f32 = 240.0;
 const MAX_HUD_WIDTH_PX: f32 = 1024.0;
 const MAX_HUD_PIXELS: f32 = 520_000.0; // ~2.08 MB RGBA8, safely within SteamVR SetOverlayRaw IPC limits
-const LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(80);
-const LIVE_RESIZE_MIN_DELTA_PX: u32 = 16;
-const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+pub(crate) const LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(80);
+pub(crate) const LIVE_RESIZE_MIN_DELTA_PX: u32 = 16;
+pub(crate) const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct HudUploadState {
@@ -75,7 +77,7 @@ fn hud_pixel_size_for_pose(pose: &WindowPose) -> (u32, u32) {
     (w_px, h_px)
 }
 
-fn speak_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
+pub(crate) fn speak_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
     clamp_pose(WindowPose {
         offset_x: cfg.windows.speak.offset_x,
         offset_y: cfg.windows.speak.offset_y,
@@ -87,7 +89,7 @@ fn speak_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
     })
 }
 
-fn translate_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
+pub(crate) fn translate_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
     clamp_pose(WindowPose {
         offset_x: cfg.windows.translate.offset_x,
         offset_y: cfg.windows.translate.offset_y,
@@ -99,7 +101,7 @@ fn translate_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
     })
 }
 
-fn apply_pose_to_cfg(cfg: &mut AppConfig, hud: HudKind, pose: WindowPose) {
+pub(crate) fn apply_pose_to_cfg(cfg: &mut AppConfig, hud: HudKind, pose: WindowPose) {
     match hud {
         HudKind::Speak => {
             cfg.windows.speak.offset_x = pose.offset_x;
@@ -122,7 +124,7 @@ fn apply_pose_to_cfg(cfg: &mut AppConfig, hud: HudKind, pose: WindowPose) {
     }
 }
 
-fn maybe_resize_surface_for_pose(
+pub(crate) fn maybe_resize_surface_for_pose(
     surface: &mut OffscreenSurface,
     pose: &WindowPose,
     min_delta_px: u32,
@@ -213,7 +215,8 @@ fn upload_if_dirty(
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let debug_mode = args.iter().any(|a| a == "--debug");
-    let demo_mode = args.iter().any(|a| a == "--demo" || a == "--show");
+    let preview_mode = args.iter().any(|a| a == "--preview" || a == "--desktop");
+    let demo_mode = preview_mode || args.iter().any(|a| a == "--demo" || a == "--show");
 
     if let Some(log_path) = logging::init_logging(debug_mode) {
         info!(path = %log_path.display(), "Debug file logging enabled");
@@ -250,36 +253,38 @@ fn main() -> Result<()> {
     // Shared UI action flags driven by Slint button callbacks
     let speak_visible = Rc::new(RefCell::new(demo_mode));
     let translate_visible = Rc::new(RefCell::new(demo_mode));
+    let translate_items: Rc<VecModel<SubtitleItem>> = Rc::new(VecModel::default());
+    translate_hud
+        .ui
+        .set_items(ModelRc::from(Rc::clone(&translate_items)));
 
     if demo_mode {
         let sample = "你好 VRChat！这是 Speak 预览测试，点下面按钮可直接发送到 Chatbox";
-        speak_hud.ui.set_status_text("演示模式".into());
+        let mode_label = if preview_mode { "桌面预览" } else { "演示模式" };
+        speak_hud.ui.set_status_text(mode_label.into());
         speak_hud.ui.set_status_level(1);
         speak_hud.ui.set_preview_text(sample.into());
         speak_hud.ui.set_char_count(sample.chars().count() as i32);
 
-        translate_hud.ui.set_status_text("演示模式".into());
+        translate_hud.ui.set_status_text(mode_label.into());
         translate_hud.ui.set_status_level(1);
-        let demo_items = Rc::new(VecModel::from(vec![
-            SubtitleItem {
-                speaker_id: "S1".into(),
-                speaker_color: vrc_render::Color::from_rgb_u8(56, 189, 248),
-                source_lang: "ja".into(),
-                original_text: "こんばんは！このワールドきれいですね。".into(),
-                translated_text: "晚上好！这个世界真漂亮啊。".into(),
-                is_final: true,
-            },
-            SubtitleItem {
-                speaker_id: "S2".into(),
-                speaker_color: vrc_render::Color::from_rgb_u8(251, 146, 60),
-                source_lang: "yue".into(),
-                original_text: "係呀，不如一陣間影張相啦！".into(),
-                translated_text: "是啊，不如待会儿一起拍张照吧！".into(),
-                is_final: true,
-            },
-        ]));
-        translate_hud.ui.set_items(ModelRc::from(demo_items));
-        info!("--demo mode enabled: both HUDs will start visible with sample content");
+        translate_items.push(SubtitleItem {
+            speaker_id: "S1".into(),
+            speaker_color: vrc_render::Color::from_rgb_u8(56, 189, 248),
+            source_lang: "ja".into(),
+            original_text: "こんばんは！このワールドきれいですね。".into(),
+            translated_text: "晚上好！这个世界真漂亮啊。".into(),
+            is_final: true,
+        });
+        translate_items.push(SubtitleItem {
+            speaker_id: "S2".into(),
+            speaker_color: vrc_render::Color::from_rgb_u8(251, 146, 60),
+            source_lang: "yue".into(),
+            original_text: "係呀，不如一陣間影張相啦！".into(),
+            translated_text: "是啊，不如待会儿一起拍张照吧！".into(),
+            is_final: true,
+        });
+        info!(preview_mode, "Sample content enabled: both HUDs start visible");
     }
     let config_dirty_since: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
 
@@ -355,11 +360,33 @@ fn main() -> Result<()> {
         });
     }
 
+    if preview_mode {
+        #[cfg(windows)]
+        {
+            return preview::run_desktop_preview(
+                config,
+                &config_path,
+                config_dirty_since,
+                &mut speak_hud,
+                &mut translate_hud,
+                translate_items,
+                speak_visible,
+                translate_visible,
+                &mut cur_speak_pose,
+                &mut cur_translate_pose,
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            anyhow::bail!("--preview mode is currently supported on Windows only");
+        }
+    }
+
     let assets_dir = resolve_openvr_assets_dir();
     let mut vr = match SteamVrRuntime::connect(&assets_dir) {
         Ok(rt) => rt,
         Err(OpenVrError::NotRunning) => {
-            warn!("SteamVR is not currently running; start SteamVR and relaunch vrc-app");
+            warn!("SteamVR is not currently running; start SteamVR and relaunch vrc-app (or run with --preview for desktop preview mode)");
             return Ok(());
         }
         Err(err) => {

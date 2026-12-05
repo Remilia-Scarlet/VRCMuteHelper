@@ -55,7 +55,10 @@ VRCMuteHelper/
 ## 调试运行方式
 
 ```powershell
-# 演示模式（双窗口默认显示示例内容，便于在 VR 中测试交互）
+# 桌面 3D 预览模式（无需 SteamVR / 头显，支持左键点击、右键拖移与拉边缩放、滚轮调远近；快捷键 1/2/Space/O/R/Esc）
+cargo run --bin vrc-app -- --preview
+
+# VR 演示模式（双窗口默认显示示例内容，便于在 SteamVR 中测试交互）
 cargo run --bin vrc-app -- --demo
 
 # 开启详细调试日志（终端仅输出 INFO/WARN/ERROR，全量 DEBUG 写入 logs/debug.log）
@@ -64,4 +67,4 @@ cargo run --bin vrc-app -- --demo --debug
 
 ## 后续打磨待办（UI / 体验）
 
-- **窗口字号放大**：当前 [ui/speak_hud.slint](ui/speak_hud.slint) 与 [ui/translate_hud.slint](ui/translate_hud.slint) 字号在 VR 中略偏小，后续结合真实语音/字幕测试统一调大一档并接入 `config.json` 中的 `font_size`。
+- **字号配置联动**：[ui/translate_hud.slint](ui/translate_hud.slint) 已改为说话人左置分栏并放大译文（`30px`）/ 原文（`22px`）字号；后续结合真实语音/字幕测试微调 [ui/speak_hud.slint](ui/speak_hud.slint) 并将两窗口字号接入 `config.json` 中的 `font_size`。

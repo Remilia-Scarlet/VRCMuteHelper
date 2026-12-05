@@ -8,7 +8,7 @@ use slint::{LogicalPosition, PhysicalSize};
 use thiserror::Error;
 
 pub use platform::VrcSlintPlatform;
-pub use slint::{Color, ComponentHandle, ModelRc, VecModel};
+pub use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 
 slint::include_modules!();
 
@@ -52,6 +52,11 @@ impl OffscreenSurface {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Access the most recently rendered premultiplied RGBA8 pixel buffer.
+    pub fn rgba_bytes(&self) -> &[u8] {
+        &self.rgba_bytes
     }
 
     /// Resize the backing pixel buffer (call debounced after drag-resize finishes).
@@ -215,12 +220,55 @@ mod tests {
         );
 
         let mut translate = TranslateHudHost::new(960, 540).expect("create TranslateHudHost");
-        let t_frame = translate
+        let t_empty = translate
             .surface
             .render_if_needed()
-            .expect("first translate render should produce a frame");
-        assert_eq!(t_frame.len(), 960 * 540 * 4);
-        assert!(t_frame.iter().any(|&b| b != 0));
+            .expect("first translate render should produce a frame")
+            .to_vec();
+        assert_eq!(t_empty.len(), 960 * 540 * 4);
+        assert!(t_empty.iter().any(|&b| b != 0));
+
+        // Populated bilingual subtitle items with side-by-side speaker column must render visibly
+        // and adapt cleanly when narrowed.
+        let items = Rc::new(VecModel::from(vec![
+            SubtitleItem {
+                speaker_id: "S1".into(),
+                speaker_color: Color::from_rgb_u8(56, 189, 248),
+                source_lang: "ja".into(),
+                original_text: "こんばんは！このワールドきれいですね。".into(),
+                translated_text: "晚上好！这个世界真漂亮啊。".into(),
+                is_final: true,
+            },
+            SubtitleItem {
+                speaker_id: "S2".into(),
+                speaker_color: Color::from_rgb_u8(251, 146, 60),
+                source_lang: "yue".into(),
+                original_text: "係呀，不如一陣間影張相啦！".into(),
+                translated_text: "是啊，不如待会儿一起拍张照吧！".into(),
+                is_final: true,
+            },
+        ]));
+        translate.ui.set_items(ModelRc::from(items));
+        let t_items = translate
+            .surface
+            .render_if_needed()
+            .expect("setting subtitle items should trigger redraw");
+        let t_diff = t_empty
+            .chunks_exact(4)
+            .zip(t_items.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            t_diff > 2000,
+            "expected enlarged bilingual subtitle cards to render visibly (diff_pixels={t_diff})"
+        );
+
+        translate.surface.resize(520, 460);
+        let t_narrow = translate
+            .surface
+            .render_if_needed()
+            .expect("narrow translate resize should trigger redraw");
+        assert_eq!(t_narrow.len(), 520 * 460 * 4);
 
         // Resizing must immediately request a redraw and adapt both right & bottom borders.
         speak.surface.resize(520, 460);

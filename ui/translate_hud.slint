@@ -35,18 +35,18 @@ export component TranslateHud inherits Window {
         clip: true;
 
         VerticalLayout {
-            padding: 14px;
-            spacing: 10px;
+            padding: 10px;
+            spacing: 8px;
 
             // Minimal top bar
             Rectangle {
-                height: 40px;
+                height: 36px;
                 border-radius: 10px;
                 background: Theme.header-bg;
 
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 12px;
+                    padding-left: 12px;
+                    padding-right: 10px;
                     spacing: 10px;
                     alignment: space-between;
 
@@ -68,7 +68,7 @@ export component TranslateHud inherits Window {
                         Text {
                             text: "Translate · " + root.status-text;
                             color: Theme.text-primary;
-                            font-size: 17px;
+                            font-size: 16px;
                             font-weight: 600;
                             vertical-alignment: center;
                         }
@@ -80,7 +80,7 @@ export component TranslateHud inherits Window {
 
                         Rectangle {
                             width: 64px;
-                            height: 28px;
+                            height: 26px;
                             y: (parent.height - self.height) / 2;
                             border-radius: 8px;
                             background: lock-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
@@ -98,7 +98,7 @@ export component TranslateHud inherits Window {
 
                         Rectangle {
                             width: 64px;
-                            height: 28px;
+                            height: 26px;
                             y: (parent.height - self.height) / 2;
                             border-radius: 8px;
                             background: close-touch.has-hover ? Theme.accent-danger-hover : Theme.accent-danger;
@@ -125,14 +125,17 @@ export component TranslateHud inherits Window {
                 if root.items.length == 0 : Text {
                     text: "等待 VRChat 语音输入...";
                     color: Theme.text-muted;
-                    font-size: 20px;
+                    font-size: 26px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
 
                 VerticalLayout {
-                    spacing: 8px;
-                    alignment: end;
+                    x: 0px;
+                    width: parent.width;
+                    y: parent.height - self.preferred-height;
+                    height: self.preferred-height;
+                    spacing: 6px;
 
                     for item in root.items : Rectangle {
                         border-radius: 10px;
@@ -140,49 +143,64 @@ export component TranslateHud inherits Window {
                         border-width: 1px;
                         border-color: Theme.border-color;
 
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 4px;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 10px;
 
-                            HorizontalLayout {
-                                spacing: 8px;
+                            // Speaker badge & language column in front of text
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                padding-top: 5px;
+                                spacing: 6px;
                                 alignment: start;
 
                                 Rectangle {
-                                    width: 44px;
-                                    height: 22px;
+                                    width: 52px;
+                                    height: 28px;
                                     border-radius: Theme.radius-chip;
                                     background: item.speaker-color;
                                     Text {
                                         text: item.speaker-id;
                                         color: #0b1018;
-                                        font-size: 13px;
+                                        font-size: 16px;
                                         font-weight: 700;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
                                 }
 
-                                Text {
+                                if item.source-lang != "" : Text {
+                                    width: 52px;
                                     text: item.source-lang;
                                     color: Theme.text-muted;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
                                 }
                             }
 
-                            Text {
-                                text: item.translated-text;
-                                color: item.is-final ? Theme.text-primary : Theme.text-secondary;
-                                font-size: 21px;
-                                wrap: word-wrap;
-                            }
+                            // Enlarged translated and original text
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                alignment: start;
 
-                            if root.show-original && item.original-text != "" : Text {
-                                text: item.original-text;
-                                color: Theme.text-secondary;
-                                font-size: 15px;
-                                wrap: word-wrap;
+                                Text {
+                                    text: item.translated-text;
+                                    color: item.is-final ? Theme.text-primary : Theme.text-secondary;
+                                    font-size: 30px;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.show-original && item.original-text != "" : Text {
+                                    text: item.original-text;
+                                    color: Theme.text-secondary;
+                                    font-size: 22px;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
                     }

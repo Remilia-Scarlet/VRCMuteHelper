@@ -4295,6 +4295,7 @@ name = "vrc-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "glam",
  "tokio",
  "tracing",
  "vrc-audio",
@@ -4302,6 +4303,7 @@ dependencies = [
  "vrc-openvr",
  "vrc-render",
  "vrc-speech",
+ "windows",
 ]
 
 [[package]]
