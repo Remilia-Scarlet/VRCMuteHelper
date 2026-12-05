@@ -8,7 +8,8 @@ use slint::{LogicalPosition, PhysicalSize};
 use thiserror::Error;
 
 pub use platform::VrcSlintPlatform;
-pub use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
+pub use slint::platform::Key;
+pub use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 slint::include_modules!();
 
@@ -70,8 +71,10 @@ impl OffscreenSurface {
         self.height = height;
         self.window.set_size(PhysicalSize::new(width, height));
         let pixel_count = (width as usize) * (height as usize);
+        self.pixels.clear();
         self.pixels
             .resize(pixel_count, PremultipliedRgbaColor::default());
+        self.rgba_bytes.clear();
         self.rgba_bytes.resize(pixel_count * 4, 0);
         // Explicitly request redraw so Slint re-renders immediately on the next frame
         // (essential for live drag-resize preview when no UI properties changed).
@@ -139,6 +142,28 @@ impl OffscreenSurface {
     pub fn inject_pointer_exited(&self) {
         self.window.dispatch_event(WindowEvent::PointerExited);
     }
+
+    pub fn inject_pointer_scrolled(&self, x: f32, y: f32, delta_x: f32, delta_y: f32) {
+        self.window.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(x, y),
+            delta_x,
+            delta_y,
+        });
+    }
+
+    pub fn inject_key_pressed(&self, text: SharedString) {
+        self.window.dispatch_event(WindowEvent::KeyPressed { text });
+    }
+
+    pub fn inject_key_released(&self, text: SharedString) {
+        self.window
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    pub fn inject_window_active(&self, active: bool) {
+        self.window
+            .dispatch_event(WindowEvent::WindowActiveChanged(active));
+    }
 }
 
 /// Offscreen renderer host for the Speak HUD.
@@ -166,6 +191,22 @@ pub struct TranslateHudHost {
 impl TranslateHudHost {
     pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
         let ui = TranslateHud::new()?;
+        let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;
+        let surface = OffscreenSurface::new(window, width, height);
+        ui.window().show()?;
+        Ok(Self { ui, surface })
+    }
+}
+
+/// Offscreen renderer host for the desktop Settings window.
+pub struct SettingsWindowHost {
+    pub ui: SettingsWindow,
+    pub surface: OffscreenSurface,
+}
+
+impl SettingsWindowHost {
+    pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
+        let ui = SettingsWindow::new()?;
         let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;
         let surface = OffscreenSurface::new(window, width, height);
         ui.window().show()?;
@@ -202,7 +243,15 @@ mod tests {
         assert_eq!(retried, empty_frame.as_slice());
         assert!(speak.surface.render_if_needed().is_none());
 
-        // Dynamic CJK/Japanese/Cantonese text not present in `.slint` must actually change pixels.
+        // Dynamic CJK/Japanese/Cantonese text, mic name, status dot, and waveform bars must rasterize visibly.
+        speak.ui.set_status_text("识别中".into());
+        speak.ui.set_status_level(1);
+        speak.ui.set_mic_name("Microphone (Yeti Nano)".into());
+        speak.ui.set_vad_active(true);
+        let bars = Rc::new(VecModel::from(vec![
+            0.1f32, 0.3, 0.6, 0.9, 0.5, 0.2, 0.7, 1.0, 0.4, 0.2, 0.8, 0.6, 0.3, 0.1,
+        ]));
+        speak.ui.set_wave_bars(ModelRc::from(bars));
         speak.ui.set_preview_text("你好こんばんは係呀".into());
         speak.ui.set_char_count(9);
         let text_frame = speak
@@ -282,6 +331,32 @@ mod tests {
         assert!(
             right_mid_alpha > 0 && bottom_mid_alpha > 0,
             "resized panel must reach right & bottom edges (right_a={right_mid_alpha}, bottom_a={bottom_mid_alpha})"
+        );
+
+        let mut settings = SettingsWindowHost::new(760, 600).expect("create SettingsWindowHost");
+        settings
+            .ui
+            .set_config_path("C:\\Users\\demo\\AppData\\Roaming\\VRCMuteHelper\\config.json".into());
+        let s_frame = settings
+            .surface
+            .render_if_needed()
+            .expect("first settings render should produce a frame");
+        assert_eq!(s_frame.len(), 760 * 600 * 4);
+        assert!(s_frame.iter().any(|&b| b != 0));
+
+        // Resizing SettingsWindow to an odd width/height must repaint cleanly at the new stride
+        // with no black bottom/right margin and no stale-stride shearing.
+        settings.surface.resize(917, 683);
+        let s_resized = settings
+            .surface
+            .render_if_needed()
+            .expect("settings resize must trigger a full redraw");
+        assert_eq!(s_resized.len(), 917 * 683 * 4);
+        let br_idx = ((683 - 2) * 917 + (917 - 2)) * 4;
+        assert!(
+            s_resized[br_idx + 3] == 255
+                && (s_resized[br_idx] != 0 || s_resized[br_idx + 1] != 0 || s_resized[br_idx + 2] != 0),
+            "resized settings window must fill entire new viewport cleanly"
         );
     }
 }

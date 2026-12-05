@@ -1,4 +1,7 @@
 mod preview;
+#[cfg(windows)]
+mod settings_desktop;
+mod speak_session;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -8,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tracing::{debug, info, warn};
-use vrc_core::{logging, AppConfig, HudKind, OscClient, WindowPose};
+use vrc_core::{logging, AppConfig, HudKind, UsageStats, WindowPose};
 use vrc_openvr::math::{clamp_pose, pose_to_hmd_matrix34};
 use vrc_openvr::{
     classify_hit_zone, Hand, InteractionController, OpenVrBackend, OpenVrError, SteamVrRuntime,
@@ -17,6 +20,10 @@ use vrc_render::{
     ComponentHandle, ModelRc, OffscreenSurface, SpeakHudHost, SubtitleItem, TranslateHudHost,
     VecModel, VrcSlintPlatform,
 };
+
+#[cfg(windows)]
+use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
+use crate::speak_session::{SpeakCommand, SpeakController};
 
 const HUD_PIXELS_PER_METER: f32 = 2000.0;
 const MIN_HUD_WIDTH_PX: f32 = 440.0;
@@ -216,7 +223,6 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let debug_mode = args.iter().any(|a| a == "--debug");
     let preview_mode = args.iter().any(|a| a == "--preview" || a == "--desktop");
-    let demo_mode = preview_mode || args.iter().any(|a| a == "--demo" || a == "--show");
 
     if let Some(log_path) = logging::init_logging(debug_mode) {
         info!(path = %log_path.display(), "Debug file logging enabled");
@@ -225,9 +231,11 @@ fn main() -> Result<()> {
     let config_path = AppConfig::resolve_path()?;
     let config = Rc::new(RefCell::new(AppConfig::load_or_create(&config_path)?));
     info!(path = %config_path.display(), "Loaded VRCMuteHelper config");
-
-    let osc = Rc::new(RefCell::new(OscClient::new(config.borrow().osc.clone())?));
-    info!(target = %osc.borrow().target_addr(), "Initialized VRChat OSC client");
+    info!(
+        host = %config.borrow().osc.host,
+        port = config.borrow().osc.port,
+        "Configured VRChat OSC target"
+    );
 
     VrcSlintPlatform::install()?;
 
@@ -240,6 +248,9 @@ fn main() -> Result<()> {
     speak_hud
         .ui
         .set_max_chars(config.borrow().osc.max_chars_per_message as i32);
+    speak_hud
+        .ui
+        .set_auto_send(config.borrow().osc.auto_send);
     speak_hud.ui.set_locked(config.borrow().windows.speak.locked);
 
     let mut translate_hud = TranslateHudHost::new(initial_translate_w, initial_translate_h)?;
@@ -251,22 +262,19 @@ fn main() -> Result<()> {
         .set_locked(config.borrow().windows.translate.locked);
 
     // Shared UI action flags driven by Slint button callbacks
-    let speak_visible = Rc::new(RefCell::new(demo_mode));
-    let translate_visible = Rc::new(RefCell::new(demo_mode));
+    let speak_visible = Rc::new(RefCell::new(preview_mode));
+    let translate_visible = Rc::new(RefCell::new(preview_mode));
     let translate_items: Rc<VecModel<SubtitleItem>> = Rc::new(VecModel::default());
     translate_hud
         .ui
         .set_items(ModelRc::from(Rc::clone(&translate_items)));
 
-    if demo_mode {
-        let sample = "你好 VRChat！这是 Speak 预览测试，点下面按钮可直接发送到 Chatbox";
-        let mode_label = if preview_mode { "桌面预览" } else { "演示模式" };
-        speak_hud.ui.set_status_text(mode_label.into());
-        speak_hud.ui.set_status_level(1);
-        speak_hud.ui.set_preview_text(sample.into());
-        speak_hud.ui.set_char_count(sample.chars().count() as i32);
+    let usage_path = UsageStats::path_beside_config(&config_path);
+    let mut speak_ctrl = SpeakController::spawn(&config.borrow(), usage_path)?;
+    speak_ctrl.attach_hud(&speak_hud);
 
-        translate_hud.ui.set_status_text(mode_label.into());
+    if preview_mode {
+        translate_hud.ui.set_status_text("桌面预览".into());
         translate_hud.ui.set_status_level(1);
         translate_items.push(SubtitleItem {
             speaker_id: "S1".into(),
@@ -284,33 +292,47 @@ fn main() -> Result<()> {
             translated_text: "是啊，不如待会儿一起拍张照吧！".into(),
             is_final: true,
         });
-        info!(preview_mode, "Sample content enabled: both HUDs start visible");
+        info!("Desktop --preview mode: Speak uses live mic + Bailian; Translate shows sample subtitles");
     }
     let config_dirty_since: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
 
     {
-        let osc_ref = Rc::clone(&osc);
+        let cmd_tx = speak_ctrl.command_sender();
         let ui_weak = speak_hud.ui.as_weak();
         speak_hud.ui.on_send_clicked(move || {
             info!("Slint callback fired: SpeakHud::send_clicked");
             if let Some(ui) = ui_weak.upgrade() {
                 let text = ui.get_preview_text().to_string();
                 if !text.trim().is_empty() {
-                    if let Err(err) = osc_ref.borrow_mut().send_chatbox_input(&text, true) {
-                        warn!(%err, "Failed to send chatbox message via OSC");
-                    } else {
-                        info!(chars = text.chars().count(), "Sent preview text to VRChat OSC");
-                        ui.set_preview_text("".into());
-                        ui.set_char_count(0);
-                    }
+                    let _ = cmd_tx.send(SpeakCommand::SendText(text));
+                    ui.set_preview_text("".into());
+                    ui.set_char_count(0);
                 }
             }
         });
     }
     {
+        let cmd_tx = speak_ctrl.command_sender();
+        let ui_weak = speak_hud.ui.as_weak();
+        let cfg = Rc::clone(&config);
+        let dirty = Rc::clone(&config_dirty_since);
+        speak_hud.ui.on_toggle_auto_send(move || {
+            info!("Slint callback fired: SpeakHud::toggle_auto_send");
+            if let Some(ui) = ui_weak.upgrade() {
+                let next = !ui.get_auto_send();
+                ui.set_auto_send(next);
+                cfg.borrow_mut().osc.auto_send = next;
+                let _ = cmd_tx.send(SpeakCommand::SetAutoSend(next));
+                *dirty.borrow_mut() = Some(Instant::now());
+            }
+        });
+    }
+    {
+        let cmd_tx = speak_ctrl.command_sender();
         let ui_weak = speak_hud.ui.as_weak();
         speak_hud.ui.on_clear_clicked(move || {
             info!("Slint callback fired: SpeakHud::clear_clicked");
+            let _ = cmd_tx.send(SpeakCommand::Clear);
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_preview_text("".into());
                 ui.set_char_count(0);
@@ -360,10 +382,19 @@ fn main() -> Result<()> {
         });
     }
 
+    #[cfg(windows)]
+    let mut desktop_settings = DesktopSettingsHost::open(
+        Rc::clone(&config),
+        &config_path,
+        Rc::clone(&speak_visible),
+        Rc::clone(&translate_visible),
+    )?;
+
     if preview_mode {
         #[cfg(windows)]
         {
-            return preview::run_desktop_preview(
+            desktop_settings.set_banner("桌面 3D 预览已联动：调整坐标或保存 Key 将实时生效", 0);
+            let res = preview::run_desktop_preview(
                 config,
                 &config_path,
                 config_dirty_since,
@@ -374,7 +405,11 @@ fn main() -> Result<()> {
                 translate_visible,
                 &mut cur_speak_pose,
                 &mut cur_translate_pose,
+                &mut speak_ctrl,
+                &mut desktop_settings,
             );
+            speak_ctrl.shutdown();
+            return res;
         }
         #[cfg(not(windows))]
         {
@@ -383,17 +418,166 @@ fn main() -> Result<()> {
     }
 
     let assets_dir = resolve_openvr_assets_dir();
-    let mut vr = match SteamVrRuntime::connect(&assets_dir) {
-        Ok(rt) => rt,
+    let vr_opt = match SteamVrRuntime::connect(&assets_dir) {
+        Ok(rt) => Some(rt),
         Err(OpenVrError::NotRunning) => {
-            warn!("SteamVR is not currently running; start SteamVR and relaunch vrc-app (or run with --preview for desktop preview mode)");
-            return Ok(());
+            warn!("SteamVR is not currently running; keeping desktop settings console open");
+            #[cfg(windows)]
+            desktop_settings.set_banner(
+                "未检测到 SteamVR：当前可先配置 Key / Base URL 与 VR 坐标（启动 SteamVR 后重启生效）",
+                0,
+            );
+            None
         }
         Err(err) => {
-            warn!(%err, "Could not attach to SteamVR");
-            return Ok(());
+            warn!(%err, "Could not attach to SteamVR; keeping desktop settings console open");
+            #[cfg(windows)]
+            desktop_settings.set_banner(format!("SteamVR 未连接: {err}"), 3);
+            None
         }
     };
+
+    // If SteamVR is not running, still run the non-VR desktop console loop cleanly.
+    let Some(mut vr) = vr_opt else {
+        #[cfg(windows)]
+        {
+            let cmd_tx = speak_ctrl.command_sender();
+            while !desktop_settings.is_closed() {
+                let actions = desktop_settings.tick(true);
+                for act in actions {
+                    match act {
+                        SettingsAction::PoseUpdated { .. } => {
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                        }
+                        SettingsAction::ResetPose(hud) => {
+                            let def = AppConfig::default();
+                            {
+                                let mut cfg = config.borrow_mut();
+                                match hud {
+                                    HudKind::Speak => cfg.windows.speak = def.windows.speak,
+                                    HudKind::Translate => {
+                                        cfg.windows.translate = def.windows.translate
+                                    }
+                                }
+                            }
+                            desktop_settings.sync_pose_view(
+                                &config.borrow(),
+                                *speak_visible.borrow(),
+                                *translate_visible.borrow(),
+                            );
+                            desktop_settings.persist_and_report(
+                                &config.borrow(),
+                                &config_path,
+                                "已重置所选窗口坐标并保存",
+                            );
+                        }
+                        SettingsAction::ResetAllPoses => {
+                            let def = AppConfig::default();
+                            config.borrow_mut().windows = def.windows;
+                            desktop_settings.sync_pose_view(
+                                &config.borrow(),
+                                *speak_visible.borrow(),
+                                *translate_visible.borrow(),
+                            );
+                            desktop_settings.persist_and_report(
+                                &config.borrow(),
+                                &config_path,
+                                "已重置全部窗口坐标并保存",
+                            );
+                        }
+                        SettingsAction::ToggleVisible(hud) => {
+                            match hud {
+                                HudKind::Speak => {
+                                    let mut v = speak_visible.borrow_mut();
+                                    *v = !*v;
+                                }
+                                HudKind::Translate => {
+                                    let mut v = translate_visible.borrow_mut();
+                                    *v = !*v;
+                                }
+                            }
+                            desktop_settings.sync_pose_view(
+                                &config.borrow(),
+                                *speak_visible.borrow(),
+                                *translate_visible.borrow(),
+                            );
+                        }
+                        SettingsAction::ToggleLocked(hud) => {
+                            {
+                                let mut cfg = config.borrow_mut();
+                                match hud {
+                                    HudKind::Speak => {
+                                        cfg.windows.speak.locked = !cfg.windows.speak.locked;
+                                        speak_hud.ui.set_locked(cfg.windows.speak.locked);
+                                    }
+                                    HudKind::Translate => {
+                                        cfg.windows.translate.locked = !cfg.windows.translate.locked;
+                                        translate_hud.ui.set_locked(cfg.windows.translate.locked);
+                                    }
+                                }
+                            }
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                            desktop_settings.sync_pose_view(
+                                &config.borrow(),
+                                *speak_visible.borrow(),
+                                *translate_visible.borrow(),
+                            );
+                        }
+                        SettingsAction::ModelsSaved { speak } => {
+                            let _ = cmd_tx.send(SpeakCommand::UpdateProviderConfig(speak));
+                            desktop_settings.persist_and_report(
+                                &config.borrow(),
+                                &config_path,
+                                "模型配置已保存到 config.json",
+                            );
+                        }
+                        SettingsAction::AudioSaved { audio } => {
+                            let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio));
+                            desktop_settings.persist_and_report(
+                                &config.borrow(),
+                                &config_path,
+                                "麦克风与 VAD 设置已保存",
+                            );
+                        }
+                        SettingsAction::ResetUsage => {
+                            let _ = cmd_tx.send(SpeakCommand::ResetUsage);
+                            desktop_settings.set_banner("已清零本地语音消耗统计", 1);
+                        }
+                        SettingsAction::SaveConfigNow => {
+                            *config_dirty_since.borrow_mut() = None;
+                            desktop_settings.persist_and_report(
+                                &config.borrow(),
+                                &config_path,
+                                "配置已保存到 config.json",
+                            );
+                        }
+                    }
+                }
+
+                let _ = speak_ctrl.poll_ui(&speak_hud);
+                if let Some(snap) = speak_ctrl.take_usage_update() {
+                    desktop_settings.update_usage(&snap);
+                }
+
+                let should_save = config_dirty_since
+                    .borrow()
+                    .map_or(false, |t| t.elapsed() >= CONFIG_SAVE_DEBOUNCE);
+                if should_save {
+                    *config_dirty_since.borrow_mut() = None;
+                    let _ = config.borrow().save(&config_path);
+                }
+                thread::sleep(Duration::from_millis(16));
+            }
+            if config_dirty_since.borrow().is_some() {
+                let _ = config.borrow().save(&config_path);
+            }
+        }
+        speak_ctrl.shutdown();
+        return Ok(());
+    };
+
+    #[cfg(windows)]
+    desktop_settings.set_banner("SteamVR 已连接：VR 窗口与桌面控制台已同步", 1);
 
     let mut speak_upload_state = HudUploadState::default();
     let mut translate_upload_state = HudUploadState::default();
@@ -433,12 +617,212 @@ fn main() -> Result<()> {
     let mut last_live_resize = Instant::now() - LIVE_RESIZE_INTERVAL;
     let mut last_debug_log = Instant::now();
 
+    let cmd_tx = speak_ctrl.command_sender();
+
     info!("Entering OpenVR overlay loop (press SteamVR bindings to toggle Speak / Translate HUD)");
 
     loop {
         if vr.poll_quit_event() {
             info!("SteamVR quit requested, shutting down cleanly");
             break;
+        }
+
+        #[cfg(windows)]
+        {
+            if desktop_settings.is_closed() {
+                info!("Desktop settings window closed, shutting down cleanly");
+                break;
+            }
+            let actions = desktop_settings.tick(true);
+            for act in actions {
+                match act {
+                    SettingsAction::PoseUpdated { hud, pose, opacity } => {
+                        match hud {
+                            HudKind::Speak => {
+                                cur_speak_pose = pose;
+                                maybe_resize_surface_for_pose(
+                                    &mut speak_hud.surface,
+                                    &pose,
+                                    LIVE_RESIZE_MIN_DELTA_PX,
+                                );
+                            }
+                            HudKind::Translate => {
+                                cur_translate_pose = pose;
+                                maybe_resize_surface_for_pose(
+                                    &mut translate_hud.surface,
+                                    &pose,
+                                    LIVE_RESIZE_MIN_DELTA_PX,
+                                );
+                            }
+                        }
+                        if let Err(err) = vr.set_hud_transform(
+                            hud,
+                            &pose_to_hmd_matrix34(&pose),
+                            pose.width_meters,
+                            opacity,
+                        ) {
+                            warn!(?hud, %err, "Failed to apply settings HUD transform");
+                        }
+                        *config_dirty_since.borrow_mut() = Some(Instant::now());
+                    }
+                    SettingsAction::ResetPose(hud) => {
+                        let def = AppConfig::default();
+                        let (pose, opacity) = {
+                            let mut cfg = config.borrow_mut();
+                            match hud {
+                                HudKind::Speak => {
+                                    cfg.windows.speak = def.windows.speak;
+                                    cur_speak_pose = speak_pose_from_cfg(&cfg);
+                                    maybe_resize_surface_for_pose(
+                                        &mut speak_hud.surface,
+                                        &cur_speak_pose,
+                                        1,
+                                    );
+                                    (cur_speak_pose, cfg.windows.speak.opacity)
+                                }
+                                HudKind::Translate => {
+                                    cfg.windows.translate = def.windows.translate;
+                                    cur_translate_pose = translate_pose_from_cfg(&cfg);
+                                    maybe_resize_surface_for_pose(
+                                        &mut translate_hud.surface,
+                                        &cur_translate_pose,
+                                        1,
+                                    );
+                                    (cur_translate_pose, cfg.windows.translate.opacity)
+                                }
+                            }
+                        };
+                        let _ = vr.set_hud_transform(
+                            hud,
+                            &pose_to_hmd_matrix34(&pose),
+                            pose.width_meters,
+                            opacity,
+                        );
+                        *config_dirty_since.borrow_mut() = None;
+                        desktop_settings.sync_pose_view(
+                            &config.borrow(),
+                            *speak_visible.borrow(),
+                            *translate_visible.borrow(),
+                        );
+                        desktop_settings.persist_and_report(
+                            &config.borrow(),
+                            &config_path,
+                            "已重置所选 VR 窗口坐标并生效",
+                        );
+                    }
+                    SettingsAction::ResetAllPoses => {
+                        let def = AppConfig::default();
+                        let (s_op, t_op) = {
+                            let mut cfg = config.borrow_mut();
+                            cfg.windows = def.windows;
+                            cur_speak_pose = speak_pose_from_cfg(&cfg);
+                            cur_translate_pose = translate_pose_from_cfg(&cfg);
+                            maybe_resize_surface_for_pose(
+                                &mut speak_hud.surface,
+                                &cur_speak_pose,
+                                1,
+                            );
+                            maybe_resize_surface_for_pose(
+                                &mut translate_hud.surface,
+                                &cur_translate_pose,
+                                1,
+                            );
+                            (cfg.windows.speak.opacity, cfg.windows.translate.opacity)
+                        };
+                        let _ = vr.set_hud_transform(
+                            HudKind::Speak,
+                            &pose_to_hmd_matrix34(&cur_speak_pose),
+                            cur_speak_pose.width_meters,
+                            s_op,
+                        );
+                        let _ = vr.set_hud_transform(
+                            HudKind::Translate,
+                            &pose_to_hmd_matrix34(&cur_translate_pose),
+                            cur_translate_pose.width_meters,
+                            t_op,
+                        );
+                        *config_dirty_since.borrow_mut() = None;
+                        desktop_settings.sync_pose_view(
+                            &config.borrow(),
+                            *speak_visible.borrow(),
+                            *translate_visible.borrow(),
+                        );
+                        desktop_settings.persist_and_report(
+                            &config.borrow(),
+                            &config_path,
+                            "已重置全部 VR 窗口坐标并生效",
+                        );
+                    }
+                    SettingsAction::ToggleVisible(hud) => {
+                        match hud {
+                            HudKind::Speak => {
+                                let mut v = speak_visible.borrow_mut();
+                                *v = !*v;
+                            }
+                            HudKind::Translate => {
+                                let mut v = translate_visible.borrow_mut();
+                                *v = !*v;
+                            }
+                        }
+                        desktop_settings.sync_pose_view(
+                            &config.borrow(),
+                            *speak_visible.borrow(),
+                            *translate_visible.borrow(),
+                        );
+                    }
+                    SettingsAction::ToggleLocked(hud) => {
+                        {
+                            let mut cfg = config.borrow_mut();
+                            match hud {
+                                HudKind::Speak => {
+                                    cfg.windows.speak.locked = !cfg.windows.speak.locked;
+                                    speak_hud.ui.set_locked(cfg.windows.speak.locked);
+                                }
+                                HudKind::Translate => {
+                                    cfg.windows.translate.locked = !cfg.windows.translate.locked;
+                                    translate_hud.ui.set_locked(cfg.windows.translate.locked);
+                                }
+                            }
+                        }
+                        *config_dirty_since.borrow_mut() = Some(Instant::now());
+                        desktop_settings.sync_pose_view(
+                            &config.borrow(),
+                            *speak_visible.borrow(),
+                            *translate_visible.borrow(),
+                        );
+                    }
+                    SettingsAction::ModelsSaved { speak } => {
+                        let _ = cmd_tx.send(SpeakCommand::UpdateProviderConfig(speak));
+                        *config_dirty_since.borrow_mut() = None;
+                        desktop_settings.persist_and_report(
+                            &config.borrow(),
+                            &config_path,
+                            "模型 Key / Base URL 已保存并热生效",
+                        );
+                    }
+                    SettingsAction::AudioSaved { audio } => {
+                        let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio));
+                        *config_dirty_since.borrow_mut() = None;
+                        desktop_settings.persist_and_report(
+                            &config.borrow(),
+                            &config_path,
+                            "麦克风与 VAD 设置已保存并热切换",
+                        );
+                    }
+                    SettingsAction::ResetUsage => {
+                        let _ = cmd_tx.send(SpeakCommand::ResetUsage);
+                        desktop_settings.set_banner("已清零本地语音消耗统计", 1);
+                    }
+                    SettingsAction::SaveConfigNow => {
+                        *config_dirty_since.borrow_mut() = None;
+                        desktop_settings.persist_and_report(
+                            &config.borrow(),
+                            &config_path,
+                            "配置已保存到 config.json",
+                        );
+                    }
+                }
+            }
         }
 
         let input = vr.poll_input()?;
@@ -480,10 +864,20 @@ fn main() -> Result<()> {
         if cur_speak != applied_speak_vis {
             vr.set_hud_visible(HudKind::Speak, cur_speak)?;
             applied_speak_vis = cur_speak;
+            #[cfg(windows)]
+            desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
+        }
+        speak_ctrl.set_listening(cur_speak, &speak_hud);
+        speak_ctrl.poll_ui(&speak_hud);
+        #[cfg(windows)]
+        if let Some(snap) = speak_ctrl.take_usage_update() {
+            desktop_settings.update_usage(&snap);
         }
         if cur_translate != applied_translate_vis {
             vr.set_hud_visible(HudKind::Translate, cur_translate)?;
             applied_translate_vis = cur_translate;
+            #[cfg(windows)]
+            desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
         }
 
         let any_visible = cur_speak || cur_translate;
@@ -620,6 +1014,8 @@ fn main() -> Result<()> {
                     }
                 };
                 *config_dirty_since.borrow_mut() = Some(Instant::now());
+                #[cfg(windows)]
+                desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
                 info!(
                     ?hud,
                     width = committed.width_meters,
@@ -715,9 +1111,18 @@ fn main() -> Result<()> {
             thread::sleep(Duration::from_millis(16)); // ~60Hz while HUD is visible
         } else {
             vr.update_cursor(None)?;
-            thread::sleep(Duration::from_millis(50)); // ~20Hz idle polling
+            let should_save = config_dirty_since
+                .borrow()
+                .map_or(false, |t| t.elapsed() >= CONFIG_SAVE_DEBOUNCE);
+            if should_save {
+                *config_dirty_since.borrow_mut() = None;
+                let _ = config.borrow().save(&config_path);
+            }
+            thread::sleep(Duration::from_millis(16)); // Keep desktop settings window responsive
         }
     }
+
+    speak_ctrl.shutdown();
 
     // Flush any pending debounced config save on shutdown
     if config_dirty_since.borrow().is_some() {

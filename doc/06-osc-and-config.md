@@ -4,15 +4,22 @@
 
 - **网络端点**：通过 `rosc` 向 VRChat 默认 OSC 接收端口 `127.0.0.1:9000` 发送 UDP 报文（[VRChat OSC Overview](https://docs.vrchat.com/docs/osc-overview)），支持在配置中自定义 `host` 与 `port`。
 - **使用地址**：
-  - `/chatbox/input`（参数 `string text, bool immediate`）：点击 Speak 窗口“发送”后以 `immediate = true` 直发上屏，跳过 VRChat 内置键盘（[VRChat 2022.2.2p3](https://docs.vrchat.com/docs/vrchat-202222p3)）。
-  - `/chatbox/typing`（参数 `bool typing`）：可选开关，在 Speak 窗口打开且检测到人声时置 `true`，发送后或关闭窗口时置 `false`。
-- **字符上限与发送限流**：
-  - 单条 Chatbox 消息遵循 **144 字符** 上限（[vrchat-community/osc #138](https://github.com/vrchat-community/osc/issues/138)）。Speak 窗口实时显示当前字数，超长时按配置自动分段排队发送或高亮提示。
-  - 客户端内置最小发送间隔保护（默认 `1500ms`），防止连点触发 VRChat 限流丢包。
+  - `/chatbox/input`（参数 `string text, bool immediate`）：自动发送或手动点击 Speak 窗口「发送到 Chatbox」后以 `immediate = true` 直发上屏，跳过 VRChat 内置键盘（[VRChat 2022.2.2p3](https://docs.vrchat.com/docs/vrchat-202222p3)）。
+  - `/chatbox/typing`（参数 `bool typing`）：可选开关，在 Speak 窗口打开且本地 VAD 检测到人声时置 `true`，停止说话、发送后或关闭窗口时置 `false`。
+- **自动发送与 10 秒两句防覆盖拼接（`ChatboxHistoryMerger`）**：
+  - Speak HUD 底栏提供「自动发送」勾选开关（默认勾选，`osc.auto_send = true`，切换时持久化写回 `config.json`）。开启后，每当一句识别完成（`sentence_end: true`）即自动发往 Chatbox 并清空预览框。
+  - 由于 VRChat `/chatbox/input` 没有消息队列，每次发送都会直接覆盖当前气泡（例如刚发完长句，接着一句「嗯。」就会瞬间冲掉上一句）；同时 VRChat 原生支持 `\n` 换行。因此**自动发送与手动点击发送共享同一套两句防覆盖规则**：
+    - 保留最近一次已发送句子 **10 秒**；
+    - 若新句发送时距上一句 ≤ 10 秒且 `prev + "\n" + curr` 总字数 ≤ **144 字符**，则合并为两行发出（最多保留两句，绝不堆叠三行）；
+    - 若超过 144 字符、超过 10 秒，或执行过清空/关闭重开，则仅发送当前新句。
+- **字符上限、硬截断与发送限流**：
+  - 单条 Chatbox 消息遵循 **144 字符** 上限（[vrchat-community/osc #138](https://github.com/vrchat-community/osc/issues/138)）。Speak 窗口顶栏实时显示 `字数 / 144`；预览内容一旦触及 144 字符，立即截断至 144 字、硬取消当前识别流并切换琥珀色 `字数已满` 状态，直到发送或清空后恢复识别。
+  - 客户端内置最小发送间隔保护（默认 `1500ms`），防止高频发送触发 VRChat 限流丢包。
 
-## 2. 持久化配置文件（`config.json`）
+## 2. 持久化配置文件（`config.json` 与 `usage.json`）
 
-默认存储于 `%AppData%\VRCMuteHelper\config.json`（若程序同级目录存在 `config.json` 则优先启用便携模式），写入采用临时文件 + 原子重命名防止损坏。
+- **`config.json`**：默认存储于 `%AppData%\VRCMuteHelper\config.json`（若程序同级目录存在 `config.json` 则优先启用便携模式），写入采用 `.json.tmp` 临时文件 + 原子重命名防止损坏。`speak_provider.api_key` 留空时自动回退读取环境变量 `DASHSCOPE_API_KEY`；切勿将真实密钥提交至 Git 仓库。
+- **`usage.json`**：与 `config.json` 同目录存储（如 `%AppData%\VRCMuteHelper\usage.json`），记录基于百炼实返 Token 的 `today / month / total` 输入输出 Token 数与人民币精确费用，跨午夜或跨月自动归零。
 
 ```json
 {
@@ -20,6 +27,7 @@
     "host": "127.0.0.1",
     "port": 9000,
     "send_typing_indicator": true,
+    "auto_send": true,
     "max_chars_per_message": 144,
     "min_send_interval_ms": 1500
   },
@@ -28,16 +36,20 @@
     "translate_capture_mode": "process_loopback",
     "target_process_name": "VRChat.exe",
     "fallback_playback_device": "default",
+    "local_vad_enabled": true,
     "vad_sensitivity": 0.5,
-    "vad_silence_threshold_ms": 600,
+    "vad_silence_threshold_ms": 800,
     "pre_roll_ms": 300
   },
   "speak_provider": {
     "provider": "dashscope_paraformer",
     "base_url": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
     "api_key": "",
-    "model": "paraformer-realtime-v2",
-    "language_hints": ["zh", "en"]
+    "model": "qwen-audio-3.1-asr-flash-streaming",
+    "language_hints": ["zh", "en"],
+    "semantic_punctuation_enabled": false,
+    "max_sentence_silence_ms": 600,
+    "idle_timeout_secs": 15
   },
   "translate_provider": {
     "provider": "dashscope_live_translate",
@@ -86,5 +98,6 @@
 | SteamVR 未启动或中途关闭 | 监听 `VREvent_Quit` 优雅释放 Overlay；启动时未检测到 SteamVR 则驻留托盘并定时重试连接 |
 | VRChat 未开启 OSC | 桌面设置页首次启动提示用户在 VRChat 轮盘 `Options -> OSC -> Enabled` 中开启 |
 | HUD 被意外拖出视野或过小 | 拖拽与缩放算法硬钳制范围；桌面设置页与托盘右键菜单均提供**“一键重置窗口位置”** |
-| API Key 缺失或鉴权失败 | HUD 内部直接给出中文提示，不崩溃、不无限重连 |
-| 音频设备热插拔 | 监听 Windows CoreAudio 设备变更通知，自动重建采集流 |
+| API Key 缺失或鉴权失败 | HUD 顶栏直接给出中文提示（`缺少密钥` / `鉴权失败`），锁存致命错误不崩溃、不无限重连；设置页提供官网直达与 5 分钟申请教程弹窗 |
+| 历史旧模型配置兼容 | 若旧版 `config.json` 仍存有已移除模型（如 `paraformer-realtime-v2`），桌面设置页加载时自动迁移回默认 `qwen-audio-3.1-asr-flash-streaming` |
+| 音频设备变更或异常 | 麦克风流异常时 HUD 提示 `麦克风异常`；设置页「音频与 VAD」支持刷新设备列表并热重载切换 |

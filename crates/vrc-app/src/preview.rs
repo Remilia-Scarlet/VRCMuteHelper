@@ -17,6 +17,9 @@ use vrc_render::{
     Color, Model, OffscreenSurface, SpeakHudHost, SubtitleItem, TranslateHudHost, VecModel,
 };
 
+#[cfg(windows)]
+use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
+use crate::speak_session::{SpeakCommand, SpeakController};
 use crate::{
     apply_pose_to_cfg, maybe_resize_surface_for_pose, speak_pose_from_cfg, translate_pose_from_cfg,
     CONFIG_SAVE_DEBOUNCE, LIVE_RESIZE_INTERVAL, LIVE_RESIZE_MIN_DELTA_PX,
@@ -905,6 +908,8 @@ pub fn run_desktop_preview(
     translate_visible: Rc<RefCell<bool>>,
     cur_speak_pose: &mut WindowPose,
     cur_translate_pose: &mut WindowPose,
+    speak_ctrl: &mut SpeakController,
+    desktop_settings: &mut DesktopSettingsHost,
 ) -> Result<()> {
     let title = "VRCMuteHelper 桌面预览 | 左键点击 · 右键拖移/拉边缩放 · 滚轮远近 · [1]Speak [2]Translate [Space]+字幕 [O]原文 [R]重置";
     let mut window = win32_host::PreviewWindow::create(1280, 720, title)?;
@@ -926,11 +931,178 @@ pub fn run_desktop_preview(
 
     let extra_samples = extra_sample_subtitles();
     let mut next_sample_idx = 0usize;
+    let cmd_tx = speak_ctrl.command_sender();
 
     info!("Desktop preview mode active (Left-click = UiClick, Right-drag = UiDrag move/resize, Wheel = depth, 1/2/Space/O/R/Esc)");
 
     loop {
         window.pump_events();
+        if desktop_settings.is_closed() {
+            break;
+        }
+        let settings_actions = desktop_settings.tick(false);
+        for act in settings_actions {
+            match act {
+                SettingsAction::PoseUpdated { hud, pose, .. } => {
+                    match hud {
+                        HudKind::Speak => {
+                            *cur_speak_pose = pose;
+                            maybe_resize_surface_for_pose(
+                                &mut speak_hud.surface,
+                                &pose,
+                                LIVE_RESIZE_MIN_DELTA_PX,
+                            );
+                        }
+                        HudKind::Translate => {
+                            *cur_translate_pose = pose;
+                            maybe_resize_surface_for_pose(
+                                &mut translate_hud.surface,
+                                &pose,
+                                LIVE_RESIZE_MIN_DELTA_PX,
+                            );
+                        }
+                    }
+                    *config_dirty_since.borrow_mut() = Some(Instant::now());
+                    scene_dirty = true;
+                }
+                SettingsAction::ResetPose(hud) => {
+                    let def = AppConfig::default();
+                    {
+                        let mut cfg = config.borrow_mut();
+                        match hud {
+                            HudKind::Speak => {
+                                cfg.windows.speak = def.windows.speak;
+                                *cur_speak_pose = speak_pose_from_cfg(&cfg);
+                                maybe_resize_surface_for_pose(
+                                    &mut speak_hud.surface,
+                                    cur_speak_pose,
+                                    1,
+                                );
+                            }
+                            HudKind::Translate => {
+                                cfg.windows.translate = def.windows.translate;
+                                *cur_translate_pose = translate_pose_from_cfg(&cfg);
+                                maybe_resize_surface_for_pose(
+                                    &mut translate_hud.surface,
+                                    cur_translate_pose,
+                                    1,
+                                );
+                            }
+                        }
+                    }
+                    *config_dirty_since.borrow_mut() = None;
+                    desktop_settings.sync_pose_view(
+                        &config.borrow(),
+                        *speak_visible.borrow(),
+                        *translate_visible.borrow(),
+                    );
+                    desktop_settings.persist_and_report(
+                        &config.borrow(),
+                        config_path,
+                        "已重置所选 VR 窗口坐标并生效",
+                    );
+                    scene_dirty = true;
+                }
+                SettingsAction::ResetAllPoses => {
+                    let def = AppConfig::default();
+                    {
+                        let mut cfg = config.borrow_mut();
+                        cfg.windows = def.windows;
+                        *cur_speak_pose = speak_pose_from_cfg(&cfg);
+                        *cur_translate_pose = translate_pose_from_cfg(&cfg);
+                        maybe_resize_surface_for_pose(&mut speak_hud.surface, cur_speak_pose, 1);
+                        maybe_resize_surface_for_pose(
+                            &mut translate_hud.surface,
+                            cur_translate_pose,
+                            1,
+                        );
+                    }
+                    *config_dirty_since.borrow_mut() = None;
+                    desktop_settings.sync_pose_view(
+                        &config.borrow(),
+                        *speak_visible.borrow(),
+                        *translate_visible.borrow(),
+                    );
+                    desktop_settings.persist_and_report(
+                        &config.borrow(),
+                        config_path,
+                        "已重置全部 VR 窗口坐标并生效",
+                    );
+                    scene_dirty = true;
+                }
+                SettingsAction::ToggleVisible(hud) => {
+                    match hud {
+                        HudKind::Speak => {
+                            let mut v = speak_visible.borrow_mut();
+                            *v = !*v;
+                        }
+                        HudKind::Translate => {
+                            let mut v = translate_visible.borrow_mut();
+                            *v = !*v;
+                        }
+                    }
+                    desktop_settings.sync_pose_view(
+                        &config.borrow(),
+                        *speak_visible.borrow(),
+                        *translate_visible.borrow(),
+                    );
+                    scene_dirty = true;
+                }
+                SettingsAction::ToggleLocked(hud) => {
+                    {
+                        let mut cfg = config.borrow_mut();
+                        match hud {
+                            HudKind::Speak => {
+                                cfg.windows.speak.locked = !cfg.windows.speak.locked;
+                                speak_hud.ui.set_locked(cfg.windows.speak.locked);
+                            }
+                            HudKind::Translate => {
+                                cfg.windows.translate.locked = !cfg.windows.translate.locked;
+                                translate_hud.ui.set_locked(cfg.windows.translate.locked);
+                            }
+                        }
+                    }
+                    *config_dirty_since.borrow_mut() = Some(Instant::now());
+                    desktop_settings.sync_pose_view(
+                        &config.borrow(),
+                        *speak_visible.borrow(),
+                        *translate_visible.borrow(),
+                    );
+                    scene_dirty = true;
+                }
+                SettingsAction::ModelsSaved { speak } => {
+                    let _ = cmd_tx.send(SpeakCommand::UpdateProviderConfig(speak));
+                    *config_dirty_since.borrow_mut() = None;
+                    desktop_settings.persist_and_report(
+                        &config.borrow(),
+                        config_path,
+                        "模型 Key / Base URL 已保存并热生效",
+                    );
+                }
+                SettingsAction::AudioSaved { audio } => {
+                    let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio));
+                    *config_dirty_since.borrow_mut() = None;
+                    desktop_settings.persist_and_report(
+                        &config.borrow(),
+                        config_path,
+                        "麦克风与 VAD 设置已保存并热切换",
+                    );
+                }
+                SettingsAction::ResetUsage => {
+                    let _ = cmd_tx.send(SpeakCommand::ResetUsage);
+                    desktop_settings.set_banner("已清零本地语音消耗统计", 1);
+                }
+                SettingsAction::SaveConfigNow => {
+                    *config_dirty_since.borrow_mut() = None;
+                    desktop_settings.persist_and_report(
+                        &config.borrow(),
+                        config_path,
+                        "配置已保存到 config.json",
+                    );
+                }
+            }
+        }
+
         let ev = window.events();
         if ev.quit {
             break;
@@ -947,6 +1119,7 @@ pub fn run_desktop_preview(
             *v = !*v;
             scene_dirty = true;
             info!(visible = *v, "Preview toggled Speak HUD");
+            desktop_settings.sync_pose_view(&config.borrow(), *v, *translate_visible.borrow());
         }
         if ev.toggle_translate {
             ev.toggle_translate = false;
@@ -954,6 +1127,7 @@ pub fn run_desktop_preview(
             *v = !*v;
             scene_dirty = true;
             info!(visible = *v, "Preview toggled Translate HUD");
+            desktop_settings.sync_pose_view(&config.borrow(), *speak_visible.borrow(), *v);
         }
         if ev.push_subtitle {
             ev.push_subtitle = false;
@@ -989,6 +1163,11 @@ pub fn run_desktop_preview(
             *speak_visible.borrow_mut() = true;
             *translate_visible.borrow_mut() = true;
             *config_dirty_since.borrow_mut() = Some(Instant::now());
+            desktop_settings.sync_pose_view(
+                &config.borrow(),
+                *speak_visible.borrow(),
+                *translate_visible.borrow(),
+            );
             scene_dirty = true;
             info!("Preview reset Speak & Translate HUD poses to defaults");
         }
@@ -1009,6 +1188,14 @@ pub fn run_desktop_preview(
 
         let cur_speak = *speak_visible.borrow();
         let cur_translate = *translate_visible.borrow();
+
+        speak_ctrl.set_listening(cur_speak, speak_hud);
+        if speak_ctrl.poll_ui(speak_hud) {
+            scene_dirty = true;
+        }
+        if let Some(snap) = speak_ctrl.take_usage_update() {
+            desktop_settings.update_usage(&snap);
+        }
 
         let (ray_valid, ray_forward) = match mouse_pos {
             Some((mx, my)) => (true, compositor.camera_ray(mx, my).normalize()),
@@ -1071,6 +1258,7 @@ pub fn run_desktop_preview(
                     };
                     apply_pose_to_cfg(&mut config.borrow_mut(), h.hud, updated);
                     *config_dirty_since.borrow_mut() = Some(Instant::now());
+                    desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
                     scene_dirty = true;
                 }
             }
@@ -1141,6 +1329,7 @@ pub fn run_desktop_preview(
                 }
             };
             *config_dirty_since.borrow_mut() = Some(Instant::now());
+            desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
             scene_dirty = true;
             info!(
                 ?hud,
@@ -1232,6 +1421,8 @@ pub fn run_desktop_preview(
         let speak_now = *speak_visible.borrow();
         let translate_now = *translate_visible.borrow();
         if speak_now != cur_speak || translate_now != cur_translate {
+            speak_ctrl.set_listening(speak_now, speak_hud);
+            desktop_settings.sync_pose_view(&config.borrow(), speak_now, translate_now);
             scene_dirty = true;
         }
 

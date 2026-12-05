@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cpal.workspace = true
+earshot.workspace = true
+rubato.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

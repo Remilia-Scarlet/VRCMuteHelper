@@ -2,6 +2,7 @@ pub mod config;
 pub mod events;
 pub mod logging;
 pub mod osc;
+pub mod usage;
 
 pub use config::{
     AppConfig, AudioConfig, ConfigError, OscConfig, SpeakProviderConfig, SpeakWindowConfig,
@@ -9,3 +10,7 @@ pub use config::{
 };
 pub use events::{AppEvent, HudKind, WindowPose};
 pub use osc::{OscClient, OscError};
+pub use usage::{
+    format_cny, format_tokens_compact, model_token_prices_per_million_cny, token_cost_cny,
+    UsageStats,
+};

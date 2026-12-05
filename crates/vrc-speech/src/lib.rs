@@ -1,17 +1,26 @@
-//! Speech-to-text and live translation provider traits (implemented in Phase 3 & 4).
+//! Speech-to-text and live translation provider traits and cloud/local adapters.
 
+pub mod dashscope_paraformer;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{mpsc, watch};
+
+pub use dashscope_paraformer::DashScopeParaformerProvider;
 
 /// Streaming STT event emitted for the Speak HUD.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SttEvent {
     pub sentence_id: String,
     pub text: String,
     pub is_final: bool,
 }
 
-/// Streaming speaker-diarized translation event emitted for the Translate HUD.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Streaming speaker-diarized translation event emitted for the Translate HUD (Phase 4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TranslateEvent {
     pub utterance_id: String,
     pub speaker_id: String,
@@ -19,4 +28,161 @@ pub struct TranslateEvent {
     pub original_text: String,
     pub translated_text: String,
     pub is_final: bool,
+}
+
+/// Audio/control input fed into an active `SpeechToTextProvider` session.
+#[derive(Debug, Clone)]
+pub enum SttAudioInput {
+    /// 16 kHz / 16-bit / Mono Little-Endian PCM bytes.
+    PcmBytes(Vec<u8>),
+    /// Gracefully flush remaining audio, send `finish-task`, and wait for final results.
+    Finish,
+}
+
+/// Server-reported token usage (either cumulative per task or incremental delta).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SttTokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl SttTokenUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0
+    }
+}
+
+/// Events emitted by an active `SpeechToTextProvider` session.
+#[derive(Debug, Clone)]
+pub enum SttProviderEvent {
+    /// Handshake + `task-started` succeeded; provider is actively transcribing.
+    Connected,
+    /// Partial or final sentence transcript.
+    Transcript(SttEvent),
+    /// Incremental token usage delta reported by the server for this recognition task.
+    TokenUsageDelta(SttTokenUsage),
+    /// Provider gracefully finished the task (`task-finished`).
+    Finished,
+    /// Provider encountered a fatal or transient error.
+    Error(SpeechError),
+}
+
+#[derive(Debug, Clone, Error)]
+pub enum SpeechError {
+    #[error("missing Bailian API key (set speak_provider.api_key or DASHSCOPE_API_KEY)")]
+    MissingApiKey,
+    #[error("authentication/authorization failed ({code}): {message}")]
+    AuthFailed { code: String, message: String },
+    #[error("invalid speech provider configuration: {0}")]
+    InvalidConfig(String),
+    #[error("websocket connection error: {0}")]
+    Connection(String),
+    #[error("speech protocol error: {0}")]
+    Protocol(String),
+    #[error("speech task failed ({code}): {message}")]
+    TaskFailed { code: String, message: String },
+    #[error("speech session cancelled")]
+    Cancelled,
+}
+
+impl SpeechError {
+    /// Fatal errors must NOT be automatically retried in a loop.
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            SpeechError::MissingApiKey
+            | SpeechError::AuthFailed { .. }
+            | SpeechError::InvalidConfig(_) => true,
+            SpeechError::TaskFailed { code, .. } => is_fatal_dashscope_error_code(code),
+            SpeechError::Connection(_) | SpeechError::Protocol(_) | SpeechError::Cancelled => false,
+        }
+    }
+
+    /// Concise Chinese status text suitable for the Speak HUD header.
+    pub fn hud_status_text(&self) -> &'static str {
+        match self {
+            SpeechError::MissingApiKey => "未配置 Key",
+            SpeechError::AuthFailed { .. } => "鉴权失败",
+            SpeechError::InvalidConfig(_) => "配置错误",
+            SpeechError::Connection(_) => "连接异常",
+            SpeechError::Protocol(_) => "协议异常",
+            SpeechError::TaskFailed { code, .. } if is_fatal_dashscope_error_code(code) => {
+                "权限/余额异常"
+            }
+            SpeechError::TaskFailed { .. } => "识别异常",
+            SpeechError::Cancelled => "待命",
+        }
+    }
+}
+
+pub(crate) fn is_fatal_dashscope_error_code(code: &str) -> bool {
+    let lower = code.to_lowercase();
+    lower.contains("apikey")
+        || lower.contains("api_key")
+        || lower.contains("unauthorized")
+        || lower.contains("accessdenied")
+        || lower.contains("access_denied")
+        || lower.contains("arrearage")
+        || lower.contains("forbidden")
+        || lower.contains("invalidparameter")
+}
+
+/// Async streaming Speech-to-Text provider abstraction (Speak channel).
+#[async_trait]
+pub trait SpeechToTextProvider: Send + Sync {
+    /// Run a single streaming recognition session.
+    ///
+    /// When `cancel` flips to `true`, the implementation must immediately abort any in-flight
+    /// handshake/IO and close the underlying connection without waiting for `finish-task`.
+    async fn run_session(
+        &self,
+        audio_rx: mpsc::Receiver<SttAudioInput>,
+        event_tx: mpsc::Sender<SttProviderEvent>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), SpeechError>;
+}
+
+/// Async streaming speaker-diarized translation provider abstraction (Translate channel, Phase 4).
+#[async_trait]
+pub trait LiveTranslateProvider: Send + Sync {
+    async fn run_session(
+        &self,
+        audio_rx: mpsc::Receiver<SttAudioInput>,
+        event_tx: mpsc::Sender<TranslateEvent>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), SpeechError>;
+}
+
+/// Lightweight local tracker for total PCM audio bytes streamed to cloud STT (16 kHz PCM16 = 32,000 B/s).
+#[derive(Debug, Default)]
+pub struct AudioUsageTracker {
+    streamed_bytes: AtomicU64,
+}
+
+impl AudioUsageTracker {
+    pub fn record_bytes(&self, bytes: usize) {
+        self.streamed_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.streamed_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Total audio duration sent in seconds assuming 16 kHz / 16-bit / Mono PCM (32,000 bytes/s).
+    pub fn total_seconds(&self) -> f64 {
+        self.total_bytes() as f64 / 32_000.0
+    }
+}
+
+/// Convert a slice of `i16` samples into Little-Endian PCM16 bytes.
+pub fn pcm16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
 }

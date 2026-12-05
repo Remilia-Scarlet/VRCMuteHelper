@@ -22,6 +22,7 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 directories = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # Error handling & logging
 thiserror = "2"
@@ -31,6 +32,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Networking & OSC
 rosc = "0.10"
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+futures-util = "0.3"
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+# Audio capture, resampling & local neural VAD
+cpal = "0.15"
+rubato = "0.16"
+earshot = "1"
 
 # Math
 glam = "0.29"

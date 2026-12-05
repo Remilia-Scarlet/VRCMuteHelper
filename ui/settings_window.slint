@@ -1,81 +1,1427 @@
 import { Theme } from "theme.slint";
 
-export component SettingsWindow inherits Window {
-    title: "VRCMuteHelper 设置";
-    width: 640px;
-    height: 480px;
-    background: #111620;
-    default-font-family: "Microsoft YaHei UI";
+component TabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked;
 
-    in property <string> config-path: "";
-    in property <string> osc-endpoint: "127.0.0.1:9000";
+    height: 36px;
+    border-radius: 8px;
+    background: root.active ? Theme.accent-primary : (touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+    border-width: 1px;
+    border-color: root.active ? Theme.border-active : Theme.border-color;
 
-    callback reset-window-pose;
-    callback save-clicked;
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
 
-    VerticalLayout {
-        padding: 20px;
-        spacing: 14px;
+    Text {
+        text: root.label;
+        color: root.active ? #09101a : Theme.text-primary;
+        font-size: 15px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <color> base-color: Theme.accent-neutral;
+    in property <color> hover-color: Theme.accent-neutral-hover;
+    in property <color> label-color: Theme.text-primary;
+    callback clicked;
+
+    height: 36px;
+    border-radius: 8px;
+    background: touch.has-hover ? root.hover-color : root.base-color;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.border-active : Theme.border-color;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        color: root.label-color;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component DarkTextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> secret: false;
+    callback edited(string);
+
+    height: 34px;
+    border-radius: 7px;
+    background: #0d1320;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.border-active : Theme.border-color;
+    clip: true;
+
+    TouchArea {
+        clicked => { input.focus(); }
+    }
+
+    if root.text == "" && !input.has-focus : Text {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.text-muted;
+        font-size: 14px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        color: Theme.text-primary;
+        font-size: 14px;
+        vertical-alignment: center;
+        single-line: true;
+        input-type: root.secret ? InputType.password : InputType.text;
+        selection-background-color: #38bdf866;
+        selection-foreground-color: Theme.text-primary;
+        edited => { root.edited(self.text); }
+    }
+}
+
+component PoseSliderRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value-text;
+    in property <float> value: 0.0;
+    in property <float> minimum: 0.0;
+    in property <float> maximum: 1.0;
+    in property <float> step: 0.02;
+    callback value-changed(float);
+
+    height: 36px;
+
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        spacing: 10px;
 
         Text {
-            text: "VRCMuteHelper 设置（Phase 1 骨架）";
-            color: Theme.text-primary;
-            font-size: 22px;
-            font-weight: 700;
-        }
-
-        Text {
-            text: "配置文件: " + root.config-path;
+            width: 124px;
+            text: root.label;
             color: Theme.text-secondary;
             font-size: 14px;
-            wrap: word-wrap;
+            vertical-alignment: center;
         }
 
-        Text {
-            text: "OSC 目标: " + root.osc-endpoint;
-            color: Theme.text-secondary;
-            font-size: 14px;
+        ActionButton {
+            width: 30px;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            label: "-";
+            clicked => {
+                root.value-changed(Math.max(root.minimum, Math.min(root.maximum, root.value - root.step)));
+            }
         }
 
-        Rectangle {
-            vertical-stretch: 1;
-        }
-
-        HorizontalLayout {
-            spacing: 12px;
-            alignment: end;
+        // Interactive draggable slider track
+        track := Rectangle {
+            horizontal-stretch: 1;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
 
             Rectangle {
-                width: 140px;
-                height: 38px;
-                border-radius: 8px;
-                background: reset-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
-                reset-touch := TouchArea {
-                    clicked => { root.reset-window-pose(); }
-                }
-                Text {
-                    text: "重置窗口位置";
-                    color: Theme.text-primary;
-                    font-size: 15px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
+                x: 0px;
+                y: (parent.height - 6px) / 2;
+                width: parent.width;
+                height: 6px;
+                border-radius: 3px;
+                background: #253044;
             }
 
             Rectangle {
-                width: 110px;
-                height: 38px;
-                border-radius: 8px;
-                background: save-touch.has-hover ? Theme.accent-primary-hover : Theme.accent-primary;
-                save-touch := TouchArea {
-                    clicked => { root.save-clicked(); }
+                x: 0px;
+                y: (parent.height - 6px) / 2;
+                width: parent.width * Math.max(0.0, Math.min(1.0, (root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum)));
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.accent-primary;
+            }
+
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                x: Math.max(0px, Math.min(parent.width - self.width,
+                    (parent.width - self.width) * Math.max(0.0, Math.min(1.0, (root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum)))));
+                y: (parent.height - self.height) / 2;
+                background: #f2f5fa;
+                border-width: 2px;
+                border-color: Theme.accent-primary;
+            }
+
+            slider-touch := TouchArea {
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
+                        let ratio = Math.max(0.0, Math.min(1.0, self.mouse-x / Math.max(1px, track.width)));
+                        let next = root.minimum + ratio * (root.maximum - root.minimum);
+                        root.value-changed(next);
+                    }
                 }
-                Text {
-                    text: "保存设置";
-                    color: Theme.text-primary;
-                    font-size: 15px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+            }
+        }
+
+        ActionButton {
+            width: 30px;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            label: "+";
+            clicked => {
+                root.value-changed(Math.max(root.minimum, Math.min(root.maximum, root.value + root.step)));
+            }
+        }
+
+        Text {
+            width: 72px;
+            text: root.value-text;
+            color: Theme.text-primary;
+            font-size: 14px;
+            font-weight: 600;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component ScrollbarTrack inherits Rectangle {
+    in property <length> content-height;
+    in property <length> view-height;
+    in-out property <length> viewport-y;
+
+    width: 8px;
+    border-radius: 4px;
+    background: #1b2436;
+    visible: root.content-height > root.view-height + 1px;
+
+    property <float> max-scroll: Math.max(1.0, (root.content-height - root.view-height) / 1px);
+    property <length> thumb-h: Math.max(28px, root.height * (root.view-height / Math.max(1px, root.content-height)));
+    property <float> scroll-ratio: Math.max(0.0, Math.min(1.0, (-root.viewport-y / 1px) / root.max-scroll));
+
+    Rectangle {
+        x: 1px;
+        y: (root.height - root.thumb-h) * root.scroll-ratio;
+        width: parent.width - 2px;
+        height: root.thumb-h;
+        border-radius: 3px;
+        background: sb-touch.has-hover || sb-touch.pressed ? Theme.accent-primary : #5a6d8e;
+    }
+
+    sb-touch := TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
+                let usable = Math.max(1px, root.height - root.thumb-h);
+                let ratio = Math.max(0.0, Math.min(1.0, (self.mouse-y - root.thumb-h / 2) / usable));
+                root.viewport-y = -(ratio * root.max-scroll) * 1px;
+            }
+        }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: "VRCMuteHelper 控制台";
+    preferred-width: 780px;
+    preferred-height: 720px;
+    min-width: 640px;
+    min-height: 440px;
+    background: #101520;
+    default-font-family: "Microsoft YaHei UI";
+
+    in property <string> config-path: "";
+    in-out property <string> status-banner: "";
+    in-out property <int> status-banner-level: 0; // 0=neutral, 1=ok, 3=err
+    in-out property <int> active-tab: 0; // 0=models, 1=audio-vad, 2=vr-pose
+
+    // Live speech token usage & exact CNY cost stats bar
+    in property <string> usage-session-text: "0 tok (¥0.000)";
+    in property <string> usage-today-text: "0 tok (¥0.000)";
+    in property <string> usage-month-text: "0 tok (¥0.000)";
+
+    // Model configuration fields
+    in-out property <int> speak-backend: 0; // 0=阿里百炼, 1=本地模型
+    in-out property <string> speak-api-key: "";
+    in-out property <string> speak-model: "";
+    in-out property <bool> show-speak-key: false;
+    in-out property <bool> speak-model-dropdown-open: false;
+    in-out property <bool> show-speak-model-help: false;
+    in-out property <bool> show-apikey-tutorial: false;
+
+    in-out property <string> translate-base-url: "";
+    in-out property <string> translate-api-key: "";
+    in-out property <string> translate-model: "";
+    in-out property <bool> show-translate-key: false;
+
+    // Audio & local VAD configuration fields
+    in property <[string]> mic-devices: [];
+    in-out property <int> selected-mic-index: 0;
+    in-out property <bool> local-vad-enabled: true;
+    in-out property <float> vad-sensitivity: 0.5;
+    in-out property <float> vad-hangover-ms: 800.0;
+    in-out property <float> vad-preroll-ms: 300.0;
+    in property <string> vad-sensitivity-text: "0.50";
+    in property <string> vad-hangover-text: "800 ms";
+    in property <string> vad-preroll-text: "300 ms";
+
+    // VR window pose controls
+    in-out property <int> selected-hud: 0; // 0=Speak, 1=Translate
+    in-out property <bool> selected-hud-visible: false;
+    in-out property <bool> selected-hud-locked: false;
+    in-out property <float> pose-x: 0.0;
+    in-out property <float> pose-y: 0.0;
+    in-out property <float> pose-z: -0.85;
+    in-out property <float> pose-pitch: 0.0;
+    in-out property <float> pose-yaw: 0.0;
+    in-out property <float> pose-width: 0.42;
+    in-out property <float> pose-aspect: 2.4;
+    in-out property <float> pose-opacity: 0.78;
+    in property <string> pose-x-text: "0.00 m";
+    in property <string> pose-y-text: "0.00 m";
+    in property <string> pose-z-text: "-0.85 m";
+    in property <string> pose-pitch-text: "0.0°";
+    in property <string> pose-yaw-text: "0.0°";
+    in property <string> pose-width-text: "0.42 m";
+    in property <string> pose-aspect-text: "2.40";
+    in property <string> pose-opacity-text: "78%";
+
+    callback save-models-clicked;
+    callback copy-speak-key-to-translate;
+    callback open-bailian-console;
+    callback reset-usage-clicked;
+    callback refresh-mic-devices;
+    callback select-mic-device(int);
+    callback toggle-local-vad;
+    callback audio-field-changed(string, float);
+    callback save-audio-clicked;
+    callback select-hud-changed(int);
+    callback toggle-selected-hud-visible;
+    callback toggle-selected-hud-locked;
+    callback pose-field-changed(string, float);
+    callback reset-selected-pose;
+    callback reset-all-poses;
+    callback save-config-clicked;
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+
+        // Top title + config path + tabs
+        Rectangle {
+            height: 76px;
+            border-radius: 12px;
+            background: Theme.header-bg;
+            border-width: 1px;
+            border-color: Theme.border-color;
+
+            HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 14px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 4px;
+
+                    Text {
+                        text: "VRCMuteHelper 控制台";
+                        color: Theme.text-primary;
+                        font-size: 20px;
+                        font-weight: 700;
+                    }
+
+                    Text {
+                        text: root.config-path;
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    TabButton {
+                        width: 102px;
+                        y: (parent.height - self.height) / 2;
+                        label: "模型与 API";
+                        active: root.active-tab == 0;
+                        clicked => {
+                            root.active-tab = 0;
+                            body-flick.content-y = 0px;
+                        }
+                    }
+
+                    TabButton {
+                        width: 102px;
+                        y: (parent.height - self.height) / 2;
+                        label: "音频与 VAD";
+                        active: root.active-tab == 1;
+                        clicked => {
+                            root.active-tab = 1;
+                            body-flick.content-y = 0px;
+                        }
+                    }
+
+                    TabButton {
+                        width: 108px;
+                        y: (parent.height - self.height) / 2;
+                        label: "VR 窗口坐标";
+                        active: root.active-tab == 2;
+                        clicked => {
+                            root.active-tab = 2;
+                            body-flick.content-y = 0px;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live speech usage & estimated cost stats strip (always visible across all tabs)
+        Rectangle {
+            height: 40px;
+            border-radius: 10px;
+            background: #141c2c;
+            border-width: 1px;
+            border-color: Theme.border-color;
+
+            HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 12px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 14px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Text { text: "本次:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
+                        Text { text: root.usage-session-text; color: Theme.accent-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                    }
+
+                    Text { text: "|"; color: #36455e; font-size: 13px; vertical-alignment: center; }
+
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Text { text: "今日:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
+                        Text { text: root.usage-today-text; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                    }
+
+                    Text { text: "|"; color: #36455e; font-size: 13px; vertical-alignment: center; }
+
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Text { text: "本月:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
+                        Text { text: root.usage-month-text; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                    }
+                }
+
+                ActionButton {
+                    width: 78px;
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    label: "清零统计";
+                    clicked => { root.reset-usage-clicked(); }
+                }
+            }
+        }
+
+        // Scrollable middle body so the bottom footer action bar is ALWAYS pinned and visible
+        body-box := Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            body-flick := Flickable {
+                x: 0px;
+                y: 0px;
+                width: parent.width - 14px;
+                height: parent.height;
+                content-width: self.width;
+                content-height: root.active-tab == 0 ? tab0-content.preferred-height
+                    : root.active-tab == 1 ? tab1-content.preferred-height
+                    : tab2-content.preferred-height;
+
+                // Tab 0: Model Key & Base URL configuration
+                tab0-content := VerticalLayout {
+                    visible: root.active-tab == 0;
+                    width: body-flick.width;
+                    spacing: 12px;
+
+                    // Speak Provider Card
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 9px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                Text {
+                                    text: "Speak 语音识别";
+                                    color: Theme.text-primary;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+
+                                TabButton {
+                                    width: 92px;
+                                    height: 28px;
+                                    label: "阿里百炼";
+                                    active: root.speak-backend == 0;
+                                    clicked => {
+                                        root.speak-backend = 0;
+                                    }
+                                }
+
+                                TabButton {
+                                    width: 92px;
+                                    height: 28px;
+                                    label: "本地模型";
+                                    active: root.speak-backend == 1;
+                                    clicked => {
+                                        root.speak-backend = 1;
+                                        root.speak-model-dropdown-open = false;
+                                        root.show-speak-model-help = false;
+                                    }
+                                }
+                            }
+
+                            if root.speak-backend == 0 : VerticalLayout {
+                                spacing: 9px;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { width: 92px; text: "API Key"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                    DarkTextField {
+                                        horizontal-stretch: 1;
+                                        text <=> root.speak-api-key;
+                                        placeholder: "sk-...";
+                                        secret: !root.show-speak-key;
+                                    }
+                                    ActionButton {
+                                        width: 66px;
+                                        height: 34px;
+                                        label: root.show-speak-key ? "隐藏" : "显示";
+                                        clicked => { root.show-speak-key = !root.show-speak-key; }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { width: 92px; text: "Model"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+
+                                    // ComboBox trigger for compatible DashScope /api-ws/v1/inference ASR models
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 34px;
+                                        border-radius: 7px;
+                                        background: #0d1320;
+                                        border-width: 1px;
+                                        border-color: root.speak-model-dropdown-open || model-dd-touch.has-hover ? Theme.border-active : Theme.border-color;
+
+                                        model-dd-touch := TouchArea {
+                                            clicked => {
+                                                root.speak-model-dropdown-open = !root.speak-model-dropdown-open;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 6px;
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: root.speak-model != "" ? root.speak-model : "qwen-audio-3.1-asr-flash-streaming";
+                                                color: Theme.text-primary;
+                                                font-size: 14px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            Text {
+                                                width: 14px;
+                                                text: root.speak-model-dropdown-open ? "▲" : "▼";
+                                                color: Theme.text-secondary;
+                                                font-size: 11px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    ActionButton {
+                                        width: 66px;
+                                        height: 34px;
+                                        label: "?";
+                                        base-color: root.show-speak-model-help ? Theme.accent-primary : Theme.accent-neutral;
+                                        hover-color: root.show-speak-model-help ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                        label-color: root.show-speak-model-help ? #09101a : Theme.text-primary;
+                                        clicked => {
+                                            root.show-speak-model-help = !root.show-speak-model-help;
+                                        }
+                                    }
+                                }
+
+                                // Inline ComboBox dropdown options (compatible /api-ws/v1/inference models)
+                                if root.speak-model-dropdown-open : Rectangle {
+                                    border-radius: 8px;
+                                    background: #0b101b;
+                                    border-width: 1px;
+                                    border-color: Theme.border-active;
+
+                                    VerticalLayout {
+                                        padding: 6px;
+                                        spacing: 4px;
+
+                                        Rectangle {
+                                            height: 38px;
+                                            border-radius: 6px;
+                                            background: root.speak-model == "qwen-audio-3.1-asr-flash-streaming" ? #38bdf82e
+                                                : (opt1-touch.has-hover ? #1d2739 : transparent);
+
+                                            opt1-touch := TouchArea {
+                                                clicked => {
+                                                    root.speak-model = "qwen-audio-3.1-asr-flash-streaming";
+                                                    root.speak-model-dropdown-open = false;
+                                                    root.status-banner = "已选择 qwen-audio-3.1-asr-flash-streaming（请点「保存并热生效」应用）";
+                                                    root.status-banner-level = 0;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 10px;
+                                                alignment: space-between;
+
+                                                Text {
+                                                    text: "qwen-audio-3.1-asr-flash-streaming";
+                                                    color: Theme.text-primary;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: "3.1 推荐 · ¥6/¥4.5 百万tok · 边说边出字";
+                                                    color: Theme.status-ok;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 38px;
+                                            border-radius: 6px;
+                                            background: root.speak-model == "qwen-audio-3.1-asr-flash-message" ? #38bdf82e
+                                                : (opt2-touch.has-hover ? #1d2739 : transparent);
+
+                                            opt2-touch := TouchArea {
+                                                clicked => {
+                                                    root.speak-model = "qwen-audio-3.1-asr-flash-message";
+                                                    root.speak-model-dropdown-open = false;
+                                                    root.status-banner = "已选择 qwen-audio-3.1-asr-flash-message（请点「保存并热生效」应用）";
+                                                    root.status-banner-level = 0;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 10px;
+                                                alignment: space-between;
+
+                                                Text {
+                                                    text: "qwen-audio-3.1-asr-flash-message";
+                                                    color: Theme.text-primary;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: "3.1 口语润色 · ¥6/¥4.5 百万tok · 去口癖整文";
+                                                    color: Theme.text-secondary;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Inline expandable model help panel toggled by '?'
+                                if root.show-speak-model-help : Rectangle {
+                                    border-radius: 8px;
+                                    background: #131c2e;
+                                    border-width: 1px;
+                                    border-color: #38bdf855;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 5px;
+
+                                        Text {
+                                            text: "Speak 语音识别模型对比：";
+                                            color: Theme.accent-primary;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "• qwen-audio-3.1-asr-flash-streaming（综合推荐）：最新 3.1 语音大模型，边说边出字延迟极低，中英混说/专有名词/抗噪出色；按 Token 计费（输入 ¥6/百万 tok，输出 ¥4.5/百万 tok）。";
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "• qwen-audio-3.1-asr-flash-message（口语整文润色）：同为 3.1 底座与相同 Token 单价，专为短语音消息优化，会在整句结束后做口语润色与标点整理（去“嗯/啊”等语气词）。";
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { width: 92px; text: "获取密钥"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                    ActionButton {
+                                        horizontal-stretch: 1;
+                                        height: 34px;
+                                        label: "打开阿里云百炼官网（申请 API Key）";
+                                        base-color: #1c324a;
+                                        hover-color: #254466;
+                                        label-color: #7dd3fc;
+                                        clicked => {
+                                            root.open-bailian-console();
+                                        }
+                                    }
+                                    ActionButton {
+                                        width: 66px;
+                                        height: 34px;
+                                        label: "?";
+                                        base-color: root.show-apikey-tutorial ? Theme.accent-primary : Theme.accent-neutral;
+                                        hover-color: root.show-apikey-tutorial ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                        label-color: root.show-apikey-tutorial ? #09101a : Theme.text-primary;
+                                        clicked => {
+                                            root.show-apikey-tutorial = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.speak-backend == 1 : Rectangle {
+                                height: 112px;
+                                border-radius: 8px;
+                                background: #0d1320;
+                                border-width: 1px;
+                                border-color: Theme.border-color;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: "待实现";
+                                        color: Theme.text-primary;
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "后续将在此配置本地自建 ASR 服务地址（如 FunASR / Sherpa-ONNX）与模型";
+                                        color: Theme.text-muted;
+                                        font-size: 13px;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Translate Provider Card
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 9px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Translate 实时翻译（Phase 4 预留）";
+                                    color: Theme.text-primary;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                ActionButton {
+                                    width: 128px;
+                                    height: 28px;
+                                    label: "复制 Speak Key";
+                                    clicked => { root.copy-speak-key-to-translate(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { width: 92px; text: "Base URL"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                DarkTextField {
+                                    horizontal-stretch: 1;
+                                    text <=> root.translate-base-url;
+                                    placeholder: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
+                                }
+                                ActionButton {
+                                    width: 66px;
+                                    height: 34px;
+                                    label: "重置";
+                                    clicked => {
+                                        root.translate-base-url = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
+                                        root.status-banner = "已重置 Translate Base URL 为阿里云百炼默认地址（请点保存生效）";
+                                        root.status-banner-level = 0;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { width: 92px; text: "API Key"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                DarkTextField {
+                                    horizontal-stretch: 1;
+                                    text <=> root.translate-api-key;
+                                    placeholder: "sk-...";
+                                    secret: !root.show-translate-key;
+                                }
+                                ActionButton {
+                                    width: 66px;
+                                    height: 34px;
+                                    label: root.show-translate-key ? "隐藏" : "显示";
+                                    clicked => { root.show-translate-key = !root.show-translate-key; }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { width: 92px; text: "Model"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                DarkTextField {
+                                    horizontal-stretch: 1;
+                                    text <=> root.translate-model;
+                                    placeholder: "qwen3.8-livetranslate-flash-realtime";
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Tab 1: Microphone selection & local neural VAD controls
+                tab1-content := VerticalLayout {
+                    visible: root.active-tab == 1;
+                    width: body-flick.width;
+                    spacing: 12px;
+
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "麦克风输入设备（点击切换）";
+                                    color: Theme.text-primary;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                ActionButton {
+                                    width: 94px;
+                                    height: 28px;
+                                    label: "刷新设备";
+                                    clicked => { root.refresh-mic-devices(); }
+                                }
+                            }
+
+                            mic-list-box := Rectangle {
+                                height: 152px;
+                                border-radius: 8px;
+                                background: #0d1320;
+                                border-width: 1px;
+                                border-color: Theme.border-color;
+                                clip: true;
+
+                                mic-flick := Flickable {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    content-height: Math.max(parent.height, root.mic-devices.length * 36px + 8px);
+
+                                    for dev[idx] in root.mic-devices : Rectangle {
+                                        x: 6px;
+                                        y: 4px + idx * 36px;
+                                        width: parent.width - 12px;
+                                        height: 32px;
+                                        border-radius: 6px;
+                                        background: root.selected-mic-index == idx ? #38bdf833
+                                            : (dev-touch.has-hover ? #253044 : transparent);
+                                        border-width: root.selected-mic-index == idx ? 1px : 0px;
+                                        border-color: Theme.accent-primary;
+
+                                        dev-touch := TouchArea {
+                                            clicked => {
+                                                root.selected-mic-index = idx;
+                                                root.select-mic-device(idx);
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 8px;
+
+                                            Rectangle {
+                                                width: 8px;
+                                                height: 8px;
+                                                border-radius: 4px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: root.selected-mic-index == idx ? Theme.status-ok : Theme.status-idle;
+                                            }
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: dev;
+                                                color: root.selected-mic-index == idx ? Theme.text-primary : Theme.text-secondary;
+                                                font-size: 14px;
+                                                font-weight: root.selected-mic-index == idx ? 600 : 400;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                mic-sb := ScrollbarTrack {
+                                    x: parent.width - 10px;
+                                    y: 4px;
+                                    height: parent.height - 8px;
+                                    content-height: mic-flick.content-height;
+                                    view-height: mic-flick.height;
+                                    viewport-y <=> mic-flick.content-y;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "本地前置 VAD（earshot 神经网络）";
+                                    color: Theme.text-primary;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                ActionButton {
+                                    width: 176px;
+                                    height: 30px;
+                                    label: root.local-vad-enabled ? "已开启 · 本地省流" : "已关闭 · 纯在线 VAD";
+                                    base-color: root.local-vad-enabled ? #1e4635 : Theme.accent-neutral;
+                                    hover-color: root.local-vad-enabled ? #275e47 : Theme.accent-neutral-hover;
+                                    clicked => { root.toggle-local-vad(); }
+                                }
+                            }
+
+                            PoseSliderRow {
+                                label: "VAD 灵敏度";
+                                value: root.vad-sensitivity;
+                                value-text: root.vad-sensitivity-text;
+                                minimum: 0.15;
+                                maximum: 0.85;
+                                step: 0.05;
+                                value-changed(v) => { root.audio-field-changed("sensitivity", v); }
+                            }
+                            PoseSliderRow {
+                                label: "停顿静音阈值";
+                                value: root.vad-hangover-ms;
+                                value-text: root.vad-hangover-text;
+                                minimum: 300.0;
+                                maximum: 1500.0;
+                                step: 50.0;
+                                value-changed(v) => { root.audio-field-changed("hangover", v); }
+                            }
+                            PoseSliderRow {
+                                label: "句首预缓冲";
+                                value: root.vad-preroll-ms;
+                                value-text: root.vad-preroll-text;
+                                minimum: 100.0;
+                                maximum: 500.0;
+                                step: 25.0;
+                                value-changed(v) => { root.audio-field-changed("preroll", v); }
+                            }
+                        }
+                    }
+                }
+
+                // Tab 2: VR HUD Position & Size Adjustment
+                tab2-content := VerticalLayout {
+                    visible: root.active-tab == 2;
+                    width: body-flick.width;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TabButton {
+                                width: 126px;
+                                height: 34px;
+                                label: "Speak 窗口";
+                                active: root.selected-hud == 0;
+                                clicked => {
+                                    root.selected-hud = 0;
+                                    root.select-hud-changed(0);
+                                }
+                            }
+                            TabButton {
+                                width: 136px;
+                                height: 34px;
+                                label: "Translate 窗口";
+                                active: root.selected-hud == 1;
+                                clicked => {
+                                    root.selected-hud = 1;
+                                    root.select-hud-changed(1);
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ActionButton {
+                                width: 104px;
+                                height: 34px;
+                                label: root.selected-hud-visible ? "当前: 显示" : "当前: 隐藏";
+                                base-color: root.selected-hud-visible ? #1e4635 : Theme.accent-neutral;
+                                hover-color: root.selected-hud-visible ? #275e47 : Theme.accent-neutral-hover;
+                                clicked => { root.toggle-selected-hud-visible(); }
+                            }
+                            ActionButton {
+                                width: 96px;
+                                height: 34px;
+                                label: root.selected-hud-locked ? "已锁定" : "未锁定";
+                                clicked => { root.toggle-selected-hud-locked(); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 6px;
+
+                            PoseSliderRow {
+                                label: "水平偏移 X";
+                                value: root.pose-x;
+                                value-text: root.pose-x-text;
+                                minimum: -0.80;
+                                maximum: 0.80;
+                                step: 0.02;
+                                value-changed(v) => { root.pose-field-changed("x", v); }
+                            }
+                            PoseSliderRow {
+                                label: "垂直偏移 Y";
+                                value: root.pose-y;
+                                value-text: root.pose-y-text;
+                                minimum: -0.60;
+                                maximum: 0.60;
+                                step: 0.02;
+                                value-changed(v) => { root.pose-field-changed("y", v); }
+                            }
+                            PoseSliderRow {
+                                label: "前后距离 Z";
+                                value: root.pose-z;
+                                value-text: root.pose-z-text;
+                                minimum: -1.80;
+                                maximum: -0.45;
+                                step: 0.05;
+                                value-changed(v) => { root.pose-field-changed("z", v); }
+                            }
+                            PoseSliderRow {
+                                label: "俯仰角 Pitch";
+                                value: root.pose-pitch;
+                                value-text: root.pose-pitch-text;
+                                minimum: -35.0;
+                                maximum: 35.0;
+                                step: 2.0;
+                                value-changed(v) => { root.pose-field-changed("pitch", v); }
+                            }
+                            PoseSliderRow {
+                                label: "偏航角 Yaw";
+                                value: root.pose-yaw;
+                                value-text: root.pose-yaw-text;
+                                minimum: -45.0;
+                                maximum: 45.0;
+                                step: 2.0;
+                                value-changed(v) => { root.pose-field-changed("yaw", v); }
+                            }
+                            PoseSliderRow {
+                                label: "物理宽度 Width";
+                                value: root.pose-width;
+                                value-text: root.pose-width-text;
+                                minimum: 0.20;
+                                maximum: 0.90;
+                                step: 0.02;
+                                value-changed(v) => { root.pose-field-changed("width", v); }
+                            }
+                            PoseSliderRow {
+                                label: "宽高比 Aspect";
+                                value: root.pose-aspect;
+                                value-text: root.pose-aspect-text;
+                                minimum: 1.00;
+                                maximum: 3.20;
+                                step: 0.10;
+                                value-changed(v) => { root.pose-field-changed("aspect", v); }
+                            }
+                            PoseSliderRow {
+                                label: "不透明度 Opacity";
+                                value: root.pose-opacity;
+                                value-text: root.pose-opacity-text;
+                                minimum: 0.30;
+                                maximum: 1.00;
+                                step: 0.05;
+                                value-changed(v) => { root.pose-field-changed("opacity", v); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            body-sb := ScrollbarTrack {
+                x: parent.width - 8px;
+                y: 0px;
+                height: parent.height;
+                content-height: body-flick.content-height;
+                view-height: body-flick.height;
+                viewport-y <=> body-flick.content-y;
+            }
+        }
+
+        // Bottom footer action bar
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: space-between;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.status-banner;
+                color: root.status-banner-level == 1 ? Theme.status-ok
+                    : root.status-banner-level == 3 ? Theme.status-err
+                    : Theme.text-secondary;
+                font-size: 14px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.active-tab == 2 : HorizontalLayout {
+                spacing: 8px;
+                ActionButton {
+                    width: 118px;
+                    label: "重置当前窗口";
+                    clicked => { root.reset-selected-pose(); }
+                }
+                ActionButton {
+                    width: 110px;
+                    label: "重置全部窗口";
+                    base-color: Theme.accent-danger;
+                    hover-color: Theme.accent-danger-hover;
+                    clicked => { root.reset-all-poses(); }
+                }
+                ActionButton {
+                    width: 96px;
+                    label: "保存配置";
+                    base-color: Theme.accent-primary;
+                    hover-color: Theme.accent-primary-hover;
+                    label-color: #09101a;
+                    clicked => { root.save-config-clicked(); }
+                }
+            }
+
+            if root.active-tab == 1 : ActionButton {
+                width: 146px;
+                label: "保存并切换音频";
+                base-color: Theme.accent-primary;
+                hover-color: Theme.accent-primary-hover;
+                label-color: #09101a;
+                clicked => { root.save-audio-clicked(); }
+            }
+
+            if root.active-tab == 0 : ActionButton {
+                width: 132px;
+                label: "保存并热生效";
+                base-color: Theme.accent-primary;
+                hover-color: Theme.accent-primary-hover;
+                label-color: #09101a;
+                clicked => { root.save-models-clicked(); }
+            }
+        }
+    }
+
+    // Modal dialog: 5-minute Aliyun Bailian API Key setup tutorial
+    if root.show-apikey-tutorial : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #060910cc;
+
+        // Absorb clicks outside the dialog card to close
+        TouchArea {
+            clicked => { root.show-apikey-tutorial = false; }
+        }
+
+        Rectangle {
+            width: Math.min(parent.width - 56px, 640px);
+            height: Math.min(parent.height - 56px, 540px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: #141b29;
+            border-width: 1.5px;
+            border-color: Theme.border-active;
+            clip: true;
+
+            // Block click-through inside modal card
+            TouchArea {}
+
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "5 分钟申请阿里云百炼 API Key 教程";
+                        color: Theme.text-primary;
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    ActionButton {
+                        width: 64px;
+                        height: 30px;
+                        label: "关闭";
+                        clicked => { root.show-apikey-tutorial = false; }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 10px;
+                    background: #0d1320;
+                    border-width: 1px;
+                    border-color: Theme.border-color;
+                    clip: true;
+
+                    tut-flick := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width - 12px;
+                        height: parent.height;
+                        content-width: self.width;
+                        content-height: tut-col.preferred-height;
+
+                        tut-col := VerticalLayout {
+                            width: tut-flick.width;
+                            padding: 14px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "第 1 步 · 登录并开通百炼服务";
+                                color: Theme.accent-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "点击下方「前往百炼官网申请」，使用阿里云账号登录（没有账号可直接用支付宝/手机号注册并完成实名认证）。首次进入会弹出开通提示，勾选协议并点击「确认开通」（新用户通常可领免费体验额度）。";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: "第 2 步 · 确认地域并进入 API-KEY 管理页";
+                                color: Theme.accent-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "确认控制台页面左上角地域为「华北2（北京）」（不同地域的 API Key 不能混用；本软件默认 Base URL 对应北京地域）。点击右上角头像或左侧菜单即可进入「API-KEY」页面，点本窗口按钮会直接跳转该页。";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: "第 3 步 · 创建并立即复制 API Key";
+                                color: Theme.accent-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "点击「创建 API Key」，归属账号选主账号、业务空间选默认空间、权限选「全部」，点「确定」。\n⚠ 重要：新版 API Key 只在创建成功的弹窗中完整显示这一次，关闭后无法再次查看明文，务必立刻点「复制」！";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: "第 4 步 · 粘贴回本软件并热生效";
+                                color: Theme.accent-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "回到本控制台「模型与 API」分页，点一下 API Key 输入框并按 Ctrl + V 粘贴，最后点击右下角「保存并热生效」即可直接开口使用。";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: "费用与安全小贴士";
+                                color: Theme.status-ok;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "• 费用：按百炼服务端返回的真实 Token 计费（输入 ¥6 / 百万 Token，输出 ¥4.5 / 百万 Token；实测约 ¥0.3/小时持续说话），配合本地 VAD 静音不上传、不扣费，充 ¥5~¥10 就能聊很久。\n• 安全：切勿把 API Key 截图发群、直播露出或上传到公开代码仓库；若不慎泄露可回百炼控制台一键删除重建。";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    tut-sb := ScrollbarTrack {
+                        x: parent.width - 10px;
+                        y: 4px;
+                        height: parent.height - 8px;
+                        content-height: tut-flick.content-height;
+                        view-height: tut-flick.height;
+                        viewport-y <=> tut-flick.content-y;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    ActionButton {
+                        width: 170px;
+                        height: 36px;
+                        label: "前往百炼官网申请";
+                        base-color: Theme.accent-primary;
+                        hover-color: Theme.accent-primary-hover;
+                        label-color: #09101a;
+                        clicked => {
+                            root.open-bailian-console();
+                        }
+                    }
+
+                    ActionButton {
+                        width: 96px;
+                        height: 36px;
+                        label: "我知道了";
+                        clicked => {
+                            root.show-apikey-tutorial = false;
+                        }
+                    }
                 }
             }
         }

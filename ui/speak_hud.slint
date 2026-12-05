@@ -35,14 +35,19 @@ export component SpeakHud inherits Window {
     default-font-family: "Microsoft YaHei UI";
 
     in property <string> status-text: "待命";
-    in property <int> status-level: 0; // 0=idle, 1=ok, 2=warn, 3=err
+    in property <int> status-level: 0; // 0=idle(gray), 1=recognizing(green), 2=warn(amber), 3=connecting/err(red)
+    in property <string> mic-name: "";
+    in property <[float]> wave-bars: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    in property <bool> vad-active: false;
     in property <string> preview-text: "";
     in property <int> char-count: 0;
     in property <int> max-chars: 144;
+    in property <bool> auto-send: true;
     in property <bool> locked: false;
     in property <bool> resize-highlight: false;
 
     callback send-clicked;
+    callback toggle-auto-send;
     callback clear-clicked;
     callback close-clicked;
     callback toggle-lock;
@@ -67,12 +72,17 @@ export component SpeakHud inherits Window {
                 background: Theme.header-bg;
 
                 HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
                     padding-left: 14px;
                     padding-right: 14px;
                     spacing: 10px;
                     alignment: space-between;
 
                     HorizontalLayout {
+                        horizontal-stretch: 1;
                         spacing: 10px;
                         alignment: start;
 
@@ -88,11 +98,14 @@ export component SpeakHud inherits Window {
                         }
 
                         Text {
-                            text: "Speak · " + root.status-text;
+                            horizontal-stretch: 1;
+                            min-width: 60px;
+                            text: root.mic-name != "" ? (root.status-text + " · " + root.mic-name) : root.status-text;
                             color: Theme.text-primary;
                             font-size: 18px;
                             font-weight: 600;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
 
@@ -100,9 +113,35 @@ export component SpeakHud inherits Window {
                         spacing: 12px;
                         alignment: end;
 
+                        if root.width >= 540px : Rectangle {
+                            width: 92px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 6px;
+                            background: #0d132099;
+                            border-width: 1px;
+                            border-color: root.vad-active ? #22c55e66 : #6b84b033;
+
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                spacing: 3px;
+                                alignment: center;
+
+                                for level in root.wave-bars : Rectangle {
+                                    width: 3px;
+                                    height: Math.max(3px, Math.min(18px, level * 18px));
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 1.5px;
+                                    background: root.vad-active ? Theme.status-ok
+                                        : (level > 0.05 ? Theme.accent-primary : #64748b66);
+                                }
+                            }
+                        }
+
                         Text {
                             text: root.char-count + " / " + root.max-chars;
-                            color: root.char-count > root.max-chars ? Theme.accent-danger : Theme.text-secondary;
+                            color: root.char-count >= root.max-chars ? Theme.accent-danger : Theme.text-secondary;
                             font-size: 16px;
                             vertical-alignment: center;
                         }
@@ -140,10 +179,10 @@ export component SpeakHud inherits Window {
 
             // Action buttons
             HorizontalLayout {
-                spacing: 14px;
+                spacing: 12px;
 
                 HudButton {
-                    horizontal-stretch: 2;
+                    horizontal-stretch: 1.4;
                     label: "发送到 Chatbox";
                     base-color: Theme.accent-primary;
                     hover-color: Theme.accent-primary-hover;
@@ -151,14 +190,72 @@ export component SpeakHud inherits Window {
                     clicked => { root.send-clicked(); }
                 }
 
+                // Auto-send checkbox toggle right beside Send
+                Rectangle {
+                    width: 132px;
+                    height: 46px;
+                    border-radius: Theme.radius-button;
+                    background: root.auto-send
+                        ? (auto-touch.has-hover ? #38bdf838 : #38bdf824)
+                        : (auto-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+                    border-width: 1px;
+                    border-color: root.auto-send || auto-touch.has-hover
+                        ? Theme.border-active
+                        : Theme.border-color;
+
+                    auto-touch := TouchArea {
+                        clicked => { root.toggle-auto-send(); }
+                    }
+
+                    HorizontalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 8px;
+                        alignment: center;
+
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 5px;
+                            background: root.auto-send ? Theme.accent-primary : #0d1320;
+                            border-width: 1.5px;
+                            border-color: root.auto-send ? Theme.accent-primary : #64748b;
+
+                            if root.auto-send : Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "✓";
+                                color: #09101a;
+                                font-size: 13px;
+                                font-weight: 800;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: "自动发送";
+                            color: root.auto-send ? #e0f2fe : Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
                 HudButton {
-                    horizontal-stretch: 1;
+                    horizontal-stretch: 1.3;
                     label: "清空";
                     clicked => { root.clear-clicked(); }
                 }
 
                 HudButton {
-                    horizontal-stretch: 1;
+                    horizontal-stretch: 1.3;
                     label: "关闭";
                     base-color: Theme.accent-danger;
                     hover-color: Theme.accent-danger-hover;

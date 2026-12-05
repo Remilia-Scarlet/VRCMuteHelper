@@ -1,12 +1,47 @@
-//! Audio capture, resampling, and local VAD pipeline (implemented in Phase 3 & 4).
+//! Audio capture, resampling, waveform metering, and local neural VAD pipeline.
+
+pub mod mic;
+pub mod resampler;
+pub mod vad;
+
+use thiserror::Error;
+
+pub use mic::{list_input_devices, start_mic_capture, MicCaptureHandle};
+pub use resampler::{frame_level_normalized, pcm16_rms, MonoResampler};
+pub use vad::{EarshotVad, VadEngine, VadGate};
 
 /// Standard audio format required by downstream speech/translation providers.
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const TARGET_CHANNELS: u16 = 1;
+/// Native frame size for `earshot` neural VAD: 256 samples = 16 ms @ 16 kHz.
+pub const VAD_FRAME_SAMPLES: usize = 256;
+pub const VAD_FRAME_MS: u64 = 16;
 
-/// A single PCM16 mono frame at 16 kHz.
+#[derive(Debug, Error)]
+pub enum AudioError {
+    #[error("no available microphone input device found")]
+    NoInputDevice,
+    #[error("invalid audio format: {0}")]
+    InvalidFormat(String),
+    #[error("failed to initialize resampler: {0}")]
+    Resampler(String),
+    #[error("failed to build audio input stream: {0}")]
+    StreamBuild(String),
+    #[error("failed to start audio input stream: {0}")]
+    StreamPlay(String),
+}
+
+/// Events produced by the audio capture + VAD pipeline.
 #[derive(Debug, Clone)]
-pub struct AudioFrame {
-    pub samples: Vec<i16>,
-    pub has_speech: bool,
+pub enum AudioEvent {
+    /// Local VAD detected speech onset (or bypass mode started).
+    SpeechStart,
+    /// A single 16 kHz / 16-bit / Mono PCM frame (256 samples = 16 ms).
+    PcmFrame(Vec<i16>),
+    /// Local VAD Hangover elapsed after speech stopped.
+    SpeechEnd,
+    /// Pre-VAD normalized microphone input level (`0.0..=1.0`) sampled at ~20 Hz for HUD waveform.
+    InputLevel(f32),
+    /// Non-fatal or fatal audio stream callback error.
+    DeviceError(String),
 }

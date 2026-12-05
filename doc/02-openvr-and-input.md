@@ -2,9 +2,9 @@
 
 ## 1. Rust OpenVR 封装策略
 
-由于 OpenVR 官方在 Windows 上仅支持 MSVC ABI（不支持 MinGW，见 [openvr crates.io](https://crates.io/crates/openvr)），且社区高层 crate 对新版 `IVROverlay` / `IVRInput` 覆盖不全，项目采用 **薄安全封装层（`vrc-openvr`）** 策略：
+由于 OpenVR 官方在 Windows 上仅支持 MSVC ABI，且编译期链接静态库依赖 CMake/LLVM、社区高层 crate 对新版 `IVROverlay` / `IVRInput` 覆盖不全，项目采用 **`libloading` 动态加载 `openvr_api.dll` + 薄安全封装层（`vrc-openvr`）** 策略：
 
-- 仅对本工具实际使用的接口做安全 Rust 封装：`IVRSystem`（头显与手柄位姿、退出事件）、`IVROverlay`（窗口与独立光标的创建/显隐/变换/透明度/`SetOverlayRaw` 像素提交/`ComputeOverlayIntersection` 射线求交）、`IVRApplications`（`.vrmanifest` 应用清单注册）和 `IVRInput`（Action Manifest 加载与左右手布尔/位姿读取）。
+- 仅对本工具实际使用的接口做安全 Rust 封装：`IVRSystem`（头显与手柄位姿、退出事件）、`IVROverlay`（窗口与独立光标的创建/显隐/变换/透明度/D3D11 `SetOverlayTexture` 与光标单次 `SetOverlayRaw` 提交）、`IVRApplications`（`.vrmanifest` 应用清单注册）和 `IVRInput`（Action Manifest 加载与左右手布尔/位姿读取）。
 - 所有 `unsafe` FFI 调用严格收敛在 `vrc-openvr::ffi` 内部模块，对外仅暴露安全结构体与 `Result<T, OpenVrError>`。
 
 ## 2. 双 HUD 相对头显定位与独立光标 Overlay
@@ -18,7 +18,7 @@
 两块 HUD 均通过 `SetOverlayTransformTrackedDeviceRelative` 绑定到头显（`k_unTrackedDeviceIndex_Hmd = 0`）：
 
 - 使用 `glam` 数学库由配置的 `(offset_x, offset_y, offset_z)`（单位：米，头显正前方为 `-Z`）与 `(pitch_deg, yaw_deg)` 构造 `HmdMatrix34_t`。
-- 通过 `SetOverlayWidthInMeters` 控制物理宽度，由像素缓冲区宽高比决定高度；通过 `SetOverlayRaw` 提交 CPU 离屏渲染好的 RGBA 像素帧（配合脏标记，画面未变时不重复提交）。
+- 通过 `SetOverlayWidthInMeters` 控制物理宽度，由像素缓冲区宽高比决定高度；主 HUD 像素帧通过极简 D3D11 `ID3D11Texture2D`（`UpdateSubresource` + `Flush`）经 `SetOverlayTexture` 提交上屏（配合脏标记，画面未变时不重复提交，规避高频 `SetOverlayRaw` 的 SteamVR IPC 句柄耗尽问题）。
 - **独立光标 Overlay（`vrcmutehelper.cursor`）**：程序启动时仅需通过 `SetOverlayRaw` 上传一次极小的 `32 × 32` 抗锯齿半透明圆点纹理，并通过 `SetOverlaySortOrder` 将其排序层级设高于两块 HUD。交互期间只需根据射线交点调用轻量 `SetOverlayTransformAbsolute`（48 字节矩阵）贴合到交点沿法线微偏 `1~2mm` 处，彻底避免手柄抖动触发 HUD 2MB 整帧重绘与上传。
 
 ## 3. SteamVR Input 双独立键位（`actions.json`）

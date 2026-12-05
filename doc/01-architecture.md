@@ -14,33 +14,34 @@ VRCMuteHelper 运行于 Windows PCVR（SteamVR + VRChat 同机运行）环境，
 | 层次 | 选型 Crate / 技术 | 选型理由 |
 | :--- | :--- | :--- |
 | 语言与异步运行时 | Rust (MSVC 工具链) + `tokio` | 单二进制轻量无 GC 抖动，`tokio` 异步流与多通道并发天然适配音频与 WebSocket |
-| UI 框架（HUD + 桌面） | [Slint](https://docs.rs/slint)（单进程统一 `MinimalSoftwareWindow` + `SoftwareRenderer`，桌面窗配合 `winit` + `softbuffer`） | 声明式 `.slint` 语法与 Rust 逻辑清晰解耦；统一走自定义 `Platform` 纯 CPU 软渲染，避免 Slint 全局 `Platform` 单例冲突且零 GPU 占用 |
-| OpenVR 绑定 | `openvr` / `openvr_sys`（或基于 [ovr_overlay](https://github.com/TheButlah/ovr_overlay) 精简封装） | 编译需 MSVC + CMake（[openvr crates.io](https://crates.io/crates/openvr)），直接覆盖 `IVROverlay` 与 `IVRInput` |
-| 音频捕获 | `windows` (`windows-rs` WASAPI 进程环回) + `cpal` / WASAPI 麦克风 | 原生调用 Windows 10/11 进程级音频环回锁定 `VRChat.exe`，精准隔离系统音乐与聊天软件 |
-| 重采样与本地 VAD | `rubato`（重采样）+ `ort`（Silero VAD ONNX CPU）或 `webrtc-vad` | 纯 CPU 毫秒级人声门控，静音段不向云端发包，显著降低 API 支出 |
-| 网络与 OSC | `tokio-tungstenite` + `reqwest` + `rosc` (UDP) | 轻量稳定的 WebSocket / HTTP 客户端与标准 OSC 编解码 |
-| 配置与系统托盘 | `serde` + `serde_json` + `tray-icon` | 强类型配置序列化，平时常驻 Windows 托盘，按需打开 Slint 设置窗口 |
+| UI 框架（HUD + 桌面） | [Slint](https://docs.rs/slint)（单进程统一 `MinimalSoftwareWindow` + `SoftwareRenderer`，桌面窗由原生 Win32 + GDI `SetDIBitsToDevice` 托管） | 声明式 `.slint` 语法与 Rust 逻辑清晰解耦；统一走自定义 `VrcSlintPlatform` 纯 CPU 软渲染，避免全局 `Platform` 单例冲突且零 GPU 占用、零额外窗口框架依赖 |
+| OpenVR 绑定 | `libloading` 动态加载 `openvr_api.dll` + 薄安全 FFI 封装 | 零 CMake/LLVM 编译依赖，直接覆盖 `IVRSystem` / `IVROverlay` / `IVRApplications` / `IVRInput` |
+| 音频捕获 | `cpal`（WASAPI 麦克风，已落地）+ `windows`（WASAPI `VRChat.exe` 进程环回，Phase 4） | 麦克风独占独立 OS 线程隔离 `!Send` 流；Translate 侧锁定 `VRChat.exe` 进程树，避免串台 |
+| 重采样与本地 VAD | `rubato`（重采样）+ `earshot`（纯 Rust 轻量神经网络 VAD） | ~40 KiB 纯 Rust 模型，零 ONNX Runtime DLL、零 GPU 占用，毫秒级人声门控省流 |
+| 网络与 OSC | `tokio-tungstenite`（`native-tls`）+ `rosc` (UDP) | 轻量稳定的全双工 WebSocket 客户端与标准 VRChat OSC 编解码 |
+| 配置与用量统计 | `serde` + `serde_json` + `directories` + `chrono` | 强类型配置原子写盘（`config.json`）与跨日/跨月精准 Token 计费落盘（`usage.json`）；系统托盘常驻计划在 Phase 4 补齐 |
 
 ## 3. Cargo Workspace 模块依赖
 
 依赖关系保持严格单向：
 
-- **`vrc-core`**（底层共享，无业务依赖）：配置结构体（`AppConfig`）、原子写盘、事件枚举（`AppEvent`）、`rosc` OSC 客户端与 `tracing` 日志初始化。
-- **`vrc-openvr`**（依赖 `vrc-core`）：OpenVR 生命周期封装、双 Overlay 管理、`actions.json` 注册与轮询、手柄射线求交及拖移/缩放数学计算。
-- **`vrc-render`**（依赖 `vrc-core`、`ui/*.slint`）：基于 Slint [WindowAdapter / MinimalSoftwareWindow](https://docs.rs/slint/latest/slint/platform/trait.WindowAdapter.html) 构建两个离屏 HUD 宿主，负责注入 VR 指针事件、执行脏区光栅化并输出 `RGBA8` 像素缓冲给 `vrc-openvr`。
-- **`vrc-audio`**（依赖 `vrc-core`）：麦克风捕获与 `VRChat.exe` 进程环回捕获、统一重采样至 16kHz / 16-bit / Mono PCM、前置 VAD 门控。
-- **`vrc-speech`**（依赖 `vrc-core`）：`SpeechToTextProvider` 与 `LiveTranslateProvider` Trait 定义、阿里云百炼实时客户端、OpenAI 兼容适配器与指数退避重连。
-- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务、驱动 OpenVR 帧循环与 Slint 离屏渲染、托管系统托盘及桌面设置窗口。
+- **`vrc-core`**（底层共享，无业务依赖）：配置结构体（`AppConfig`）、原子写盘、实返 Token 计费统计（`UsageStats` / `usage.json`）、事件枚举（`AppEvent`）、`rosc` OSC 客户端与 `tracing` 日志初始化。
+- **`vrc-openvr`**（依赖 `vrc-core`）：OpenVR 动态加载与生命周期封装、双 Overlay + 独立光标管理、D3D11 轻量纹理提交、`actions.json` 注册与轮询、手柄射线求交及拖移/缩放数学计算。
+- **`vrc-render`**（依赖 `vrc-core`、`ui/*.slint`）：基于 Slint [WindowAdapter / MinimalSoftwareWindow](https://docs.rs/slint/latest/slint/platform/trait.WindowAdapter.html) 构建双离屏 HUD 宿主与桌面设置宿主，内置 Windows 剪贴板桥接（`CF_UNICODETEXT`），负责注入指针/键盘事件、执行脏区光栅化并输出预乘 `RGBA8` 像素缓冲。
+- **`vrc-audio`**（依赖 `vrc-core`）：`cpal` 麦克风捕获、统一 `rubato` 16kHz / 16-bit / Mono PCM 重采样、`earshot` 前置神经网 VAD 门控（Pre-roll + Hangover + 电平表）与 `VRChat.exe` 进程环回捕获（Phase 4）。
+- **`vrc-speech`**（依赖 `vrc-core`）：`SpeechToTextProvider` 与 `LiveTranslateProvider` Trait 定义、阿里云百炼 Qwen-Audio 3.1 全双工客户端、服务端累计 Token 差值去重统计与致命/瞬态错误分类。
+- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务与 `SpeakSessionManager`（多会话隔离、自动发送、10 秒两句防覆盖拼接）、驱动 OpenVR 帧循环或 `--preview` 3D 软合成预览，并托管原生 Win32 桌面控制窗（`settings_desktop.rs`）。
 
 ## 4. 核心数据流
 
 ### Speak 通道（按需开启）
 
-1. 用户在 VR 内按下 `ToggleSpeakWindow` 绑定键。
-2. `vrc-openvr` 检测到上升沿 → 显示 Speak Overlay → `vrc-audio` 启动麦克风 + VAD → `vrc-speech` 建立流式 STT 会话。
-3. 识别文本通过 `tokio::sync::mpsc` 推送至主循环 → 更新 `SpeakHud` 的 Slint 属性 → 触发离屏重绘并上传 OpenVR。
-4. 用户用手柄射线点击“发送” → Slint 触发 `send-clicked` 回调 → `vrc-core` 发送 `/chatbox/input` 至 `127.0.0.1:9000`。
-5. 点击“关闭”或再次按键 → 隐藏 Overlay、立即关闭麦克风并断开 STT 连接。
+1. 用户在 VR 内按下 `ToggleSpeakWindow` 绑定键（或在 `--preview` 下打开 Speak 窗口）。
+2. `vrc-openvr` 检测到上升沿 → 显示 Speak Overlay 并清空上次残留字幕 → `vrc-audio` 启动独立 OS 线程麦克风采集 + `earshot` 本地 VAD，20Hz 电平推送至顶栏 14 柱波形图。
+3. 本地 VAD 检测到人声（`SpeechStart`）才懒建立阿里云百炼 WebSocket，附带 300ms Pre-roll 音频帧并置 `/chatbox/typing = true`；识别文本实时更新 `SpeakHud` 并触发脏区离屏重绘。
+4. 说完停顿超过 Hangover（默认 800ms）触发 `SpeechEnd` → 立即冲刷尾字节并发送 `finish-task`，云端数百毫秒内返回带标点的 `sentence_end: true`（同时以 `session_id` 隔离，若此时立刻开口说下一句不串句、不误杀新连接）。
+5. **自动发送（默认开启）** 在收到 `sentence_end: true` 时（或用户手动射线点击「发送到 Chatbox」时）走同一套 `ChatboxHistoryMerger` 规则：距上一句 ≤ 10 秒且 `prev + "\n" + curr ≤ 144` 字则拼成两行发送防覆盖，否则单发新句，经 `vrc-core` 限流发往 `127.0.0.1:9000`；若预览字数触及 144 字上限，则立刻截断、硬取消识别并提示 `字数已满`。
+6. 点击「清空」「关闭」或再次按键 → 递增 `generation` 毫秒级硬取消所有活跃/收尾中的 STT 会话、重置 VAD 缓冲、落盘 Token 用量并关闭麦克风。
 
 ### Translate 通道（独立开关）
 

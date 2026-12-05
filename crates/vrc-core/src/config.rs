@@ -59,6 +59,7 @@ pub struct OscConfig {
     pub host: String,
     pub port: u16,
     pub send_typing_indicator: bool,
+    pub auto_send: bool,
     pub max_chars_per_message: usize,
     pub min_send_interval_ms: u64,
 }
@@ -69,6 +70,7 @@ impl Default for OscConfig {
             host: "127.0.0.1".to_string(),
             port: 9000,
             send_typing_indicator: true,
+            auto_send: true,
             max_chars_per_message: 144,
             min_send_interval_ms: 1500,
         }
@@ -89,6 +91,7 @@ pub struct AudioConfig {
     pub translate_capture_mode: TranslateCaptureMode,
     pub target_process_name: String,
     pub fallback_playback_device: String,
+    pub local_vad_enabled: bool,
     pub vad_sensitivity: f32,
     pub vad_silence_threshold_ms: u64,
     pub pre_roll_ms: u64,
@@ -101,8 +104,9 @@ impl Default for AudioConfig {
             translate_capture_mode: TranslateCaptureMode::ProcessLoopback,
             target_process_name: "VRChat.exe".to_string(),
             fallback_playback_device: "default".to_string(),
+            local_vad_enabled: true,
             vad_sensitivity: 0.5,
-            vad_silence_threshold_ms: 600,
+            vad_silence_threshold_ms: 800,
             pre_roll_ms: 300,
         }
     }
@@ -116,6 +120,9 @@ pub struct SpeakProviderConfig {
     pub api_key: String,
     pub model: String,
     pub language_hints: Vec<String>,
+    pub semantic_punctuation_enabled: bool,
+    pub max_sentence_silence_ms: u32,
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for SpeakProviderConfig {
@@ -124,9 +131,26 @@ impl Default for SpeakProviderConfig {
             provider: "dashscope_paraformer".to_string(),
             base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".to_string(),
             api_key: String::new(),
-            model: "paraformer-realtime-v2".to_string(),
+            model: "qwen-audio-3.1-asr-flash-streaming".to_string(),
             language_hints: vec!["zh".to_string(), "en".to_string()],
+            semantic_punctuation_enabled: false,
+            max_sentence_silence_ms: 600,
+            idle_timeout_secs: 15,
         }
+    }
+}
+
+impl SpeakProviderConfig {
+    /// Resolve API key from `config.json` first, falling back to `DASHSCOPE_API_KEY` env var.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let trimmed = self.api_key.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        std::env::var("DASHSCOPE_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 }
 
@@ -323,5 +347,26 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn legacy_config_deserializes_with_new_defaults() {
+        let legacy_json = r#"{
+            "audio": {
+                "microphone_device": "default",
+                "vad_sensitivity": 0.6
+            },
+            "speak_provider": {
+                "provider": "dashscope_paraformer",
+                "api_key": "sk-test-123"
+            }
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("parse legacy json");
+        assert!(cfg.audio.local_vad_enabled);
+        assert!((cfg.audio.vad_sensitivity - 0.6).abs() < 1e-6);
+        assert_eq!(cfg.speak_provider.resolve_api_key().as_deref(), Some("sk-test-123"));
+        assert!(!cfg.speak_provider.semantic_punctuation_enabled);
+        assert_eq!(cfg.speak_provider.max_sentence_silence_ms, 600);
+        assert_eq!(cfg.speak_provider.idle_timeout_secs, 15);
     }
 }

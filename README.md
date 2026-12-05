@@ -4,10 +4,10 @@
 
 ## 核心功能
 
-- **Speak 窗口（我说 → 字幕发往 VRC）**：平时常关、零采集；通过独立 SteamVR 按键唤出后才启动麦克风采集与中/英文语音转文字，识别结果先进入预览窗，经手柄射线点击“发送”后通过 [VRChat OSC](https://docs.vrchat.com/docs/osc-overview) 发往 Chatbox，不做翻译。
+- **Speak 窗口（我说 → 字幕发往 VRC）**：平时常关、零采集；通过独立 SteamVR 按键唤出后才启动麦克风采集与中/英文语音转文字。默认开启**自动发送**（本地 VAD 静音结束立即触发云端 `finish-task` 结句并上屏），也可取消勾选改为手动点击「发送到 Chatbox」；自动与手动发送共享 **10 秒两句防覆盖拼接**（`prev\ncurr`，超 144 字则单发新句）及 144 字硬截断保护，通过 [VRChat OSC](https://docs.vrchat.com/docs/osc-overview) 直发上屏，不做翻译。
 - **Translate 窗口（别人说 → 说话人分离 + 实时翻译）**：通过另一套独立 SteamVR 按键开关；捕获 `VRChat.exe` 进程音频并前置本地静音检测（VAD），针对日语、粤语等非中文语言进行实时说话人分离与中文翻译展示。
-- **双 HUD 自由布局与记忆**：两窗口均绑定于头显相对坐标系（HUD 模式），支持手柄射线点击按钮、直接拖拽移动与拉边缩放，同时在桌面托盘设置窗提供滑块兜底微调，调整后自动持久化保存。
-- **云端优先、本地可无缝切换**：AI 语音与翻译后端以 Rust Trait 彻底解耦；前期接入云端 API（如阿里云百炼），后期自建本地推理服务时仅改 `base_url` 与 Provider 配置即可切换。
+- **双 HUD 自由布局与桌面控制台**：两窗口均绑定于头显相对坐标系（HUD 模式），支持手柄射线点击按钮、直接拖拽移动与拉边缩放；配套原生 Win32 + Slint 软渲染桌面控制窗（`模型与 API` / `音频与 VAD` / `VR 窗口坐标` 三标签），支持热重载配置、实时 Token 费用统计与一键重置位姿，调整后自动持久化保存。
+- **云端优先、本地可无缝切换**：AI 语音与翻译后端以 Rust Trait 彻底解耦；当前 Speak 通道内置阿里云百炼 `qwen-audio-3.1-asr-flash-streaming / message`，并在设置页预留「本地模型（待实现）」切换入口。
 
 ## 项目目录结构
 
@@ -23,12 +23,12 @@ VRCMuteHelper/
 │   └── 06-osc-and-config.md          # VRChat OSC 协议、config.json 规范与异常边界
 ├── ui/                               # 纯 Slint 声明式界面目录（speak_hud / translate_hud / settings）
 ├── crates/                           # Rust Cargo Workspace 各业务模块（逻辑归逻辑）
-│   ├── vrc-app/                      # 程序入口、tokio 运行时、系统托盘与桌面设置宿主
-│   ├── vrc-core/                     # 配置模型、事件通道、OSC 客户端与日志
-│   ├── vrc-openvr/                   # OpenVR Overlay/Input 封装、射线求交与拖拽缩放状态机
-│   ├── vrc-render/                   # Slint MinimalSoftwareWindow 离屏渲染器与纹理上传
-│   ├── vrc-audio/                    # 麦克风采集、WASAPI 进程环回、重采样与本地 VAD
-│   └── vrc-speech/                   # STT / 翻译 Trait、百炼实时流与 OpenAI 兼容适配器
+│   ├── vrc-app/                      # 程序入口、tokio 运行时、Speak 会话编排、3D 预览与原生 Win32 桌面设置宿主
+│   ├── vrc-core/                     # 配置模型、Token 计费统计（usage.json）、事件通道、OSC 客户端与日志
+│   ├── vrc-openvr/                   # OpenVR 动态加载、Overlay/Input 封装、射线求交与拖拽缩放状态机
+│   ├── vrc-render/                   # Slint MinimalSoftwareWindow 离屏渲染器、Win32 剪贴板与纹理缓冲
+│   ├── vrc-audio/                    # 麦克风采集（cpal）、重采样（rubato）、本地神经网 VAD（earshot）与进程环回
+│   └── vrc-speech/                   # STT / 翻译 Trait、百炼 Qwen-Audio 3.1 全双工流客户端与重连分类
 └── assets/
     ├── openvr/                       # SteamVR vrcmutehelper.vrmanifest、actions.json 与默认手柄绑定
     └── fonts/                        # 中/日/英回退字体
@@ -49,20 +49,31 @@ VRCMuteHelper/
 
 1. **Phase 1 — Rust Workspace 与双 HUD 骨架** ✅：搭建 Cargo Workspace、Slint 离屏 `SoftwareRenderer`（系统字体支持中日粤动态渲染）、OpenVR 双窗口显隐、SteamVR `.vrmanifest` + 双独立按键与 `config.json` 原子读写。
 2. **Phase 2 — 手柄射线交互与 OSC 联调** ✅：打通解析射线-平面求交（`intersect_hud_quad`）→ 独立 `32×32` 准星 Overlay → Slint 虚拟指针注入、Speak/Translate 按钮点击、双窗口拖移与四边单向调宽/调高 + 四角等比实时缩放、D3D11 `ID3D11Texture2D` + `SetOverlayTexture` 稳定上传、VRChat OSC 发送及 `--debug` 文件日志（`logs/debug.log`）。
-3. **Phase 3 — Speak 语音识别闭环** 🔜：接入麦克风、本地 VAD 与云端流式 STT（`paraformer-realtime-v2`），实现唤起即听、确认发送、关闭即停。
-4. **Phase 4 — Translate 监听翻译与设置窗**：接入 `VRChat.exe` 进程环回捕获、百炼实时说话人分离与翻译（`qwen3.5-livetranslate-flash-realtime`），并补全 Slint 桌面托盘设置界面。
+3. **Phase 3 — Speak 语音识别闭环与桌面控制窗** ✅：
+   - 接入 Windows 麦克风（`cpal` WASAPI）、`rubato` 16kHz 重采样、纯 Rust 神经网本地 VAD（`earshot` + 300ms Pre-roll / 800ms Hangover + 静音门限）与阿里云百炼 `qwen-audio-3.1-asr-flash-streaming / message` 全双工流式识别。
+   - 实现 `SpeechEnd` 立即 `finish-task` 零停顿结句 + 多会话 `session_id` 隔离、`generation` 代次 0 延迟打断取消、默认开启「自动发送」与 10 秒 2 句防覆盖拼接（`prev\ncurr`）、144 字硬截断停识、Speak 顶栏实时状态灯 / 麦克风名 / 14 柱波形图。
+   - 落地原生 Win32 + Slint 软渲染桌面控制窗（`模型与 API` / `音频与 VAD` / `VR 窗口坐标` 三标签、阿里百炼与本地模型切换、引导申请 API Key 弹窗），以及基于百炼服务端实返 Token 的精准费用统计（`usage.json`，跨日/跨月自动归零），VR 与 `--preview` 双模式共享闭环。
+4. **Phase 4 — Translate 监听翻译与系统托盘** 🔜：接入 `VRChat.exe` WASAPI 进程环回捕获、实时说话人分离与多语种翻译（`qwen3.5-livetranslate-flash-realtime`），并补齐系统托盘最小化常驻。
 
 ## 调试运行方式
 
 ```powershell
-# 桌面 3D 预览模式（无需 SteamVR / 头显，支持左键点击、右键拖移与拉边缩放、滚轮调远近；快捷键 1/2/Space/O/R/Esc）
+# 桌面 3D 预览模式（无需 SteamVR / 头显，同时打开桌面设置窗；Speak 窗默认开启本机首选麦克风 + 波形 + 百炼识别；快捷键 1/2/Space/O/R/Esc）
+# 也可直接在桌面设置窗的「模型与 API」页粘贴保存 API Key（写入 %AppData%\VRCMuteHelper\config.json）
+$env:DASHSCOPE_API_KEY="sk-你的百炼Key"
 cargo run --bin vrc-app -- --preview
 
-# VR 演示模式（双窗口默认显示示例内容，便于在 SteamVR 中测试交互）
-cargo run --bin vrc-app -- --demo
+# 正常 VR 模式（连接 SteamVR + 同步打开桌面设置窗，按手柄绑定键唤出 HUD 后启动麦克风采集）
+cargo run --bin vrc-app
 
 # 开启详细调试日志（终端仅输出 INFO/WARN/ERROR，全量 DEBUG 写入 logs/debug.log）
-cargo run --bin vrc-app -- --demo --debug
+cargo run --bin vrc-app -- --preview --debug
+
+# 日常离线全量测试（100% 离线 Mock，不调用百炼 API，零费用）
+cargo test --workspace
+
+# 仅在怀疑语音识别模块异常时手动触发的百炼真机诊断单测
+cargo test -p vrc-speech -- --ignored --nocapture live_paraformer_smoke
 ```
 
 ## 后续打磨待办（UI / 体验）
