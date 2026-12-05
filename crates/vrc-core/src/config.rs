@@ -154,31 +154,82 @@ impl SpeakProviderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateMode {
+    /// Plan A: End-to-end realtime simultaneous translation (`qwen3.8-livetranslate-flash-realtime`)
+    /// with native multi-speaker diarization.
+    LiveTranslate,
+    /// Plan B: Cascade `qwen-audio-3.1-asr-flash-streaming` + fast streaming text translation
+    /// (`qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`).
+    CascadeAsrMt,
+}
+
+impl Default for TranslateMode {
+    fn default() -> Self {
+        Self::LiveTranslate
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TranslateProviderConfig {
     pub provider: String,
+    pub mode: TranslateMode,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub cascade_asr_base_url: String,
+    pub cascade_asr_model: String,
+    pub cascade_translate_base_url: String,
+    pub cascade_translate_model: String,
     pub target_language: String,
     pub enable_speaker_diarization: bool,
     pub skip_chinese_translation: bool,
     pub show_original_text: bool,
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for TranslateProviderConfig {
     fn default() -> Self {
         Self {
             provider: "dashscope_live_translate".to_string(),
+            mode: TranslateMode::LiveTranslate,
             base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
             api_key: String::new(),
-            model: "qwen3.5-livetranslate-flash-realtime".to_string(),
+            model: "qwen3.8-livetranslate-flash-realtime".to_string(),
+            cascade_asr_base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".to_string(),
+            cascade_asr_model: "qwen-audio-3.1-asr-flash-streaming".to_string(),
+            cascade_translate_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                .to_string(),
+            cascade_translate_model: "qwen-mt-flash".to_string(),
             target_language: "zh".to_string(),
             enable_speaker_diarization: true,
             skip_chinese_translation: true,
             show_original_text: true,
+            idle_timeout_secs: 25,
         }
+    }
+}
+
+impl TranslateProviderConfig {
+    /// Resolve Bailian API key:
+    /// 1. `translate_provider.api_key` if non-empty;
+    /// 2. `fallback_speak_key` (typically `speak_provider.api_key`) if non-empty;
+    /// 3. `DASHSCOPE_API_KEY` environment variable.
+    pub fn resolve_api_key(&self, fallback_speak_key: &str) -> Option<String> {
+        let trimmed = self.api_key.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        let speak_trimmed = fallback_speak_key.trim();
+        if !speak_trimmed.is_empty() {
+            return Some(speak_trimmed.to_string());
+        }
+        std::env::var("DASHSCOPE_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 }
 
@@ -295,16 +346,27 @@ impl AppConfig {
         Self::load(path)
     }
 
-    /// Load config from an existing JSON file.
+    /// Load config from an existing JSON file, automatically migrating retired legacy model IDs.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
+        let mut cfg: Self = serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
-        })
+        })?;
+        // Migrate retired Phase 1 placeholder `qwen3.5-livetranslate-flash-realtime` to 3.8
+        // (which adds native speaker diarization and 1M free tokens at the exact same pricing).
+        if cfg
+            .translate_provider
+            .model
+            .trim()
+            .eq_ignore_ascii_case("qwen3.5-livetranslate-flash-realtime")
+        {
+            cfg.translate_provider.model = "qwen3.8-livetranslate-flash-realtime".to_string();
+        }
+        Ok(cfg)
     }
 
     /// Atomically write config JSON (write temp file then rename).
@@ -368,5 +430,17 @@ mod tests {
         assert!(!cfg.speak_provider.semantic_punctuation_enabled);
         assert_eq!(cfg.speak_provider.max_sentence_silence_ms, 600);
         assert_eq!(cfg.speak_provider.idle_timeout_secs, 15);
+        assert_eq!(cfg.translate_provider.mode, TranslateMode::LiveTranslate);
+        assert_eq!(
+            cfg.translate_provider.model,
+            "qwen3.8-livetranslate-flash-realtime"
+        );
+        assert_eq!(cfg.translate_provider.cascade_translate_model, "qwen-mt-flash");
+        assert_eq!(
+            cfg.translate_provider
+                .resolve_api_key(&cfg.speak_provider.api_key)
+                .as_deref(),
+            Some("sk-test-123")
+        );
     }
 }

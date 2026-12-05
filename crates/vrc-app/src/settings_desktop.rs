@@ -4,17 +4,17 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use tracing::{info, warn};
-use vrc_audio::list_input_devices;
+use vrc_audio::{list_input_devices, list_output_devices};
 use vrc_core::{
     format_cny, format_tokens_compact, AppConfig, AudioConfig, HudKind, SpeakProviderConfig,
-    UsageStats, WindowPose,
+    TranslateCaptureMode, TranslateMode, TranslateProviderConfig, UsageSnapshot, UsageStats,
+    WindowPose,
 };
 use vrc_openvr::math::clamp_pose;
 use vrc_render::{
     ComponentHandle, Key, ModelRc, SettingsWindow, SettingsWindowHost, SharedString, VecModel,
 };
 
-use crate::speak_session::UsageSnapshot;
 use crate::{apply_pose_to_cfg, speak_pose_from_cfg, translate_pose_from_cfg};
 
 const DEFAULT_SETTINGS_W: u32 = 780;
@@ -35,6 +35,7 @@ pub enum SettingsAction {
     ToggleLocked(HudKind),
     ModelsSaved {
         speak: SpeakProviderConfig,
+        translate: TranslateProviderConfig,
     },
     AudioSaved {
         audio: AudioConfig,
@@ -493,8 +494,14 @@ fn populate_pose_ui(
 }
 
 fn populate_models_ui(ui: &SettingsWindow, cfg: &AppConfig) {
+    let unified_key = if !cfg.speak_provider.api_key.trim().is_empty() {
+        cfg.speak_provider.api_key.trim()
+    } else {
+        cfg.translate_provider.api_key.trim()
+    };
+    ui.set_bailian_api_key(unified_key.into());
+
     ui.set_speak_backend(0);
-    ui.set_speak_api_key(cfg.speak_provider.api_key.clone().into());
     let model = match cfg.speak_provider.model.trim() {
         "qwen-audio-3.1-asr-flash-streaming" | "qwen-audio-3.1-asr-flash-message" => {
             cfg.speak_provider.model.trim()
@@ -503,15 +510,27 @@ fn populate_models_ui(ui: &SettingsWindow, cfg: &AppConfig) {
     };
     ui.set_speak_model(model.into());
 
-    ui.set_translate_base_url(cfg.translate_provider.base_url.clone().into());
-    ui.set_translate_api_key(cfg.translate_provider.api_key.clone().into());
-    ui.set_translate_model(cfg.translate_provider.model.clone().into());
+    let tr_mode_idx = match cfg.translate_provider.mode {
+        TranslateMode::LiveTranslate => 0,
+        TranslateMode::CascadeAsrMt => 1,
+    };
+    ui.set_translate_mode(tr_mode_idx);
+    ui.set_translate_model("qwen3.8-livetranslate-flash-realtime".into());
+
+    let mt_model = match cfg.translate_provider.cascade_translate_model.trim() {
+        "qwen-mt-flash" | "qwen-mt-lite" | "deepseek-v4.1-flash" | "qwen3.8-flash" => {
+            cfg.translate_provider.cascade_translate_model.trim()
+        }
+        _ => "qwen-mt-flash",
+    };
+    ui.set_translate_cascade_mt_model(mt_model.into());
 }
 
 fn populate_audio_ui(
     ui: &SettingsWindow,
     cfg: &AppConfig,
     mic_device_values: &Rc<RefCell<Vec<String>>>,
+    output_device_values: &Rc<RefCell<Vec<String>>>,
 ) {
     let mut labels: Vec<SharedString> = vec!["系统默认麦克风 (default)".into()];
     let mut values: Vec<String> = vec!["default".to_string()];
@@ -537,7 +556,46 @@ fn populate_audio_ui(
     *mic_device_values.borrow_mut() = values;
     ui.set_mic_devices(ModelRc::from(Rc::new(VecModel::from(labels))));
     ui.set_selected_mic_index(selected_idx as i32);
+
+    populate_output_devices_ui(ui, cfg, output_device_values);
+    ui.set_translate_capture_mode(match cfg.audio.translate_capture_mode {
+        TranslateCaptureMode::ProcessLoopback => 0,
+        TranslateCaptureMode::PlaybackDevice => 1,
+    });
+    ui.set_target_process_name(cfg.audio.target_process_name.clone().into());
+
     sync_vad_sliders_ui(ui, &cfg.audio);
+}
+
+fn populate_output_devices_ui(
+    ui: &SettingsWindow,
+    cfg: &AppConfig,
+    output_device_values: &Rc<RefCell<Vec<String>>>,
+) {
+    let mut labels: Vec<SharedString> = vec!["系统默认播放设备 (default)".into()];
+    let mut values: Vec<String> = vec!["default".to_string()];
+    for dev in list_output_devices() {
+        labels.push(dev.clone().into());
+        values.push(dev);
+    }
+
+    let cur = cfg.audio.fallback_playback_device.trim();
+    let selected_idx = if cur.is_empty() || cur.eq_ignore_ascii_case("default") {
+        0
+    } else {
+        let lower = cur.to_lowercase();
+        values
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, name)| name.to_lowercase().contains(&lower))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+
+    *output_device_values.borrow_mut() = values;
+    ui.set_output_devices(ModelRc::from(Rc::new(VecModel::from(labels))));
+    ui.set_selected_output_index(selected_idx as i32);
 }
 
 fn sync_vad_sliders_ui(ui: &SettingsWindow, audio: &AudioConfig) {
@@ -608,6 +666,7 @@ impl DesktopSettingsHost {
         let host = SettingsWindowHost::new(init_w, init_h)?;
         let actions: Rc<RefCell<Vec<SettingsAction>>> = Rc::new(RefCell::new(Vec::new()));
         let mic_device_values: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let output_device_values: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
 
         host.ui
             .set_config_path(config_path.display().to_string().into());
@@ -618,7 +677,7 @@ impl DesktopSettingsHost {
         {
             let cfg = config.borrow();
             populate_models_ui(&host.ui, &cfg);
-            populate_audio_ui(&host.ui, &cfg, &mic_device_values);
+            populate_audio_ui(&host.ui, &cfg, &mic_device_values, &output_device_values);
             populate_pose_ui(
                 &host.ui,
                 &cfg,
@@ -628,7 +687,7 @@ impl DesktopSettingsHost {
             );
         }
 
-        // Callback: Save model keys & base URLs
+        // Callback: Save model keys & provider settings (Speak + Translate Plan A/B)
         {
             let ui_weak = host.ui.as_weak();
             let cfg_rc = Rc::clone(&config);
@@ -637,38 +696,56 @@ impl DesktopSettingsHost {
                 let Some(ui) = ui_weak.upgrade() else {
                     return;
                 };
-                let speak_cfg = {
+                let (speak_cfg, translate_cfg) = {
                     let mut cfg = cfg_rc.borrow_mut();
                     if cfg.speak_provider.base_url.trim().is_empty() {
                         cfg.speak_provider.base_url =
                             SpeakProviderConfig::default().base_url;
                     }
-                    cfg.speak_provider.api_key = ui.get_speak_api_key().trim().to_string();
+                    let unified_key = ui.get_bailian_api_key().trim().to_string();
+                    cfg.speak_provider.api_key = unified_key;
                     cfg.speak_provider.model = ui.get_speak_model().trim().to_string();
 
-                    cfg.translate_provider.base_url =
-                        ui.get_translate_base_url().trim().to_string();
-                    cfg.translate_provider.api_key =
-                        ui.get_translate_api_key().trim().to_string();
-                    cfg.translate_provider.model = ui.get_translate_model().trim().to_string();
+                    if cfg.translate_provider.base_url.trim().is_empty() {
+                        cfg.translate_provider.base_url =
+                            TranslateProviderConfig::default().base_url;
+                    }
+                    if cfg.translate_provider.cascade_asr_base_url.trim().is_empty() {
+                        cfg.translate_provider.cascade_asr_base_url =
+                            TranslateProviderConfig::default().cascade_asr_base_url;
+                    }
+                    if cfg
+                        .translate_provider
+                        .cascade_translate_base_url
+                        .trim()
+                        .is_empty()
+                    {
+                        cfg.translate_provider.cascade_translate_base_url =
+                            TranslateProviderConfig::default().cascade_translate_base_url;
+                    }
+                    cfg.translate_provider.mode = if ui.get_translate_mode() == 1 {
+                        TranslateMode::CascadeAsrMt
+                    } else {
+                        TranslateMode::LiveTranslate
+                    };
+                    // Unified Bailian API key lives in `speak_provider.api_key`; clear any legacy
+                    // separate translate key so `resolve_api_key` always inherits the unified key.
+                    cfg.translate_provider.api_key.clear();
+                    cfg.translate_provider.model =
+                        "qwen3.8-livetranslate-flash-realtime".to_string();
+                    cfg.translate_provider.cascade_translate_model =
+                        ui.get_translate_cascade_mt_model().trim().to_string();
+                    cfg.translate_provider.target_language = "zh".to_string();
+                    cfg.translate_provider.enable_speaker_diarization = true;
+                    cfg.translate_provider.show_original_text = true;
+                    cfg.translate_provider.skip_chinese_translation = true;
 
-                    cfg.speak_provider.clone()
+                    (cfg.speak_provider.clone(), cfg.translate_provider.clone())
                 };
-                acts.borrow_mut()
-                    .push(SettingsAction::ModelsSaved { speak: speak_cfg });
-            });
-        }
-
-        // Callback: Copy Speak API Key to Translate API Key
-        {
-            let ui_weak = host.ui.as_weak();
-            host.ui.on_copy_speak_key_to_translate(move || {
-                if let Some(ui) = ui_weak.upgrade() {
-                    let key = ui.get_speak_api_key();
-                    ui.set_translate_api_key(key);
-                    ui.set_status_banner("已将 Speak API Key 复制到 Translate（请点保存生效）".into());
-                    ui.set_status_banner_level(0);
-                }
+                acts.borrow_mut().push(SettingsAction::ModelsSaved {
+                    speak: speak_cfg,
+                    translate: translate_cfg,
+                });
             });
         }
 
@@ -711,11 +788,46 @@ impl DesktopSettingsHost {
             let ui_weak = host.ui.as_weak();
             let cfg_rc = Rc::clone(&config);
             let mic_vals = Rc::clone(&mic_device_values);
+            let out_vals = Rc::clone(&output_device_values);
             host.ui.on_refresh_mic_devices(move || {
                 if let Some(ui) = ui_weak.upgrade() {
-                    populate_audio_ui(&ui, &cfg_rc.borrow(), &mic_vals);
-                    ui.set_status_banner("已刷新本机麦克风列表".into());
+                    populate_audio_ui(&ui, &cfg_rc.borrow(), &mic_vals, &out_vals);
+                    ui.set_status_banner("已刷新本机音频设备列表".into());
                     ui.set_status_banner_level(0);
+                }
+            });
+        }
+
+        // Callback: Refresh playback output device list
+        {
+            let ui_weak = host.ui.as_weak();
+            let cfg_rc = Rc::clone(&config);
+            let out_vals = Rc::clone(&output_device_values);
+            host.ui.on_refresh_output_devices(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    populate_output_devices_ui(&ui, &cfg_rc.borrow(), &out_vals);
+                    ui.set_status_banner("已刷新本机播放设备列表".into());
+                    ui.set_status_banner_level(0);
+                }
+            });
+        }
+
+        // Callback: Select playback output device for loopback
+        {
+            let cfg_rc = Rc::clone(&config);
+            let out_vals = Rc::clone(&output_device_values);
+            let ui_weak = host.ui.as_weak();
+            host.ui.on_select_output_device(move |idx| {
+                let vals = out_vals.borrow();
+                if let Some(name) = vals.get(idx as usize) {
+                    cfg_rc.borrow_mut().audio.fallback_playback_device = name.clone();
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_status_banner(
+                            format!("已选择环回播放设备: {name}（点击「保存并切换音频」生效）")
+                                .into(),
+                        );
+                        ui.set_status_banner_level(0);
+                    }
                 }
             });
         }
@@ -785,12 +897,29 @@ impl DesktopSettingsHost {
             });
         }
 
-        // Callback: Save audio & VAD config and hot-reload mic capture
+        // Callback: Save audio & VAD config and hot-reload mic + loopback capture
         {
+            let ui_weak = host.ui.as_weak();
             let cfg_rc = Rc::clone(&config);
             let acts = Rc::clone(&actions);
             host.ui.on_save_audio_clicked(move || {
-                let audio = cfg_rc.borrow().audio.clone();
+                let audio = {
+                    let mut cfg = cfg_rc.borrow_mut();
+                    if let Some(ui) = ui_weak.upgrade() {
+                        cfg.audio.translate_capture_mode = if ui.get_translate_capture_mode() == 1 {
+                            TranslateCaptureMode::PlaybackDevice
+                        } else {
+                            TranslateCaptureMode::ProcessLoopback
+                        };
+                        let proc_name = ui.get_target_process_name().trim().to_string();
+                        cfg.audio.target_process_name = if proc_name.is_empty() {
+                            "VRChat.exe".to_string()
+                        } else {
+                            proc_name
+                        };
+                    }
+                    cfg.audio.clone()
+                };
                 acts.borrow_mut().push(SettingsAction::AudioSaved { audio });
             });
         }
@@ -937,7 +1066,7 @@ impl DesktopSettingsHost {
     pub fn update_usage(&self, snap: &UsageSnapshot) {
         populate_usage_ui(
             &self.host.ui,
-            snap.session_total_tokens(),
+            snap.session_tokens,
             snap.session_cost_cny,
             &snap.stats,
         );

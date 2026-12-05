@@ -16,6 +16,7 @@ export component TranslateHud inherits Window {
     default-font-family: "Microsoft YaHei UI";
 
     in property <string> status-text: "监听中";
+    in property <string> source-label: "";
     in property <int> status-level: 0; // 0=idle, 1=ok, 2=warn, 3=err
     in property <bool> show-original: true;
     in property <bool> locked: false;
@@ -24,6 +25,8 @@ export component TranslateHud inherits Window {
 
     callback close-clicked;
     callback toggle-lock;
+    callback toggle-show-original;
+    callback clear-clicked;
 
     Rectangle {
         width: 100%;
@@ -66,20 +69,62 @@ export component TranslateHud inherits Window {
                         }
 
                         Text {
-                            text: "Translate · " + root.status-text;
+                            text: root.source-label != ""
+                                ? ("Translate · " + root.status-text + " · " + root.source-label)
+                                : ("Translate · " + root.status-text);
                             color: Theme.text-primary;
-                            font-size: 16px;
+                            font-size: 15px;
                             font-weight: 600;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
 
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 6px;
                         alignment: end;
 
                         Rectangle {
-                            width: 64px;
+                            width: 56px;
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: root.show-original
+                                ? (orig-touch.has-hover ? #285778 : #1e425c)
+                                : (orig-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+                            orig-touch := TouchArea {
+                                clicked => { root.toggle-show-original(); }
+                            }
+                            Text {
+                                text: "原文";
+                                color: root.show-original ? #7dd3fc : Theme.text-secondary;
+                                font-size: 13px;
+                                font-weight: root.show-original ? 600 : 400;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 56px;
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: clr-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                            clr-touch := TouchArea {
+                                clicked => { root.clear-clicked(); }
+                            }
+                            Text {
+                                text: "清空";
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 58px;
                             height: 26px;
                             y: (parent.height - self.height) / 2;
                             border-radius: 8px;
@@ -90,14 +135,14 @@ export component TranslateHud inherits Window {
                             Text {
                                 text: root.locked ? "已锁" : "锁定";
                                 color: Theme.text-primary;
-                                font-size: 14px;
+                                font-size: 13px;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
                         }
 
                         Rectangle {
-                            width: 64px;
+                            width: 58px;
                             height: 26px;
                             y: (parent.height - self.height) / 2;
                             border-radius: 8px;
@@ -108,7 +153,7 @@ export component TranslateHud inherits Window {
                             Text {
                                 text: "关闭";
                                 color: Theme.text-primary;
-                                font-size: 14px;
+                                font-size: 13px;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
@@ -181,13 +226,13 @@ export component TranslateHud inherits Window {
                                 }
                             }
 
-                            // Enlarged translated and original text
+                            // Enlarged translated text on top; original text stably below (zero jump when translation arrives)
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 4px;
                                 alignment: start;
 
-                                Text {
+                                if item.translated-text != "" : Text {
                                     text: item.translated-text;
                                     color: item.is-final ? Theme.text-primary : Theme.text-secondary;
                                     font-size: 30px;
@@ -195,7 +240,22 @@ export component TranslateHud inherits Window {
                                     wrap: word-wrap;
                                 }
 
-                                if root.show-original && item.original-text != "" : Text {
+                                if item.translated-text == "" && !item.is-final && item.original-text != "" : Text {
+                                    text: "译文中…";
+                                    color: Theme.text-muted;
+                                    font-size: 26px;
+                                    font-weight: 500;
+                                }
+
+                                if item.translated-text == "" && item.is-final && item.original-text != "" : Text {
+                                    text: item.original-text;
+                                    color: Theme.text-primary;
+                                    font-size: 28px;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.show-original && item.original-text != "" && (item.translated-text != "" || !item.is-final) : Text {
                                     text: item.original-text;
                                     color: Theme.text-secondary;
                                     font-size: 22px;

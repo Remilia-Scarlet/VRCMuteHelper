@@ -257,22 +257,29 @@ export component SettingsWindow inherits Window {
     in property <string> usage-month-text: "0 tok (¥0.000)";
 
     // Model configuration fields
-    in-out property <int> speak-backend: 0; // 0=阿里百炼, 1=本地模型
-    in-out property <string> speak-api-key: "";
-    in-out property <string> speak-model: "";
-    in-out property <bool> show-speak-key: false;
-    in-out property <bool> speak-model-dropdown-open: false;
-    in-out property <bool> show-speak-model-help: false;
+    in-out property <string> bailian-api-key: "";
+    in-out property <bool> show-bailian-key: false;
     in-out property <bool> show-apikey-tutorial: false;
 
-    in-out property <string> translate-base-url: "";
-    in-out property <string> translate-api-key: "";
-    in-out property <string> translate-model: "";
-    in-out property <bool> show-translate-key: false;
+    in-out property <int> speak-backend: 0; // 0=阿里百炼, 1=本地模型或中转站
+    in-out property <string> speak-model: "";
+    in-out property <bool> speak-model-dropdown-open: false;
+    in-out property <bool> show-speak-model-help: false;
+
+    in-out property <int> translate-mode: 0; // 0=同传模式, 1=先转文字后翻译模式
+    in-out property <string> translate-model: "qwen3.8-livetranslate-flash-realtime";
+    in-out property <string> translate-cascade-mt-model: "qwen-mt-flash";
+    in-out property <bool> translate-mt-dropdown-open: false;
+    in-out property <bool> show-translate-mt-help: false;
+    in-out property <bool> show-translate-mode-dialog: false;
 
     // Audio & local VAD configuration fields
     in property <[string]> mic-devices: [];
     in-out property <int> selected-mic-index: 0;
+    in-out property <int> translate-capture-mode: 0; // 0=process_loopback, 1=playback_device
+    in-out property <string> target-process-name: "VRChat.exe";
+    in property <[string]> output-devices: [];
+    in-out property <int> selected-output-index: 0;
     in-out property <bool> local-vad-enabled: true;
     in-out property <float> vad-sensitivity: 0.5;
     in-out property <float> vad-hangover-ms: 800.0;
@@ -303,11 +310,12 @@ export component SettingsWindow inherits Window {
     in property <string> pose-opacity-text: "78%";
 
     callback save-models-clicked;
-    callback copy-speak-key-to-translate;
     callback open-bailian-console;
     callback reset-usage-clicked;
     callback refresh-mic-devices;
     callback select-mic-device(int);
+    callback refresh-output-devices;
+    callback select-output-device(int);
     callback toggle-local-vad;
     callback audio-field-changed(string, float);
     callback save-audio-clicked;
@@ -368,7 +376,7 @@ export component SettingsWindow inherits Window {
                     TabButton {
                         width: 102px;
                         y: (parent.height - self.height) / 2;
-                        label: "模型与 API";
+                        label: "模型设置";
                         active: root.active-tab == 0;
                         clicked => {
                             root.active-tab = 0;
@@ -401,62 +409,6 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        // Live speech usage & estimated cost stats strip (always visible across all tabs)
-        Rectangle {
-            height: 40px;
-            border-radius: 10px;
-            background: #141c2c;
-            border-width: 1px;
-            border-color: Theme.border-color;
-
-            HorizontalLayout {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                padding-left: 14px;
-                padding-right: 10px;
-                spacing: 12px;
-                alignment: space-between;
-
-                HorizontalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 14px;
-                    alignment: start;
-
-                    HorizontalLayout {
-                        spacing: 5px;
-                        Text { text: "本次:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
-                        Text { text: root.usage-session-text; color: Theme.accent-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                    }
-
-                    Text { text: "|"; color: #36455e; font-size: 13px; vertical-alignment: center; }
-
-                    HorizontalLayout {
-                        spacing: 5px;
-                        Text { text: "今日:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
-                        Text { text: root.usage-today-text; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                    }
-
-                    Text { text: "|"; color: #36455e; font-size: 13px; vertical-alignment: center; }
-
-                    HorizontalLayout {
-                        spacing: 5px;
-                        Text { text: "本月:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
-                        Text { text: root.usage-month-text; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                    }
-                }
-
-                ActionButton {
-                    width: 78px;
-                    height: 26px;
-                    y: (parent.height - self.height) / 2;
-                    label: "清零统计";
-                    clicked => { root.reset-usage-clicked(); }
-                }
-            }
-        }
-
         // Scrollable middle body so the bottom footer action bar is ALWAYS pinned and visible
         body-box := Rectangle {
             vertical-stretch: 1;
@@ -472,11 +424,146 @@ export component SettingsWindow inherits Window {
                     : root.active-tab == 1 ? tab1-content.preferred-height
                     : tab2-content.preferred-height;
 
-                // Tab 0: Model Key & Base URL configuration
+                // Tab 0: Model settings (Usage bar + Bailian API Key + Speak + Translate)
                 tab0-content := VerticalLayout {
                     visible: root.active-tab == 0;
                     width: body-flick.width;
                     spacing: 12px;
+
+                    // Live speech usage & estimated cost stats strip (belongs to "模型设置" tab only)
+                    Rectangle {
+                        height: 40px;
+                        border-radius: 10px;
+                        background: #141c2c;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            padding-left: 14px;
+                            padding-right: 10px;
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 14px;
+                                alignment: start;
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Text { text: "本次:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
+                                    Text { text: root.usage-session-text; color: Theme.accent-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                }
+
+                                Text { text: "|"; color: #36455e; font-size: 13px; vertical-alignment: center; }
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Text { text: "今日:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
+                                    Text { text: root.usage-today-text; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                }
+
+                                Text { text: "|"; color: #36455e; font-size: 13px; vertical-alignment: center; }
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Text { text: "本月:"; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
+                                    Text { text: root.usage-month-text; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                }
+                            }
+
+                            ActionButton {
+                                width: 78px;
+                                height: 26px;
+                                y: (parent.height - self.height) / 2;
+                                label: "清零统计";
+                                clicked => { root.reset-usage-clicked(); }
+                            }
+                        }
+                    }
+
+                    // Aliyun Bailian Unified API Key Card
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 9px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                Text {
+                                    text: "阿里百炼配置";
+                                    color: Theme.text-primary;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "自身语音转文字与实时翻译他人语音共用此 API Key";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { width: 92px; text: "API Key"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                DarkTextField {
+                                    horizontal-stretch: 1;
+                                    text <=> root.bailian-api-key;
+                                    placeholder: "sk-...";
+                                    secret: !root.show-bailian-key;
+                                }
+                                ActionButton {
+                                    width: 66px;
+                                    height: 34px;
+                                    label: root.show-bailian-key ? "隐藏" : "显示";
+                                    clicked => { root.show-bailian-key = !root.show-bailian-key; }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { width: 92px; text: "获取密钥"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    height: 34px;
+                                    label: "打开阿里云百炼官网（申请 API Key）";
+                                    base-color: #1c324a;
+                                    hover-color: #254466;
+                                    label-color: #7dd3fc;
+                                    clicked => {
+                                        root.open-bailian-console();
+                                    }
+                                }
+                                ActionButton {
+                                    width: 66px;
+                                    height: 34px;
+                                    label: "?";
+                                    base-color: root.show-apikey-tutorial ? Theme.accent-primary : Theme.accent-neutral;
+                                    hover-color: root.show-apikey-tutorial ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                    label-color: root.show-apikey-tutorial ? #09101a : Theme.text-primary;
+                                    clicked => {
+                                        root.show-apikey-tutorial = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     // Speak Provider Card
                     Rectangle {
@@ -494,15 +581,29 @@ export component SettingsWindow inherits Window {
                                 alignment: start;
 
                                 Text {
-                                    text: "Speak 语音识别";
+                                    text: "自身语音转文字";
                                     color: Theme.text-primary;
                                     font-size: 16px;
                                     font-weight: 700;
                                     vertical-alignment: center;
                                 }
 
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "把你的语音实时转成文字发到 VRChat 聊天框，无言势福音";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
                                 TabButton {
-                                    width: 92px;
+                                    width: 96px;
                                     height: 28px;
                                     label: "阿里百炼";
                                     active: root.speak-backend == 0;
@@ -512,9 +613,9 @@ export component SettingsWindow inherits Window {
                                 }
 
                                 TabButton {
-                                    width: 92px;
+                                    width: 144px;
                                     height: 28px;
-                                    label: "本地模型";
+                                    label: "本地模型或中转站";
                                     active: root.speak-backend == 1;
                                     clicked => {
                                         root.speak-backend = 1;
@@ -526,23 +627,6 @@ export component SettingsWindow inherits Window {
 
                             if root.speak-backend == 0 : VerticalLayout {
                                 spacing: 9px;
-
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text { width: 92px; text: "API Key"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
-                                    DarkTextField {
-                                        horizontal-stretch: 1;
-                                        text <=> root.speak-api-key;
-                                        placeholder: "sk-...";
-                                        secret: !root.show-speak-key;
-                                    }
-                                    ActionButton {
-                                        width: 66px;
-                                        height: 34px;
-                                        label: root.show-speak-key ? "隐藏" : "显示";
-                                        clicked => { root.show-speak-key = !root.show-speak-key; }
-                                    }
-                                }
 
                                 HorizontalLayout {
                                     spacing: 10px;
@@ -649,7 +733,7 @@ export component SettingsWindow inherits Window {
                                                     vertical-alignment: center;
                                                 }
                                                 Text {
-                                                    text: "3.1 推荐 · ¥6/¥4.5 百万tok · 边说边出字";
+                                                    text: "推荐 · ¥6/¥4.5 百万tok · 边说边出字";
                                                     color: Theme.status-ok;
                                                     font-size: 12px;
                                                     vertical-alignment: center;
@@ -691,7 +775,7 @@ export component SettingsWindow inherits Window {
                                                     vertical-alignment: center;
                                                 }
                                                 Text {
-                                                    text: "3.1 口语润色 · ¥6/¥4.5 百万tok · 去口癖整文";
+                                                    text: "¥6/¥4.5 百万tok · 去口癖整文";
                                                     color: Theme.text-secondary;
                                                     font-size: 12px;
                                                     vertical-alignment: center;
@@ -714,50 +798,29 @@ export component SettingsWindow inherits Window {
                                         spacing: 5px;
 
                                         Text {
-                                            text: "Speak 语音识别模型对比：";
+                                            text: "自身语音转文字模型对比：";
                                             color: Theme.accent-primary;
                                             font-size: 13px;
                                             font-weight: 600;
                                             wrap: word-wrap;
                                         }
                                         Text {
-                                            text: "• qwen-audio-3.1-asr-flash-streaming（综合推荐）：最新 3.1 语音大模型，边说边出字延迟极低，中英混说/专有名词/抗噪出色；按 Token 计费（输入 ¥6/百万 tok，输出 ¥4.5/百万 tok）。";
+                                            text: "• qwen-audio-3.1-asr-flash-streaming（综合推荐）：最新 3.1 语音大模型，边说边出字延迟极低，中英混说 / 专有名词 / 抗噪表现出色。";
                                             color: Theme.text-secondary;
                                             font-size: 12px;
                                             wrap: word-wrap;
                                         }
                                         Text {
-                                            text: "• qwen-audio-3.1-asr-flash-message（口语整文润色）：同为 3.1 底座与相同 Token 单价，专为短语音消息优化，会在整句结束后做口语润色与标点整理（去“嗯/啊”等语气词）。";
+                                            text: "• qwen-audio-3.1-asr-flash-message（口语整文润色）：专为短语音消息优化，会在整句结束后做口语润色与标点整理（去“嗯/啊”等语气词）。";
                                             color: Theme.text-secondary;
                                             font-size: 12px;
                                             wrap: word-wrap;
                                         }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text { width: 92px; text: "获取密钥"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
-                                    ActionButton {
-                                        horizontal-stretch: 1;
-                                        height: 34px;
-                                        label: "打开阿里云百炼官网（申请 API Key）";
-                                        base-color: #1c324a;
-                                        hover-color: #254466;
-                                        label-color: #7dd3fc;
-                                        clicked => {
-                                            root.open-bailian-console();
-                                        }
-                                    }
-                                    ActionButton {
-                                        width: 66px;
-                                        height: 34px;
-                                        label: "?";
-                                        base-color: root.show-apikey-tutorial ? Theme.accent-primary : Theme.accent-neutral;
-                                        hover-color: root.show-apikey-tutorial ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
-                                        label-color: root.show-apikey-tutorial ? #09101a : Theme.text-primary;
-                                        clicked => {
-                                            root.show-apikey-tutorial = true;
+                                        Text {
+                                            text: "• 以上两个模型均按 Token 计价（输入 ¥6 / 百万 tok，输出 ¥4.5 / 百万 tok），不间断发言 5 分钟预估开销：约 ¥0.03。";
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }
@@ -782,7 +845,7 @@ export component SettingsWindow inherits Window {
                                         horizontal-alignment: center;
                                     }
                                     Text {
-                                        text: "后续将在此配置本地自建 ASR 服务地址（如 FunASR / Sherpa-ONNX）与模型";
+                                        text: "后续将在此配置本地自建 ASR 服务（如 FunASR / Sherpa-ONNX）或中转站地址与模型";
                                         color: Theme.text-muted;
                                         font-size: 13px;
                                         horizontal-alignment: center;
@@ -792,7 +855,7 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
-                    // Translate Provider Card
+                    // Translate Provider Card (Plan A: 同传模式 + Plan B: 先转文字后翻译模式)
                     Rectangle {
                         border-radius: 12px;
                         background: Theme.card-bg;
@@ -804,66 +867,253 @@ export component SettingsWindow inherits Window {
                             spacing: 9px;
 
                             HorizontalLayout {
-                                alignment: space-between;
+                                spacing: 10px;
+                                alignment: start;
+
                                 Text {
-                                    text: "Translate 实时翻译（Phase 4 预留）";
+                                    text: "实时翻译他人语音";
                                     color: Theme.text-primary;
                                     font-size: 16px;
                                     font-weight: 700;
                                     vertical-alignment: center;
                                 }
-                                ActionButton {
-                                    width: 128px;
-                                    height: 28px;
-                                    label: "复制 Speak Key";
-                                    clicked => { root.copy-speak-key-to-translate(); }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "实时将其他玩家的语音转成字幕，并把外语翻译成中文";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
 
                             HorizontalLayout {
-                                spacing: 10px;
-                                Text { width: 92px; text: "Base URL"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
-                                DarkTextField {
-                                    horizontal-stretch: 1;
-                                    text <=> root.translate-base-url;
-                                    placeholder: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
-                                }
-                                ActionButton {
-                                    width: 66px;
-                                    height: 34px;
-                                    label: "重置";
+                                spacing: 8px;
+                                alignment: start;
+
+                                TabButton {
+                                    width: 100px;
+                                    height: 28px;
+                                    label: "同传模式";
+                                    active: root.translate-mode == 0;
                                     clicked => {
-                                        root.translate-base-url = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
-                                        root.status-banner = "已重置 Translate Base URL 为阿里云百炼默认地址（请点保存生效）";
-                                        root.status-banner-level = 0;
+                                        root.translate-mode = 0;
+                                        root.translate-mt-dropdown-open = false;
+                                        root.show-translate-mt-help = false;
+                                    }
+                                }
+
+                                TabButton {
+                                    width: 164px;
+                                    height: 28px;
+                                    label: "先转文字后翻译模式";
+                                    active: root.translate-mode == 1;
+                                    clicked => {
+                                        root.translate-mode = 1;
+                                    }
+                                }
+
+                                ActionButton {
+                                    width: 34px;
+                                    height: 28px;
+                                    label: "?";
+                                    base-color: root.show-translate-mode-dialog ? Theme.accent-primary : Theme.accent-neutral;
+                                    hover-color: root.show-translate-mode-dialog ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                    label-color: root.show-translate-mode-dialog ? #09101a : Theme.text-primary;
+                                    clicked => {
+                                        root.show-translate-mode-dialog = true;
                                     }
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text { width: 92px; text: "API Key"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
-                                DarkTextField {
-                                    horizontal-stretch: 1;
-                                    text <=> root.translate-api-key;
-                                    placeholder: "sk-...";
-                                    secret: !root.show-translate-key;
-                                }
-                                ActionButton {
-                                    width: 66px;
-                                    height: 34px;
-                                    label: root.show-translate-key ? "隐藏" : "显示";
-                                    clicked => { root.show-translate-key = !root.show-translate-key; }
-                                }
-                            }
+                            VerticalLayout {
+                                spacing: 9px;
 
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text { width: 92px; text: "Model"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
-                                DarkTextField {
-                                    horizontal-stretch: 1;
-                                    text <=> root.translate-model;
-                                    placeholder: "qwen3.8-livetranslate-flash-realtime";
+                                // Plan A: LiveTranslate model (qwen3.8-livetranslate-flash-realtime)
+                                if root.translate-mode == 0 : VerticalLayout {
+                                    spacing: 9px;
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 92px; text: "同传模型"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 34px;
+                                            border-radius: 7px;
+                                            background: #0d1320;
+                                            border-width: 1px;
+                                            border-color: Theme.border-color;
+
+                                            HorizontalLayout {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 8px;
+                                                alignment: start;
+
+                                                Text {
+                                                    text: "qwen3.8-livetranslate-flash-realtime";
+                                                    color: Theme.text-primary;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Plan B: Cascade ASR (qwen-audio-3.1-asr-flash-streaming) + streaming text translator
+                                if root.translate-mode == 1 : VerticalLayout {
+                                    spacing: 9px;
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 92px; text: "识别模型"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: 7px;
+                                            background: #0d1320;
+                                            border-width: 1px;
+                                            border-color: Theme.border-color;
+                                            HorizontalLayout {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                padding-left: 10px; padding-right: 10px;
+                                                alignment: start;
+                                                Text { text: "qwen-audio-3.1-asr-flash-streaming"; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 92px; text: "翻译模型"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 34px;
+                                            border-radius: 7px;
+                                            background: #0d1320;
+                                            border-width: 1px;
+                                            border-color: root.translate-mt-dropdown-open || mt-dd-touch.has-hover ? Theme.border-active : Theme.border-color;
+
+                                            mt-dd-touch := TouchArea {
+                                                clicked => { root.translate-mt-dropdown-open = !root.translate-mt-dropdown-open; }
+                                            }
+
+                                            HorizontalLayout {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                padding-left: 10px; padding-right: 10px; spacing: 6px;
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: root.translate-cascade-mt-model != "" ? root.translate-cascade-mt-model : "qwen-mt-flash";
+                                                    color: Theme.text-primary;
+                                                    font-size: 14px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    width: 14px;
+                                                    text: root.translate-mt-dropdown-open ? "▲" : "▼";
+                                                    color: Theme.text-secondary;
+                                                    font-size: 11px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 66px;
+                                            height: 34px;
+                                            label: "?";
+                                            base-color: root.show-translate-mt-help ? Theme.accent-primary : Theme.accent-neutral;
+                                            hover-color: root.show-translate-mt-help ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                            label-color: root.show-translate-mt-help ? #09101a : Theme.text-primary;
+                                            clicked => { root.show-translate-mt-help = !root.show-translate-mt-help; }
+                                        }
+                                    }
+
+                                    if root.translate-mt-dropdown-open : Rectangle {
+                                        border-radius: 8px;
+                                        background: #0b101b;
+                                        border-width: 1px;
+                                        border-color: Theme.border-active;
+
+                                        VerticalLayout {
+                                            padding: 6px;
+                                            spacing: 4px;
+
+                                            Rectangle {
+                                                height: 36px; border-radius: 6px;
+                                                background: root.translate-cascade-mt-model == "qwen-mt-flash" ? #38bdf82e : (mt1.has-hover ? #1d2739 : transparent);
+                                                mt1 := TouchArea { clicked => { root.translate-cascade-mt-model = "qwen-mt-flash"; root.translate-mt-dropdown-open = false; } }
+                                                HorizontalLayout {
+                                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                    padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                    Text { text: "qwen-mt-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                    Text { text: "推荐 · 翻译专用92语种 · ¥0.7/¥1.95"; color: Theme.status-ok; font-size: 12px; vertical-alignment: center; }
+                                                }
+                                            }
+                                            Rectangle {
+                                                height: 36px; border-radius: 6px;
+                                                background: root.translate-cascade-mt-model == "qwen-mt-lite" ? #38bdf82e : (mt2.has-hover ? #1d2739 : transparent);
+                                                mt2 := TouchArea { clicked => { root.translate-cascade-mt-model = "qwen-mt-lite"; root.translate-mt-dropdown-open = false; } }
+                                                HorizontalLayout {
+                                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                    padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                    Text { text: "qwen-mt-lite"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                    Text { text: "极速弹幕版 · 32语种 · ¥0.6/¥1.6"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                                }
+                                            }
+                                            Rectangle {
+                                                height: 36px; border-radius: 6px;
+                                                background: root.translate-cascade-mt-model == "deepseek-v4.1-flash" ? #38bdf82e : (mt3.has-hover ? #1d2739 : transparent);
+                                                mt3 := TouchArea { clicked => { root.translate-cascade-mt-model = "deepseek-v4.1-flash"; root.translate-mt-dropdown-open = false; } }
+                                                HorizontalLayout {
+                                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                    padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                    Text { text: "deepseek-v4.1-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                    Text { text: "口语/二次元梗意译强 · ¥2/¥8(闲半价)"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                                }
+                                            }
+                                            Rectangle {
+                                                height: 36px; border-radius: 6px;
+                                                background: root.translate-cascade-mt-model == "qwen3.8-flash" ? #38bdf82e : (mt4.has-hover ? #1d2739 : transparent);
+                                                mt4 := TouchArea { clicked => { root.translate-cascade-mt-model = "qwen3.8-flash"; root.translate-mt-dropdown-open = false; } }
+                                                HorizontalLayout {
+                                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                    padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                    Text { text: "qwen3.8-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                    Text { text: "高速通用意译 · ¥0.8/¥2.7"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.show-translate-mt-help : Rectangle {
+                                        border-radius: 8px;
+                                        background: #131c2e;
+                                        border-width: 1px;
+                                        border-color: #38bdf855;
+
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 5px;
+                                            Text { text: "文本翻译模型对比："; color: Theme.accent-primary; font-size: 13px; font-weight: 600; }
+                                            Text {
+                                                text: "• qwen-mt-flash（默认推荐）：翻译专用模型，92 语种、速度快且稳，输入 ¥0.7 / 输出 ¥1.95 百万 tok。\n• qwen-mt-lite：极速轻量化版本，32 语种，价格更低（¥0.6 / ¥1.6）。\n• deepseek-v4.1-flash：通用大模型意译，更懂口语/网络梗/二次元用语（¥2 / ¥8，22:00-08:00 闲时半价）。\n• qwen3.8-flash：通义高速通用模型，带上下文意译均衡（¥0.8 / ¥2.7）。";
+                                                color: Theme.text-secondary; font-size: 12px; wrap: word-wrap;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -973,6 +1223,142 @@ export component SettingsWindow inherits Window {
                                     content-height: mic-flick.content-height;
                                     view-height: mic-flick.height;
                                     viewport-y <=> mic-flick.content-y;
+                                }
+                            }
+                        }
+                    }
+
+                    // Translate Loopback Audio Source Card
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Translate 音频捕获源";
+                                        color: Theme.text-primary;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    TabButton {
+                                        width: 118px;
+                                        height: 28px;
+                                        label: "进程环回(推荐)";
+                                        active: root.translate-capture-mode == 0;
+                                        clicked => { root.translate-capture-mode = 0; }
+                                    }
+                                    TabButton {
+                                        width: 118px;
+                                        height: 28px;
+                                        label: "播放设备环回";
+                                        active: root.translate-capture-mode == 1;
+                                        clicked => { root.translate-capture-mode = 1; }
+                                    }
+                                }
+
+                                if root.translate-capture-mode == 1 : ActionButton {
+                                    width: 94px;
+                                    height: 28px;
+                                    label: "刷新设备";
+                                    clicked => { root.refresh-output-devices(); }
+                                }
+                            }
+
+                            if root.translate-capture-mode == 0 : VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { width: 84px; text: "目标进程"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                    DarkTextField {
+                                        horizontal-stretch: 1;
+                                        text <=> root.target-process-name;
+                                        placeholder: "VRChat.exe（可改为 chrome.exe / msedge.exe 测试）";
+                                    }
+                                    ActionButton {
+                                        width: 96px;
+                                        height: 34px;
+                                        label: "恢复 VRChat";
+                                        clicked => { root.target-process-name = "VRChat.exe"; }
+                                    }
+                                }
+                                Text {
+                                    text: "仅捕获目标进程树声音，不混入音乐或 Discord；未启动时自动每 2 秒探测重连。";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                }
+                            }
+
+                            if root.translate-capture-mode == 1 : Rectangle {
+                                height: 120px;
+                                border-radius: 8px;
+                                background: #0d1320;
+                                border-width: 1px;
+                                border-color: Theme.border-color;
+                                clip: true;
+
+                                out-flick := Flickable {
+                                    x: 0px; y: 0px;
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    content-height: Math.max(parent.height, root.output-devices.length * 36px + 8px);
+
+                                    for dev[idx] in root.output-devices : Rectangle {
+                                        x: 6px;
+                                        y: 4px + idx * 36px;
+                                        width: parent.width - 12px;
+                                        height: 32px;
+                                        border-radius: 6px;
+                                        background: root.selected-output-index == idx ? #38bdf833
+                                            : (out-touch.has-hover ? #253044 : transparent);
+                                        border-width: root.selected-output-index == idx ? 1px : 0px;
+                                        border-color: Theme.accent-primary;
+
+                                        out-touch := TouchArea {
+                                            clicked => {
+                                                root.selected-output-index = idx;
+                                                root.select-output-device(idx);
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                            padding-left: 10px; padding-right: 10px; spacing: 8px;
+                                            Rectangle {
+                                                width: 8px; height: 8px; border-radius: 4px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: root.selected-output-index == idx ? Theme.status-ok : Theme.status-idle;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: dev;
+                                                color: root.selected-output-index == idx ? Theme.text-primary : Theme.text-secondary;
+                                                font-size: 14px;
+                                                font-weight: root.selected-output-index == idx ? 600 : 400;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                out-sb := ScrollbarTrack {
+                                    x: parent.width - 10px; y: 4px;
+                                    height: parent.height - 8px;
+                                    content-height: out-flick.content-height;
+                                    view-height: out-flick.height;
+                                    viewport-y <=> out-flick.content-y;
                                 }
                             }
                         }
@@ -1367,7 +1753,7 @@ export component SettingsWindow inherits Window {
                                 font-weight: 700;
                             }
                             Text {
-                                text: "回到本控制台「模型与 API」分页，点一下 API Key 输入框并按 Ctrl + V 粘贴，最后点击右下角「保存并热生效」即可直接开口使用。";
+                                text: "回到本控制台「模型设置」分页，在「阿里百炼配置」卡片中点一下 API Key 输入框并按 Ctrl + V 粘贴，最后点击右下角「保存并热生效」即可直接开口使用。";
                                 color: Theme.text-secondary;
                                 font-size: 13px;
                                 wrap: word-wrap;
@@ -1380,7 +1766,7 @@ export component SettingsWindow inherits Window {
                                 font-weight: 700;
                             }
                             Text {
-                                text: "• 费用：按百炼服务端返回的真实 Token 计费（输入 ¥6 / 百万 Token，输出 ¥4.5 / 百万 Token；实测约 ¥0.3/小时持续说话），配合本地 VAD 静音不上传、不扣费，充 ¥5~¥10 就能聊很久。\n• 安全：切勿把 API Key 截图发群、直播露出或上传到公开代码仓库；若不慎泄露可回百炼控制台一键删除重建。";
+                                text: "• 费用：百炼的模型便宜好用，配合本地 VAD 识别到非静音才上传，充 ¥5~10 就能用很久。\n• 安全：切勿把 API Key 截图发群、直播露出或上传到公开代码仓库；若不慎泄露可回百炼控制台一键删除重建。";
                                 color: Theme.text-secondary;
                                 font-size: 13px;
                                 wrap: word-wrap;
@@ -1420,6 +1806,147 @@ export component SettingsWindow inherits Window {
                         label: "我知道了";
                         clicked => {
                             root.show-apikey-tutorial = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Modal dialog: Difference between 同传模式 vs 先转文字后翻译模式
+    if root.show-translate-mode-dialog : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #060910cc;
+
+        TouchArea {
+            clicked => { root.show-translate-mode-dialog = false; }
+        }
+
+        Rectangle {
+            width: Math.min(parent.width - 56px, 640px);
+            height: Math.min(parent.height - 56px, 500px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: #141b29;
+            border-width: 1.5px;
+            border-color: Theme.border-active;
+            clip: true;
+
+            TouchArea {}
+
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "实时翻译两种模式的区别";
+                        color: Theme.text-primary;
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    ActionButton {
+                        width: 64px;
+                        height: 30px;
+                        label: "关闭";
+                        clicked => { root.show-translate-mode-dialog = false; }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 10px;
+                    background: #0d1320;
+                    border-width: 1px;
+                    border-color: Theme.border-color;
+                    clip: true;
+
+                    mode-help-flick := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width - 12px;
+                        height: parent.height;
+                        content-width: self.width;
+                        content-height: mode-help-col.preferred-height;
+
+                        mode-help-col := VerticalLayout {
+                            width: mode-help-flick.width;
+                            padding: 14px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "1. 同传模式";
+                                color: Theme.accent-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "• 使用模型：qwen3.8-livetranslate-flash-realtime\n• 工作原理：音频直接送入同传大模型，大模型同时输出原文与译文。\n• 核心优势：原生支持多人说话人分离（自动区分 S1 / S2 / S3 彩色标签），非常适合多人同时聊天的外语房间；译文边听边出，整体延迟低。\n• 费用参考：语音输入 ¥40 / 百万 tok（约 7 tok/秒）、文字输出 ¥100 / 百万 tok。持续说话约 ¥0.04~0.06/分钟（泡房约 ¥1~2/小时）";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: "2. 先转文字后翻译模式（级联省钱模式）";
+                                color: Theme.accent-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "• 使用模型：qwen-audio-3.1-asr-flash-streaming（转文字） + 自选文本翻译模型（默认 qwen-mt-flash，可选 deepseek-v4.1-flash 等）\n• 工作原理：先把其他玩家的语音转写成文字，随后调用文本模型翻译文字。\n• 核心优势：极省钱（持续泡房约 ¥0.3 ~ ¥0.4/小时）；纯普通话语音自动跳过翻译零翻译费；可自由选用 DeepSeek 等模型提升口语/网络梗意译效果。\n• 局限性：流式语音转文字不支持多人声纹分离，所有人的发言统一显示同一个标签。另外两次大模型分别调用，译文有延迟。";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: "选购建议";
+                                color: Theme.status-ok;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "• 多人外语房、希望一眼分清是谁说的话 → 推荐「同传模式」。\n• 长时间挂机泡房、追求最低成本、或需要更自然的二次元/口语意译 → 推荐「先转文字后翻译模式」。";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    mode-help-sb := ScrollbarTrack {
+                        x: parent.width - 10px;
+                        y: 4px;
+                        height: parent.height - 8px;
+                        content-height: mode-help-flick.content-height;
+                        view-height: mode-help-flick.height;
+                        viewport-y <=> mode-help-flick.content-y;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+
+                    ActionButton {
+                        width: 96px;
+                        height: 36px;
+                        label: "我知道了";
+                        base-color: Theme.accent-primary;
+                        hover-color: Theme.accent-primary-hover;
+                        label-color: #09101a;
+                        clicked => {
+                            root.show-translate-mode-dialog = false;
                         }
                     }
                 }

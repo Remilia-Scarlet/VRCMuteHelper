@@ -1,11 +1,16 @@
 //! Audio capture, resampling, waveform metering, and local neural VAD pipeline.
 
+pub mod loopback;
 pub mod mic;
 pub mod resampler;
 pub mod vad;
 
 use thiserror::Error;
 
+pub use loopback::{
+    find_process_id_by_name, list_output_devices, start_loopback_capture, LoopbackCaptureHandle,
+    LoopbackStatus,
+};
 pub use mic::{list_input_devices, start_mic_capture, MicCaptureHandle};
 pub use resampler::{frame_level_normalized, pcm16_rms, MonoResampler};
 pub use vad::{EarshotVad, VadEngine, VadGate};
@@ -21,6 +26,8 @@ pub const VAD_FRAME_MS: u64 = 16;
 pub enum AudioError {
     #[error("no available microphone input device found")]
     NoInputDevice,
+    #[error("no available playback output device found for loopback")]
+    NoOutputDevice,
     #[error("invalid audio format: {0}")]
     InvalidFormat(String),
     #[error("failed to initialize resampler: {0}")]
@@ -29,6 +36,8 @@ pub enum AudioError {
     StreamBuild(String),
     #[error("failed to start audio input stream: {0}")]
     StreamPlay(String),
+    #[error("process loopback capture failed: {0}")]
+    Loopback(String),
 }
 
 /// Events produced by the audio capture + VAD pipeline.
@@ -40,8 +49,10 @@ pub enum AudioEvent {
     PcmFrame(Vec<i16>),
     /// Local VAD Hangover elapsed after speech stopped.
     SpeechEnd,
-    /// Pre-VAD normalized microphone input level (`0.0..=1.0`) sampled at ~20 Hz for HUD waveform.
+    /// Pre-VAD normalized input level (`0.0..=1.0`) sampled at ~20 Hz for HUD waveform.
     InputLevel(f32),
+    /// Loopback capture source state changed (e.g. waiting for `VRChat.exe` or attached to PID).
+    SourceStatus(LoopbackStatus),
     /// Non-fatal or fatal audio stream callback error.
     DeviceError(String),
 }

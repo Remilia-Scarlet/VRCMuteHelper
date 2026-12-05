@@ -6,11 +6,12 @@ pub mod usage;
 
 pub use config::{
     AppConfig, AudioConfig, ConfigError, OscConfig, SpeakProviderConfig, SpeakWindowConfig,
-    TranslateCaptureMode, TranslateProviderConfig, TranslateWindowConfig, WindowsConfig,
+    TranslateCaptureMode, TranslateMode, TranslateProviderConfig, TranslateWindowConfig,
+    WindowsConfig,
 };
 pub use events::{AppEvent, HudKind, WindowPose};
 pub use osc::{OscClient, OscError};
 pub use usage::{
-    format_cny, format_tokens_compact, model_token_prices_per_million_cny, token_cost_cny,
-    UsageStats,
+    detailed_token_cost_cny, format_cny, format_tokens_compact, model_token_prices_per_million_cny,
+    token_cost_cny, SharedUsageStore, UsageSnapshot, UsageStats,
 };

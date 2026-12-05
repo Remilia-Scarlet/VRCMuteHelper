@@ -1,14 +1,15 @@
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use vrc_audio::{start_mic_capture, AudioEvent, MicCaptureHandle};
 use vrc_core::{
-    token_cost_cny, AppConfig, AudioConfig, OscClient, OscConfig, SpeakProviderConfig, UsageStats,
+    AppConfig, AudioConfig, OscClient, OscConfig, SharedUsageStore, SpeakProviderConfig,
+    UsageSnapshot,
 };
 use vrc_render::{Model, ModelRc, SpeakHudHost, VecModel};
 use vrc_speech::{
@@ -238,22 +239,6 @@ pub enum SpeakCommand {
     Shutdown,
 }
 
-/// Snapshot of live session + persisted daily/monthly server-reported token usage & exact CNY cost.
-#[derive(Debug, Clone)]
-pub struct UsageSnapshot {
-    pub session_input_tokens: u64,
-    pub session_output_tokens: u64,
-    pub session_cost_cny: f64,
-    pub stats: UsageStats,
-}
-
-impl UsageSnapshot {
-    pub fn session_total_tokens(&self) -> u64 {
-        self.session_input_tokens
-            .saturating_add(self.session_output_tokens)
-    }
-}
-
 /// Non-blocking UI updates sent from `SpeakSessionManager` back to the main thread.
 #[derive(Debug, Clone)]
 pub enum SpeakUiUpdate {
@@ -293,12 +278,7 @@ pub struct SpeakSessionManager {
     chatbox_merger: ChatboxHistoryMerger,
     provider: Arc<dyn SpeechToTextProvider>,
     usage: Arc<AudioUsageTracker>,
-    usage_path: Option<PathBuf>,
-    usage_stats: UsageStats,
-    session_input_tokens: u64,
-    session_output_tokens: u64,
-    session_cost_cny: f64,
-    usage_dirty: bool,
+    usage_store: Option<SharedUsageStore>,
     last_usage_emit: Instant,
     cmd_rx: mpsc::UnboundedReceiver<SpeakCommand>,
     ui_tx: mpsc::UnboundedSender<SpeakUiUpdate>,
@@ -335,16 +315,12 @@ impl SpeakSessionManager {
         max_chars: usize,
         auto_send: bool,
         provider: Arc<dyn SpeechToTextProvider>,
-        usage_path: Option<PathBuf>,
+        usage_store: Option<SharedUsageStore>,
         cmd_rx: mpsc::UnboundedReceiver<SpeakCommand>,
         ui_tx: mpsc::UnboundedSender<SpeakUiUpdate>,
         osc_tx: mpsc::UnboundedSender<OscTaskMsg>,
     ) -> Self {
         let (stt_event_tx, stt_event_rx) = mpsc::channel(64);
-        let usage_stats = usage_path
-            .as_deref()
-            .map(UsageStats::load_or_default)
-            .unwrap_or_default();
         let clamped_max = max_chars.max(1);
         Self {
             audio_cfg,
@@ -354,12 +330,7 @@ impl SpeakSessionManager {
             chatbox_merger: ChatboxHistoryMerger::new(clamped_max, CHATBOX_PREV_RETENTION),
             provider,
             usage: Arc::new(AudioUsageTracker::default()),
-            usage_path,
-            usage_stats,
-            session_input_tokens: 0,
-            session_output_tokens: 0,
-            session_cost_cny: 0.0,
-            usage_dirty: false,
+            usage_store,
             last_usage_emit: Instant::now() - Duration::from_secs(1),
             cmd_rx,
             ui_tx,
@@ -478,12 +449,9 @@ impl SpeakSessionManager {
 
     fn emit_usage(&mut self) {
         self.last_usage_emit = Instant::now();
-        let _ = self.ui_tx.send(SpeakUiUpdate::UsageUpdated(UsageSnapshot {
-            session_input_tokens: self.session_input_tokens,
-            session_output_tokens: self.session_output_tokens,
-            session_cost_cny: self.session_cost_cny,
-            stats: self.usage_stats.clone(),
-        }));
+        if let Some(ref store) = self.usage_store {
+            let _ = self.ui_tx.send(SpeakUiUpdate::UsageUpdated(store.snapshot()));
+        }
     }
 
     fn record_streamed_bytes(&mut self, byte_len: usize) {
@@ -497,51 +465,38 @@ impl SpeakSessionManager {
         if delta.is_empty() {
             return;
         }
-        let cost = token_cost_cny(
-            delta.input_tokens,
-            delta.output_tokens,
-            &self.speak_cfg.model,
-        );
-        self.session_input_tokens = self
-            .session_input_tokens
-            .saturating_add(delta.input_tokens);
-        self.session_output_tokens = self
-            .session_output_tokens
-            .saturating_add(delta.output_tokens);
-        self.session_cost_cny += cost;
-        self.usage_stats.record_tokens(
-            delta.input_tokens,
-            delta.output_tokens,
-            &self.speak_cfg.model,
-        );
-        self.usage_dirty = true;
-
-        if self.last_usage_emit.elapsed() >= Duration::from_millis(250) {
-            self.emit_usage();
+        if let Some(ref store) = self.usage_store {
+            match store.record_tokens(
+                delta.input_tokens,
+                delta.output_tokens,
+                &self.speak_cfg.model,
+            ) {
+                Ok(snap) => {
+                    if self.last_usage_emit.elapsed() >= Duration::from_millis(250) {
+                        self.last_usage_emit = Instant::now();
+                        let _ = self.ui_tx.send(SpeakUiUpdate::UsageUpdated(snap));
+                    }
+                }
+                Err(err) => warn!(%err, "Failed to persist usage.json"),
+            }
         }
     }
 
     fn flush_usage_to_disk(&mut self, force_emit: bool) {
-        if self.usage_dirty {
-            self.usage_dirty = false;
-            if let Some(ref path) = self.usage_path {
-                if let Err(err) = self.usage_stats.save(path) {
-                    warn!(%err, path = %path.display(), "Failed to persist usage.json");
-                }
-            }
-            self.emit_usage();
-        } else if force_emit {
+        if force_emit || self.last_usage_emit.elapsed() >= Duration::from_millis(250) {
             self.emit_usage();
         }
     }
 
     fn handle_reset_usage(&mut self) {
-        self.session_input_tokens = 0;
-        self.session_output_tokens = 0;
-        self.session_cost_cny = 0.0;
-        self.usage_stats.reset_all();
-        self.usage_dirty = true;
-        self.flush_usage_to_disk(true);
+        if let Some(ref store) = self.usage_store {
+            match store.reset_all() {
+                Ok(snap) => {
+                    let _ = self.ui_tx.send(SpeakUiUpdate::UsageUpdated(snap));
+                }
+                Err(err) => warn!(%err, "Failed to reset usage.json"),
+            }
+        }
         info!("Reset local speech usage statistics");
     }
 
@@ -737,6 +692,7 @@ impl SpeakSessionManager {
             return;
         }
         match ev {
+            AudioEvent::SourceStatus(_) => {}
             AudioEvent::InputLevel(level) => {
                 let _ = self.ui_tx.send(SpeakUiUpdate::WaveformLevel(level));
             }
@@ -1076,7 +1032,7 @@ async fn run_osc_sender(osc_cfg: OscConfig, mut rx: mpsc::UnboundedReceiver<OscT
 
 /// Main-thread handle bridging Slint `SpeakHudHost` with the background `tokio` Speak pipeline.
 pub struct SpeakController {
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
     cmd_tx: mpsc::UnboundedSender<SpeakCommand>,
     ui_rx: mpsc::UnboundedReceiver<SpeakUiUpdate>,
     wave_ring: WaveformRing,
@@ -1087,10 +1043,10 @@ pub struct SpeakController {
 }
 
 impl SpeakController {
-    pub fn spawn(cfg: &AppConfig, usage_path: PathBuf) -> anyhow::Result<Self> {
+    pub fn spawn(cfg: &AppConfig, usage_store: SharedUsageStore) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("vrc-speak-rt")
+            .thread_name("vrc-speech-rt")
             .enable_all()
             .build()?;
 
@@ -1114,7 +1070,7 @@ impl SpeakController {
                 max_chars,
                 auto_send,
                 provider,
-                Some(usage_path),
+                Some(usage_store),
                 cmd_rx,
                 ui_tx,
                 osc_tx,
@@ -1124,7 +1080,7 @@ impl SpeakController {
 
         let wave_model = Rc::new(VecModel::from(vec![0.0f32; WAVEFORM_BAR_COUNT]));
         Ok(Self {
-            _runtime: runtime,
+            runtime,
             cmd_tx,
             ui_rx,
             wave_ring: WaveformRing::default(),
@@ -1133,6 +1089,11 @@ impl SpeakController {
             listening_requested: false,
             pending_usage: None,
         })
+    }
+
+    /// Borrow the shared `tokio` runtime handle so sibling controllers (Translate) reuse the same pool.
+    pub fn runtime_handle(&self) -> TokioHandle {
+        self.runtime.handle().clone()
     }
 
     /// Take the latest live usage snapshot emitted since the last frame, if any.

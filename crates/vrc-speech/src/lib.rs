@@ -1,6 +1,8 @@
 //! Speech-to-text and live translation provider traits and cloud/local adapters.
 
+pub mod dashscope_live_translate;
 pub mod dashscope_paraformer;
+pub mod dashscope_text_translate;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,7 +11,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
+pub use dashscope_live_translate::DashScopeLiveTranslateProvider;
 pub use dashscope_paraformer::DashScopeParaformerProvider;
+pub use dashscope_text_translate::{
+    detect_rough_source_lang, looks_like_mandarin_chinese, DashScopeTextTranslator,
+    TextTranslateResult,
+};
 
 /// Streaming STT event emitted for the Speak HUD.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,13 +152,61 @@ pub trait SpeechToTextProvider: Send + Sync {
     ) -> Result<(), SpeechError>;
 }
 
-/// Async streaming speaker-diarized translation provider abstraction (Translate channel, Phase 4).
+/// Audio/control input fed into an active `LiveTranslateProvider` session.
+#[derive(Debug, Clone)]
+pub enum TranslateAudioInput {
+    /// 16 kHz / 16-bit / Mono Little-Endian PCM bytes.
+    PcmBytes(Vec<u8>),
+    /// Explicitly commit buffered audio (used in Manual mode when `turn_detection` is `null`).
+    Commit,
+    /// Gracefully flush remaining audio, send `session.finish`, and wait for final responses.
+    Finish,
+}
+
+/// Multimodal server-reported token usage delta for live translation billing.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TranslateTokenUsage {
+    pub audio_input_tokens: u64,
+    pub text_input_tokens: u64,
+    pub text_output_tokens: u64,
+    pub audio_output_tokens: u64,
+}
+
+impl TranslateTokenUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.audio_input_tokens
+            .saturating_add(self.text_input_tokens)
+            .saturating_add(self.text_output_tokens)
+            .saturating_add(self.audio_output_tokens)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_tokens() == 0
+    }
+}
+
+/// Events emitted by an active `LiveTranslateProvider` session.
+#[derive(Debug, Clone)]
+pub enum TranslateProviderEvent {
+    /// Handshake + `session.created` / `session.update` succeeded; provider is ready.
+    Connected,
+    /// Streaming or final speaker-attributed subtitle update.
+    Update(TranslateEvent),
+    /// Server-reported multimodal token usage delta for a completed translation turn.
+    TokenUsageDelta(TranslateTokenUsage),
+    /// Provider gracefully finished the session.
+    Finished,
+    /// Provider encountered a fatal or transient error.
+    Error(SpeechError),
+}
+
+/// Async streaming speaker-diarized translation provider abstraction (Translate channel).
 #[async_trait]
 pub trait LiveTranslateProvider: Send + Sync {
     async fn run_session(
         &self,
-        audio_rx: mpsc::Receiver<SttAudioInput>,
-        event_tx: mpsc::Sender<TranslateEvent>,
+        audio_rx: mpsc::Receiver<TranslateAudioInput>,
+        event_tx: mpsc::Sender<TranslateProviderEvent>,
         cancel: watch::Receiver<bool>,
     ) -> Result<(), SpeechError>;
 }

@@ -18,7 +18,7 @@
 
 ## 2. 持久化配置文件（`config.json` 与 `usage.json`）
 
-- **`config.json`**：默认存储于 `%AppData%\VRCMuteHelper\config.json`（若程序同级目录存在 `config.json` 则优先启用便携模式），写入采用 `.json.tmp` 临时文件 + 原子重命名防止损坏。`speak_provider.api_key` 留空时自动回退读取环境变量 `DASHSCOPE_API_KEY`；切勿将真实密钥提交至 Git 仓库。
+- **`config.json`**：默认存储于 `%AppData%\VRCMuteHelper\config.json`（若程序同级目录存在 `config.json` 则优先启用便携模式），写入采用 `.json.tmp` 临时文件 + 原子重命名防止损坏。`speak_provider.api_key` 与 `translate_provider.api_key` 统一由桌面设置窗「阿里百炼配置」管理（`translate_provider` 留空自动复用 `speak_provider.api_key`，若两者均为空则回退读取环境变量 `DASHSCOPE_API_KEY`）；切勿将真实密钥提交至 Git 仓库。
 - **`usage.json`**：与 `config.json` 同目录存储（如 `%AppData%\VRCMuteHelper\usage.json`），记录基于百炼实返 Token 的 `today / month / total` 输入输出 Token 数与人民币精确费用，跨午夜或跨月自动归零。
 
 ```json
@@ -53,13 +53,19 @@
   },
   "translate_provider": {
     "provider": "dashscope_live_translate",
+    "mode": "live_translate",
     "base_url": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
     "api_key": "",
-    "model": "qwen3.5-livetranslate-flash-realtime",
+    "model": "qwen3.8-livetranslate-flash-realtime",
+    "cascade_asr_base_url": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+    "cascade_asr_model": "qwen-audio-3.1-asr-flash-streaming",
+    "cascade_translate_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "cascade_translate_model": "qwen-mt-flash",
     "target_language": "zh",
     "enable_speaker_diarization": true,
     "skip_chinese_translation": true,
-    "show_original_text": true
+    "show_original_text": true,
+    "idle_timeout_secs": 25
   },
   "windows": {
     "speak": {
@@ -99,5 +105,5 @@
 | VRChat 未开启 OSC | 桌面设置页首次启动提示用户在 VRChat 轮盘 `Options -> OSC -> Enabled` 中开启 |
 | HUD 被意外拖出视野或过小 | 拖拽与缩放算法硬钳制范围；桌面设置页与托盘右键菜单均提供**“一键重置窗口位置”** |
 | API Key 缺失或鉴权失败 | HUD 顶栏直接给出中文提示（`缺少密钥` / `鉴权失败`），锁存致命错误不崩溃、不无限重连；设置页提供官网直达与 5 分钟申请教程弹窗 |
-| 历史旧模型配置兼容 | 若旧版 `config.json` 仍存有已移除模型（如 `paraformer-realtime-v2`），桌面设置页加载时自动迁移回默认 `qwen-audio-3.1-asr-flash-streaming` |
+| 历史旧模型配置兼容 | 若旧版 `config.json` 仍存有已移除模型（如 `paraformer-realtime-v2`、`qwen3.5-livetranslate-flash-realtime`），加载时自动迁移回 `qwen-audio-3.1-asr-flash-streaming` / `qwen3.8-livetranslate-flash-realtime` |
 | 音频设备变更或异常 | 麦克风流异常时 HUD 提示 `麦克风异常`；设置页「音频与 VAD」支持刷新设备列表并热重载切换 |

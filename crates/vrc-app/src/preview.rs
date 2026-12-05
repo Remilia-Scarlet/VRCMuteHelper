@@ -13,13 +13,12 @@ use vrc_openvr::{
     classify_hit_zone, EdgeMask, Hand, HandInputState, HitZone, InputFrame, InteractionController,
     IntersectionHit,
 };
-use vrc_render::{
-    Color, Model, OffscreenSurface, SpeakHudHost, SubtitleItem, TranslateHudHost, VecModel,
-};
+use vrc_render::{Color, OffscreenSurface, SpeakHudHost, SubtitleItem, TranslateHudHost};
 
 #[cfg(windows)]
 use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
 use crate::speak_session::{SpeakCommand, SpeakController};
+use crate::translate_session::{TranslateCommand, TranslateController};
 use crate::{
     apply_pose_to_cfg, maybe_resize_surface_for_pose, speak_pose_from_cfg, translate_pose_from_cfg,
     CONFIG_SAVE_DEBOUNCE, LIVE_RESIZE_INTERVAL, LIVE_RESIZE_MIN_DELTA_PX,
@@ -903,12 +902,12 @@ pub fn run_desktop_preview(
     config_dirty_since: Rc<RefCell<Option<Instant>>>,
     speak_hud: &mut SpeakHudHost,
     translate_hud: &mut TranslateHudHost,
-    translate_items: Rc<VecModel<SubtitleItem>>,
     speak_visible: Rc<RefCell<bool>>,
     translate_visible: Rc<RefCell<bool>>,
     cur_speak_pose: &mut WindowPose,
     cur_translate_pose: &mut WindowPose,
     speak_ctrl: &mut SpeakController,
+    translate_ctrl: &mut TranslateController,
     desktop_settings: &mut DesktopSettingsHost,
 ) -> Result<()> {
     let title = "VRCMuteHelper 桌面预览 | 左键点击 · 右键拖移/拉边缩放 · 滚轮远近 · [1]Speak [2]Translate [Space]+字幕 [O]原文 [R]重置";
@@ -932,6 +931,7 @@ pub fn run_desktop_preview(
     let extra_samples = extra_sample_subtitles();
     let mut next_sample_idx = 0usize;
     let cmd_tx = speak_ctrl.command_sender();
+    let tr_cmd_tx = translate_ctrl.command_sender();
 
     info!("Desktop preview mode active (Left-click = UiClick, Right-drag = UiDrag move/resize, Wheel = depth, 1/2/Space/O/R/Esc)");
 
@@ -1070,22 +1070,32 @@ pub fn run_desktop_preview(
                     );
                     scene_dirty = true;
                 }
-                SettingsAction::ModelsSaved { speak } => {
+                SettingsAction::ModelsSaved { speak, translate } => {
+                    let fallback_key = speak.api_key.clone();
+                    translate_hud
+                        .ui
+                        .set_show_original(translate.show_original_text);
                     let _ = cmd_tx.send(SpeakCommand::UpdateProviderConfig(speak));
+                    let _ = tr_cmd_tx.send(TranslateCommand::UpdateProviderConfig {
+                        translate,
+                        fallback_speak_api_key: fallback_key,
+                    });
                     *config_dirty_since.borrow_mut() = None;
                     desktop_settings.persist_and_report(
                         &config.borrow(),
                         config_path,
-                        "模型 Key / Base URL 已保存并热生效",
+                        "模型与翻译配置已保存并热生效",
                     );
+                    scene_dirty = true;
                 }
                 SettingsAction::AudioSaved { audio } => {
-                    let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio));
+                    let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio.clone()));
+                    let _ = tr_cmd_tx.send(TranslateCommand::UpdateAudioConfig(audio));
                     *config_dirty_since.borrow_mut() = None;
                     desktop_settings.persist_and_report(
                         &config.borrow(),
                         config_path,
-                        "麦克风与 VAD 设置已保存并热切换",
+                        "音频与 VAD 设置已保存并热切换",
                     );
                 }
                 SettingsAction::ResetUsage => {
@@ -1134,12 +1144,9 @@ pub fn run_desktop_preview(
             let item = extra_samples[next_sample_idx % extra_samples.len()].clone();
             next_sample_idx += 1;
             let max_items = config.borrow().windows.translate.max_visible_lines.max(2);
-            while translate_items.row_count() >= max_items {
-                translate_items.remove(0);
-            }
-            translate_items.push(item);
+            translate_ctrl.push_preview_sample(item, max_items);
             scene_dirty = true;
-            info!(count = translate_items.row_count(), "Preview appended sample subtitle");
+            info!("Preview appended sample subtitle");
         }
         if ev.toggle_original {
             ev.toggle_original = false;
@@ -1194,6 +1201,14 @@ pub fn run_desktop_preview(
             scene_dirty = true;
         }
         if let Some(snap) = speak_ctrl.take_usage_update() {
+            desktop_settings.update_usage(&snap);
+        }
+
+        translate_ctrl.set_listening(cur_translate);
+        if translate_ctrl.poll_ui(translate_hud) {
+            scene_dirty = true;
+        }
+        if let Some(snap) = translate_ctrl.take_usage_update() {
             desktop_settings.update_usage(&snap);
         }
 
@@ -1480,7 +1495,7 @@ pub fn run_desktop_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vrc_render::{ModelRc, VrcSlintPlatform};
+    use vrc_render::{ModelRc, VecModel, VrcSlintPlatform};
 
     #[test]
     fn desktop_compositor_projects_and_blits_both_huds() {

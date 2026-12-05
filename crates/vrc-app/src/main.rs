@@ -2,6 +2,7 @@ mod preview;
 #[cfg(windows)]
 mod settings_desktop;
 mod speak_session;
+mod translate_session;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tracing::{debug, info, warn};
-use vrc_core::{logging, AppConfig, HudKind, UsageStats, WindowPose};
+use vrc_core::{logging, AppConfig, HudKind, SharedUsageStore, UsageStats, WindowPose};
 use vrc_openvr::math::{clamp_pose, pose_to_hmd_matrix34};
 use vrc_openvr::{
     classify_hit_zone, Hand, InteractionController, OpenVrBackend, OpenVrError, SteamVrRuntime,
@@ -24,6 +25,7 @@ use vrc_render::{
 #[cfg(windows)]
 use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
 use crate::speak_session::{SpeakCommand, SpeakController};
+use crate::translate_session::{TranslateCommand, TranslateController};
 
 const HUD_PIXELS_PER_METER: f32 = 2000.0;
 const MIN_HUD_WIDTH_PX: f32 = 440.0;
@@ -270,29 +272,20 @@ fn main() -> Result<()> {
         .set_items(ModelRc::from(Rc::clone(&translate_items)));
 
     let usage_path = UsageStats::path_beside_config(&config_path);
-    let mut speak_ctrl = SpeakController::spawn(&config.borrow(), usage_path)?;
+    let usage_store = SharedUsageStore::open(usage_path);
+    let mut speak_ctrl = SpeakController::spawn(&config.borrow(), usage_store.clone())?;
     speak_ctrl.attach_hud(&speak_hud);
 
+    let mut translate_ctrl = TranslateController::spawn(
+        &config.borrow(),
+        &speak_ctrl.runtime_handle(),
+        usage_store,
+        Rc::clone(&translate_items),
+    );
+    translate_ctrl.attach_hud(&translate_hud);
+
     if preview_mode {
-        translate_hud.ui.set_status_text("桌面预览".into());
-        translate_hud.ui.set_status_level(1);
-        translate_items.push(SubtitleItem {
-            speaker_id: "S1".into(),
-            speaker_color: vrc_render::Color::from_rgb_u8(56, 189, 248),
-            source_lang: "ja".into(),
-            original_text: "こんばんは！このワールドきれいですね。".into(),
-            translated_text: "晚上好！这个世界真漂亮啊。".into(),
-            is_final: true,
-        });
-        translate_items.push(SubtitleItem {
-            speaker_id: "S2".into(),
-            speaker_color: vrc_render::Color::from_rgb_u8(251, 146, 60),
-            source_lang: "yue".into(),
-            original_text: "係呀，不如一陣間影張相啦！".into(),
-            translated_text: "是啊，不如待会儿一起拍张照吧！".into(),
-            is_final: true,
-        });
-        info!("Desktop --preview mode: Speak uses live mic + Bailian; Translate shows sample subtitles");
+        info!("Desktop --preview mode: Speak uses live mic + Bailian; Translate uses live loopback + Bailian (press Space for sample subtitles)");
     }
     let config_dirty_since: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
 
@@ -381,6 +374,27 @@ fn main() -> Result<()> {
             }
         });
     }
+    {
+        let ui_weak = translate_hud.ui.as_weak();
+        let cfg = Rc::clone(&config);
+        let dirty = Rc::clone(&config_dirty_since);
+        translate_hud.ui.on_toggle_show_original(move || {
+            info!("Slint callback fired: TranslateHud::toggle_show_original");
+            if let Some(ui) = ui_weak.upgrade() {
+                let next = !ui.get_show_original();
+                ui.set_show_original(next);
+                cfg.borrow_mut().translate_provider.show_original_text = next;
+                *dirty.borrow_mut() = Some(Instant::now());
+            }
+        });
+    }
+    {
+        let tr_cmd_tx = translate_ctrl.command_sender();
+        translate_hud.ui.on_clear_clicked(move || {
+            info!("Slint callback fired: TranslateHud::clear_clicked");
+            let _ = tr_cmd_tx.send(TranslateCommand::Clear);
+        });
+    }
 
     #[cfg(windows)]
     let mut desktop_settings = DesktopSettingsHost::open(
@@ -400,14 +414,15 @@ fn main() -> Result<()> {
                 config_dirty_since,
                 &mut speak_hud,
                 &mut translate_hud,
-                translate_items,
                 speak_visible,
                 translate_visible,
                 &mut cur_speak_pose,
                 &mut cur_translate_pose,
                 &mut speak_ctrl,
+                &mut translate_ctrl,
                 &mut desktop_settings,
             );
+            translate_ctrl.shutdown();
             speak_ctrl.shutdown();
             return res;
         }
@@ -442,6 +457,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         {
             let cmd_tx = speak_ctrl.command_sender();
+            let tr_cmd_tx = translate_ctrl.command_sender();
             while !desktop_settings.is_closed() {
                 let actions = desktop_settings.tick(true);
                 for act in actions {
@@ -523,8 +539,16 @@ fn main() -> Result<()> {
                                 *translate_visible.borrow(),
                             );
                         }
-                        SettingsAction::ModelsSaved { speak } => {
+                        SettingsAction::ModelsSaved { speak, translate } => {
+                            let fallback_key = speak.api_key.clone();
+                            translate_hud
+                                .ui
+                                .set_show_original(translate.show_original_text);
                             let _ = cmd_tx.send(SpeakCommand::UpdateProviderConfig(speak));
+                            let _ = tr_cmd_tx.send(TranslateCommand::UpdateProviderConfig {
+                                translate,
+                                fallback_speak_api_key: fallback_key,
+                            });
                             desktop_settings.persist_and_report(
                                 &config.borrow(),
                                 &config_path,
@@ -532,11 +556,12 @@ fn main() -> Result<()> {
                             );
                         }
                         SettingsAction::AudioSaved { audio } => {
-                            let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio));
+                            let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio.clone()));
+                            let _ = tr_cmd_tx.send(TranslateCommand::UpdateAudioConfig(audio));
                             desktop_settings.persist_and_report(
                                 &config.borrow(),
                                 &config_path,
-                                "麦克风与 VAD 设置已保存",
+                                "音频与 VAD 设置已保存",
                             );
                         }
                         SettingsAction::ResetUsage => {
@@ -558,6 +583,10 @@ fn main() -> Result<()> {
                 if let Some(snap) = speak_ctrl.take_usage_update() {
                     desktop_settings.update_usage(&snap);
                 }
+                let _ = translate_ctrl.poll_ui(&translate_hud);
+                if let Some(snap) = translate_ctrl.take_usage_update() {
+                    desktop_settings.update_usage(&snap);
+                }
 
                 let should_save = config_dirty_since
                     .borrow()
@@ -572,6 +601,7 @@ fn main() -> Result<()> {
                 let _ = config.borrow().save(&config_path);
             }
         }
+        translate_ctrl.shutdown();
         speak_ctrl.shutdown();
         return Ok(());
     };
@@ -618,6 +648,7 @@ fn main() -> Result<()> {
     let mut last_debug_log = Instant::now();
 
     let cmd_tx = speak_ctrl.command_sender();
+    let tr_cmd_tx = translate_ctrl.command_sender();
 
     info!("Entering OpenVR overlay loop (press SteamVR bindings to toggle Speak / Translate HUD)");
 
@@ -791,22 +822,31 @@ fn main() -> Result<()> {
                             *translate_visible.borrow(),
                         );
                     }
-                    SettingsAction::ModelsSaved { speak } => {
+                    SettingsAction::ModelsSaved { speak, translate } => {
+                        let fallback_key = speak.api_key.clone();
+                        translate_hud
+                            .ui
+                            .set_show_original(translate.show_original_text);
                         let _ = cmd_tx.send(SpeakCommand::UpdateProviderConfig(speak));
+                        let _ = tr_cmd_tx.send(TranslateCommand::UpdateProviderConfig {
+                            translate,
+                            fallback_speak_api_key: fallback_key,
+                        });
                         *config_dirty_since.borrow_mut() = None;
                         desktop_settings.persist_and_report(
                             &config.borrow(),
                             &config_path,
-                            "模型 Key / Base URL 已保存并热生效",
+                            "模型与翻译配置已保存并热生效",
                         );
                     }
                     SettingsAction::AudioSaved { audio } => {
-                        let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio));
+                        let _ = cmd_tx.send(SpeakCommand::UpdateAudioConfig(audio.clone()));
+                        let _ = tr_cmd_tx.send(TranslateCommand::UpdateAudioConfig(audio));
                         *config_dirty_since.borrow_mut() = None;
                         desktop_settings.persist_and_report(
                             &config.borrow(),
                             &config_path,
-                            "麦克风与 VAD 设置已保存并热切换",
+                            "音频与 VAD 设置已保存并热切换",
                         );
                     }
                     SettingsAction::ResetUsage => {
@@ -878,6 +918,12 @@ fn main() -> Result<()> {
             applied_translate_vis = cur_translate;
             #[cfg(windows)]
             desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
+        }
+        translate_ctrl.set_listening(cur_translate);
+        translate_ctrl.poll_ui(&translate_hud);
+        #[cfg(windows)]
+        if let Some(snap) = translate_ctrl.take_usage_update() {
+            desktop_settings.update_usage(&snap);
         }
 
         let any_visible = cur_speak || cur_translate;
@@ -1122,6 +1168,7 @@ fn main() -> Result<()> {
         }
     }
 
+    translate_ctrl.shutdown();
     speak_ctrl.shutdown();
 
     // Flush any pending debounced config save on shutdown

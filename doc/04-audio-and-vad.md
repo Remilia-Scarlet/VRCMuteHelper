@@ -5,19 +5,20 @@
 | 通道 | 对应窗口 | 音频源 | 生命周期 | 输出格式 |
 | :--- | :--- | :--- | :--- | :--- |
 | 通道 A（麦克风，已落地） | `Speak` | 默认通信麦克风或配置指定设备（`cpal` WASAPI） | 仅在 `Speak` 窗口打开时采集（关闭即释放流、熄灭系统麦克风指示灯） | 16kHz / 16-bit / Mono PCM（16ms / 256 采样帧） |
-| 通道 B（游戏环回，Phase 4） | `Translate` | `VRChat.exe` 进程级 WASAPI 环回（失败时回退指定播放设备） | 仅在 `Translate` 窗口打开时采集 | 16kHz / 16-bit / Mono PCM |
+| 通道 B（游戏环回，已落地） | `Translate` | `VRChat.exe` 进程级 WASAPI 环回（支持切换播放设备环回或失败回退） | 仅在 `Translate` 窗口打开时采集 | 16kHz / 16-bit / Mono PCM（16ms / 256 采样帧） |
 
-通道 A 通过 `MicCaptureHandle`（`Send + Sync`）将 `!Send` 的 `cpal::Stream` 隔离到独立 OS 线程，内部经重采样与 VAD 后通过有界 `tokio::sync::mpsc::channel` 向下游推送 `AudioEvent`（`InputLevel` ~20Hz 波形电平、`SpeechStart`、`PcmFrame(256 samples / 16ms)`、`SpeechEnd`、`DeviceError`）；网络层按 4×16ms（64ms / 2048 bytes）聚合发送 WebSocket 二进制帧。通道 B 将沿用同样的线程隔离与固定帧长通道规范。
+通道 A（`MicCaptureHandle`）与通道 B（`LoopbackCaptureHandle`）均将 `!Send` 的 WASAPI / `cpal` 流隔离到独立 OS 线程，内部经重采样与 VAD 后通过有界 `tokio::sync::mpsc::channel` 向下游推送 `AudioEvent`（`InputLevel` ~20Hz 波形电平、`SpeechStart`、`PcmFrame(256 samples / 16ms)`、`SpeechEnd`、`SourceStatus`、`DeviceError`）；网络层按 4×16ms（64ms / 2048 bytes）聚合发送 WebSocket 二进制帧。
 
-## 2. `VRChat.exe` 进程级 WASAPI 环回（`windows-rs`）
+## 2. `VRChat.exe` 进程级 WASAPI 环回（`vrc-audio/src/loopback.rs`）
 
 为避免浏览器音乐、Discord 语音混入翻译流造成串台和多余计费：
 
 1. **主方案：Windows 10 (Build 20348+) / Windows 11 进程环回**
-   - 在 `vrc-audio` 中通过 `windows-rs` 调用 `ActivateAudioInterfaceAsync`，传入 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 与 `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`，仅捕获 `VRChat.exe` 进程树音频。
-   - 内置进程监视任务：若打开 Translate 窗口时 `VRChat.exe` 尚未启动或中途重启，自动轮询新 PID 并无缝重建捕获流。
-2. **兜底方案：指定播放设备环回**
-   - 当系统版本不支持进程环回或权限受限时，自动降级为捕获用户在设置中指定的播放设备（如头显音频输出或虚拟声卡），并在 HUD 状态栏提示当前处于设备环回模式。
+   - 在 `vrc-audio` 中通过 `windows 0.62.2` 调用 `ActivateAudioInterfaceAsync`（实现 `IAgileObject` + `IActivateAudioInterfaceCompletionHandler`），传入 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 与 `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`，以 `48kHz 2ch Float32`（回退 `PCM16`）仅捕获目标进程树音频。
+   - 内置进程监视循环：若打开 Translate 窗口时 `VRChat.exe` 尚未启动或中途重启，每 2 秒自动探测新 PID 并无缝重建捕获流。
+   - **50ms 静音泵**：由于 WASAPI 环回在目标进程完全无声时会停止触发包事件，捕获循环采用 `50ms` 事件等待超时并注入零帧推进本地 `VadGate` Hangover，确保发言停顿后稳定触发 `SpeechEnd`。
+2. **兜底与可选方案：播放设备环回**
+   - 当系统不支持进程环回或用户在「音频与 VAD」页切换为「播放设备环回」时，自动使用 `cpal` 捕获指定播放设备的 WASAPI 环回流，并在 HUD 顶栏状态显示当前捕获源。
 
 ## 3. 重采样与本地前置 VAD（省流核心）
 

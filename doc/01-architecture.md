@@ -16,21 +16,21 @@ VRCMuteHelper 运行于 Windows PCVR（SteamVR + VRChat 同机运行）环境，
 | 语言与异步运行时 | Rust (MSVC 工具链) + `tokio` | 单二进制轻量无 GC 抖动，`tokio` 异步流与多通道并发天然适配音频与 WebSocket |
 | UI 框架（HUD + 桌面） | [Slint](https://docs.rs/slint)（单进程统一 `MinimalSoftwareWindow` + `SoftwareRenderer`，桌面窗由原生 Win32 + GDI `SetDIBitsToDevice` 托管） | 声明式 `.slint` 语法与 Rust 逻辑清晰解耦；统一走自定义 `VrcSlintPlatform` 纯 CPU 软渲染，避免全局 `Platform` 单例冲突且零 GPU 占用、零额外窗口框架依赖 |
 | OpenVR 绑定 | `libloading` 动态加载 `openvr_api.dll` + 薄安全 FFI 封装 | 零 CMake/LLVM 编译依赖，直接覆盖 `IVRSystem` / `IVROverlay` / `IVRApplications` / `IVRInput` |
-| 音频捕获 | `cpal`（WASAPI 麦克风，已落地）+ `windows`（WASAPI `VRChat.exe` 进程环回，Phase 4） | 麦克风独占独立 OS 线程隔离 `!Send` 流；Translate 侧锁定 `VRChat.exe` 进程树，避免串台 |
+| 音频捕获 | `cpal`（WASAPI 麦克风）+ `windows`（WASAPI `VRChat.exe` 进程环回 + 播放设备兜底） | 麦克风与环回均隔离在独立 OS 线程；Translate 侧锁定 `VRChat.exe` 进程树，避免串台 |
 | 重采样与本地 VAD | `rubato`（重采样）+ `earshot`（纯 Rust 轻量神经网络 VAD） | ~40 KiB 纯 Rust 模型，零 ONNX Runtime DLL、零 GPU 占用，毫秒级人声门控省流 |
-| 网络与 OSC | `tokio-tungstenite`（`native-tls`）+ `rosc` (UDP) | 轻量稳定的全双工 WebSocket 客户端与标准 VRChat OSC 编解码 |
-| 配置与用量统计 | `serde` + `serde_json` + `directories` + `chrono` | 强类型配置原子写盘（`config.json`）与跨日/跨月精准 Token 计费落盘（`usage.json`）；系统托盘常驻计划在 Phase 4 补齐 |
+| 网络与 OSC | `tokio-tungstenite` + `reqwest`（`native-tls` SSE）+ `rosc` (UDP) | 轻量稳定的全双工 WebSocket、流式文本翻译 SSE 客户端与标准 VRChat OSC 编解码 |
+| 配置与用量统计 | `serde` + `serde_json` + `directories` + `chrono` | 强类型配置原子写盘（`config.json`）与跨日/跨月共享 Token 计费落盘（`usage.json`）；系统托盘常驻计划在后续补齐 |
 
 ## 3. Cargo Workspace 模块依赖
 
 依赖关系保持严格单向：
 
-- **`vrc-core`**（底层共享，无业务依赖）：配置结构体（`AppConfig`）、原子写盘、实返 Token 计费统计（`UsageStats` / `usage.json`）、事件枚举（`AppEvent`）、`rosc` OSC 客户端与 `tracing` 日志初始化。
+- **`vrc-core`**（底层共享，无业务依赖）：配置结构体（`AppConfig`）、原子写盘、线程安全共享 Token 计费统计（`SharedUsageStore` / `usage.json`）、事件枚举（`AppEvent`）、`rosc` OSC 客户端与 `tracing` 日志初始化。
 - **`vrc-openvr`**（依赖 `vrc-core`）：OpenVR 动态加载与生命周期封装、双 Overlay + 独立光标管理、D3D11 轻量纹理提交、`actions.json` 注册与轮询、手柄射线求交及拖移/缩放数学计算。
 - **`vrc-render`**（依赖 `vrc-core`、`ui/*.slint`）：基于 Slint [WindowAdapter / MinimalSoftwareWindow](https://docs.rs/slint/latest/slint/platform/trait.WindowAdapter.html) 构建双离屏 HUD 宿主与桌面设置宿主，内置 Windows 剪贴板桥接（`CF_UNICODETEXT`），负责注入指针/键盘事件、执行脏区光栅化并输出预乘 `RGBA8` 像素缓冲。
-- **`vrc-audio`**（依赖 `vrc-core`）：`cpal` 麦克风捕获、统一 `rubato` 16kHz / 16-bit / Mono PCM 重采样、`earshot` 前置神经网 VAD 门控（Pre-roll + Hangover + 电平表）与 `VRChat.exe` 进程环回捕获（Phase 4）。
-- **`vrc-speech`**（依赖 `vrc-core`）：`SpeechToTextProvider` 与 `LiveTranslateProvider` Trait 定义、阿里云百炼 Qwen-Audio 3.1 全双工客户端、服务端累计 Token 差值去重统计与致命/瞬态错误分类。
-- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务与 `SpeakSessionManager`（多会话隔离、自动发送、10 秒两句防覆盖拼接）、驱动 OpenVR 帧循环或 `--preview` 3D 软合成预览，并托管原生 Win32 桌面控制窗（`settings_desktop.rs`）。
+- **`vrc-audio`**（依赖 `vrc-core`）：`cpal` 麦克风捕获、统一 `rubato` 16kHz / 16-bit / Mono PCM 重采样、`earshot` 前置神经网 VAD 门控（Pre-roll + Hangover + 电平表）与 `VRChat.exe` 进程/播放设备环回捕获（`loopback.rs`）。
+- **`vrc-speech`**（依赖 `vrc-core`）：`SpeechToTextProvider` 与 `LiveTranslateProvider` Trait 定义、阿里云百炼 Qwen-Audio 3.1 / Qwen3.8 LiveTranslate / 兼容模式 SSE 文本翻译客户端、累计 Token 差值去重统计与致命/瞬态错误分类。
+- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务与 `SpeakSessionManager` / `TranslateSessionManager`、驱动 OpenVR 帧循环或 `--preview` 3D 软合成预览，并托管原生 Win32 桌面控制窗（`settings_desktop.rs`）。
 
 ## 4. 核心数据流
 
@@ -45,7 +45,7 @@ VRCMuteHelper 运行于 Windows PCVR（SteamVR + VRChat 同机运行）环境，
 
 ### Translate 通道（独立开关）
 
-1. 用户在 VR 内按下 `ToggleTranslateWindow` 绑定键。
-2. 显示 Translate Overlay → `vrc-audio` 启动 `VRChat.exe` 进程环回 + VAD → `vrc-speech` 建立实时翻译与说话人分离流。
-3. 服务端返回带 `speaker_id`、`original_text`、`translated_text` 的事件 → 更新 `TranslateHud` 的 `VecModel` → 触发离屏重绘并上传 OpenVR。
-4. 再次按键 → 隐藏 Overlay、暂停进程音频采集并关闭云端流。
+1. 用户在 VR 内按下 `ToggleTranslateWindow` 绑定键（或在 `--preview` 下按 `2`）。
+2. 显示 Translate Overlay → `vrc-audio` 启动 `VRChat.exe` 进程环回（或播放设备环回）+ 50ms 静音泵 + 本地 `earshot` VAD → `TranslateController` 按设置启动**同传模式**（`qwen3.8-livetranslate-flash-realtime`）或**先转文字后翻译模式**（`qwen-audio-3.1-asr-flash-streaming` + 流式文本翻译）。
+3. 普通话发言单行直显原文不走多余翻译；粤语与外语将 `speaker_id`（`S1/S2/S3`）、`original_text`（下方）与 `translated_text`（上方，级联模式流式补齐）实时写入 `TranslateHud` 的 `VecModel` → 触发离屏重绘并上传 OpenVR，同时写入 `SharedUsageStore`。
+4. 再次按键或点击「关闭」→ 隐藏 Overlay、停止环回音频采集、发送收尾并关闭云端流。

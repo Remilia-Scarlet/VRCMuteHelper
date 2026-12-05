@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -8,13 +9,32 @@ use crate::ConfigError;
 
 /// Official DashScope China (Beijing) token rates `(input_cny_per_million, output_cny_per_million)`.
 ///
-/// For `qwen-audio-3.1-asr-flash-streaming` and `qwen-audio-3.1-asr-flash-message`:
-/// - Input (audio tokens): ¥6.0 / 1,000,000 tokens
-/// - Output (text tokens): ¥4.5 / 1,000,000 tokens
+/// - `qwen-audio-3.1-asr-flash-streaming / message`: ¥6.0 / ¥4.5 per 1M tokens
+/// - `qwen3.8 / 3.5-livetranslate-flash-realtime` (text-only output): ¥40.0 audio in / ¥100.0 text out
+/// - `qwen-mt-flash`: ¥0.70 / ¥1.95 per 1M tokens
+/// - `qwen-mt-lite`: ¥0.60 / ¥1.60 per 1M tokens
+/// - `qwen-mt-plus`: ¥1.80 / ¥5.40 per 1M tokens
+/// - `qwen3.8-flash` / `qwen-flash`: ¥0.80 / ¥2.70 per 1M tokens
+/// - `deepseek-v4.1-flash` / `deepseek-flash` / `deepseek-v3*`: ¥2.00 / ¥8.00 per 1M tokens (peak)
 pub fn model_token_prices_per_million_cny(model: &str) -> (f64, f64) {
     let lower = model.trim().to_lowercase();
     if lower.starts_with("qwen-audio-3.1") {
         (6.0, 4.5)
+    } else if lower.contains("livetranslate") {
+        (40.0, 100.0)
+    } else if lower.starts_with("qwen-mt-lite") {
+        (0.60, 1.60)
+    } else if lower.starts_with("qwen-mt-flash") {
+        (0.70, 1.95)
+    } else if lower.starts_with("qwen-mt-plus") {
+        (1.80, 5.40)
+    } else if lower.starts_with("qwen3.8-flash")
+        || lower.starts_with("qwen3.5-flash")
+        || lower.starts_with("qwen-flash")
+    {
+        (0.80, 2.70)
+    } else if lower.contains("deepseek") {
+        (2.0, 8.0)
     } else {
         (6.0, 4.5)
     }
@@ -25,6 +45,31 @@ pub fn token_cost_cny(input_tokens: u64, output_tokens: u64, model: &str) -> f64
     let (in_per_m, out_per_m) = model_token_prices_per_million_cny(model);
     (input_tokens as f64) * (in_per_m / 1_000_000.0)
         + (output_tokens as f64) * (out_per_m / 1_000_000.0)
+}
+
+/// Compute exact CNY cost when multimodal breakdown (audio vs text tokens) is reported.
+pub fn detailed_token_cost_cny(
+    audio_input_tokens: u64,
+    text_input_tokens: u64,
+    text_output_tokens: u64,
+    audio_output_tokens: u64,
+    model: &str,
+) -> f64 {
+    let lower = model.trim().to_lowercase();
+    if lower.contains("livetranslate") {
+        // DashScope China (Beijing) official LiveTranslate billing rates:
+        // Audio input: ¥0.04 / 1K (¥40/M), Text output: ¥0.10 / 1K (¥100/M), Audio output: ¥160/M.
+        // Internal system/prompt `text_input_tokens` are not billed separately.
+        (audio_input_tokens as f64) * (40.0 / 1_000_000.0)
+            + (text_output_tokens as f64) * (100.0 / 1_000_000.0)
+            + (audio_output_tokens as f64) * (160.0 / 1_000_000.0)
+    } else {
+        token_cost_cny(
+            audio_input_tokens.saturating_add(text_input_tokens),
+            text_output_tokens.saturating_add(audio_output_tokens),
+            model,
+        )
+    }
 }
 
 /// Persistent local token usage & exact CNY cost statistics (today / month / total).
@@ -150,6 +195,41 @@ impl UsageStats {
         }
         self.rollover_for_current_date();
         let cost = token_cost_cny(input_tokens, output_tokens, model);
+        self.accumulate(input_tokens, output_tokens, cost);
+    }
+
+    /// Record detailed multimodal token breakdown (e.g. LiveTranslate audio/text tokens).
+    pub fn record_detailed_tokens(
+        &mut self,
+        audio_input_tokens: u64,
+        text_input_tokens: u64,
+        text_output_tokens: u64,
+        audio_output_tokens: u64,
+        model: &str,
+    ) -> f64 {
+        let lower = model.trim().to_lowercase();
+        let billed_input_tokens = if lower.contains("livetranslate") {
+            audio_input_tokens
+        } else {
+            audio_input_tokens.saturating_add(text_input_tokens)
+        };
+        let output_tokens = text_output_tokens.saturating_add(audio_output_tokens);
+        if billed_input_tokens == 0 && output_tokens == 0 {
+            return 0.0;
+        }
+        self.rollover_for_current_date();
+        let cost = detailed_token_cost_cny(
+            audio_input_tokens,
+            text_input_tokens,
+            text_output_tokens,
+            audio_output_tokens,
+            model,
+        );
+        self.accumulate(billed_input_tokens, output_tokens, cost);
+        cost
+    }
+
+    fn accumulate(&mut self, input_tokens: u64, output_tokens: u64, cost: f64) {
         self.today_input_tokens = self.today_input_tokens.saturating_add(input_tokens);
         self.today_output_tokens = self.today_output_tokens.saturating_add(output_tokens);
         self.today_cost_cny += cost;
@@ -175,6 +255,126 @@ impl UsageStats {
         self.total_input_tokens = 0;
         self.total_output_tokens = 0;
         self.total_cost_cny = 0.0;
+    }
+}
+
+/// Snapshot of session + persistent token usage & exact CNY cost for the desktop console bar.
+#[derive(Debug, Clone)]
+pub struct UsageSnapshot {
+    pub session_tokens: u64,
+    pub session_cost_cny: f64,
+    pub stats: UsageStats,
+}
+
+struct SharedUsageInner {
+    path: PathBuf,
+    stats: UsageStats,
+    session_tokens: u64,
+    session_cost_cny: f64,
+}
+
+/// Thread-safe shared usage ledger allowing Speak and Translate channels to atomically record
+/// server-reported token usage into the same `usage.json` without overwriting each other.
+#[derive(Clone)]
+pub struct SharedUsageStore {
+    inner: Arc<Mutex<SharedUsageInner>>,
+}
+
+impl SharedUsageStore {
+    pub fn open(path: PathBuf) -> Self {
+        let stats = UsageStats::load_or_default(&path);
+        Self {
+            inner: Arc::new(Mutex::new(SharedUsageInner {
+                path,
+                stats,
+                session_tokens: 0,
+                session_cost_cny: 0.0,
+            })),
+        }
+    }
+
+    pub fn snapshot(&self) -> UsageSnapshot {
+        let guard = self.inner.lock().expect("usage store lock");
+        UsageSnapshot {
+            session_tokens: guard.session_tokens,
+            session_cost_cny: guard.session_cost_cny,
+            stats: guard.stats.clone(),
+        }
+    }
+
+    pub fn record_tokens(
+        &self,
+        input_tokens: u64,
+        output_tokens: u64,
+        model: &str,
+    ) -> Result<UsageSnapshot, ConfigError> {
+        let mut guard = self.inner.lock().expect("usage store lock");
+        let delta_tokens = input_tokens.saturating_add(output_tokens);
+        if delta_tokens > 0 {
+            let cost = token_cost_cny(input_tokens, output_tokens, model);
+            guard.session_tokens = guard.session_tokens.saturating_add(delta_tokens);
+            guard.session_cost_cny += cost;
+            guard.stats.record_tokens(input_tokens, output_tokens, model);
+            let path = guard.path.clone();
+            guard.stats.save(&path)?;
+        }
+        Ok(UsageSnapshot {
+            session_tokens: guard.session_tokens,
+            session_cost_cny: guard.session_cost_cny,
+            stats: guard.stats.clone(),
+        })
+    }
+
+    pub fn record_detailed_tokens(
+        &self,
+        audio_input_tokens: u64,
+        text_input_tokens: u64,
+        text_output_tokens: u64,
+        audio_output_tokens: u64,
+        model: &str,
+    ) -> Result<UsageSnapshot, ConfigError> {
+        let mut guard = self.inner.lock().expect("usage store lock");
+        let lower = model.trim().to_lowercase();
+        let billed_input_tokens = if lower.contains("livetranslate") {
+            audio_input_tokens
+        } else {
+            audio_input_tokens.saturating_add(text_input_tokens)
+        };
+        let delta_tokens = billed_input_tokens
+            .saturating_add(text_output_tokens)
+            .saturating_add(audio_output_tokens);
+        if delta_tokens > 0 {
+            let cost = guard.stats.record_detailed_tokens(
+                audio_input_tokens,
+                text_input_tokens,
+                text_output_tokens,
+                audio_output_tokens,
+                model,
+            );
+            guard.session_tokens = guard.session_tokens.saturating_add(delta_tokens);
+            guard.session_cost_cny += cost;
+            let path = guard.path.clone();
+            guard.stats.save(&path)?;
+        }
+        Ok(UsageSnapshot {
+            session_tokens: guard.session_tokens,
+            session_cost_cny: guard.session_cost_cny,
+            stats: guard.stats.clone(),
+        })
+    }
+
+    pub fn reset_all(&self) -> Result<UsageSnapshot, ConfigError> {
+        let mut guard = self.inner.lock().expect("usage store lock");
+        guard.session_tokens = 0;
+        guard.session_cost_cny = 0.0;
+        guard.stats.reset_all();
+        let path = guard.path.clone();
+        guard.stats.save(&path)?;
+        Ok(UsageSnapshot {
+            session_tokens: 0,
+            session_cost_cny: 0.0,
+            stats: guard.stats.clone(),
+        })
     }
 }
 
@@ -237,6 +437,19 @@ mod tests {
 
         let cost = token_cost_cny(1_000_000, 1_000_000, "qwen-audio-3.1-asr-flash-streaming");
         assert!((cost - 10.5).abs() < 1e-9);
+        let lt_cost = detailed_token_cost_cny(
+            420,
+            0,
+            200,
+            0,
+            "qwen3.8-livetranslate-flash-realtime",
+        );
+        // 420 * 40e-6 + 200 * 100e-6 = 0.0168 + 0.02 = 0.0368
+        assert!((lt_cost - 0.0368).abs() < 1e-9);
+        let mt_cost = token_cost_cny(1_000_000, 1_000_000, "qwen-mt-flash");
+        assert!((mt_cost - 2.65).abs() < 1e-9);
+        let ds_cost = token_cost_cny(1_000_000, 1_000_000, "deepseek-v4.1-flash");
+        assert!((ds_cost - 10.0).abs() < 1e-9);
         assert_eq!(format_tokens_compact(420), "420 tok");
         assert_eq!(format_tokens_compact(12_540), "12.5K tok");
         assert_eq!(format_tokens_compact(1_240_000), "1.24M tok");
