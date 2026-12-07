@@ -27,7 +27,11 @@ pub const OVERLAY_GLOBAL_PRIORITY: i32 = 16_777_216;
 pub const FNTABLE_IVRSYSTEM: &[u8] = b"FnTable:IVRSystem_026\0";
 pub const FNTABLE_IVRAPPLICATIONS: &[u8] = b"FnTable:IVRApplications_008\0";
 pub const FNTABLE_IVROVERLAY: &[u8] = b"FnTable:IVROverlay_028\0";
-pub const FNTABLE_IVRINPUT: &[u8] = b"FnTable:IVRInput_011\0";
+/// `IVRInput_010` has a frozen 32-slot FnTable layout supported across SteamVR 1.x and 2.x.
+pub const FNTABLE_IVRINPUT: &[u8] = b"FnTable:IVRInput_010\0";
+
+pub const VR_INPUT_STRING_HAND: i32 = 1 << 0;
+pub const VR_INPUT_STRING_INPUT_SOURCE: i32 = 1 << 2;
 
 pub type VROverlayHandle_t = u64;
 pub type VRActionSetHandle_t = u64;
@@ -125,6 +129,28 @@ pub struct InputPoseActionData_t {
     pub pose: TrackedDevicePose_t,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputBindingInfo_t {
+    pub rchDevicePathName: [c_char; 128],
+    pub rchInputPathName: [c_char; 128],
+    pub rchModeName: [c_char; 128],
+    pub rchSlotName: [c_char; 128],
+    pub rchInputSourceType: [c_char; 32],
+}
+
+impl Default for InputBindingInfo_t {
+    fn default() -> Self {
+        Self {
+            rchDevicePathName: [0; 128],
+            rchInputPathName: [0; 128],
+            rchModeName: [0; 128],
+            rchSlotName: [0; 128],
+            rchInputSourceType: [0; 32],
+        }
+    }
+}
+
 /// Oversized POD buffer for `VREvent_t` (OpenVR checks `uncbVREvent` and writes `eventType` first).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -160,6 +186,17 @@ pub struct VR_IVRSystem_FnTable {
 #[repr(C)]
 pub struct VR_IVRApplications_FnTable {
     pub AddApplicationManifest: extern "system" fn(*const c_char, bool) -> i32,
+    // Slots 1..=10: RemoveApplicationManifest, IsApplicationInstalled, GetApplicationCount,
+    // GetApplicationKeyByIndex, GetApplicationKeyByProcessId, LaunchApplication,
+    // LaunchTemplateApplication, LaunchApplicationFromMimeType, LaunchDashboardOverlay,
+    // CancelApplicationLaunch
+    _pad_1_to_10: [*const c_void; 10],
+    pub IdentifyApplication: extern "system" fn(u32, *const c_char) -> i32,
+    // Slots 12..=16: GetApplicationProcessId, GetApplicationsErrorNameFromEnum,
+    // GetApplicationPropertyString, GetApplicationPropertyBool, GetApplicationPropertyUint64
+    _pad_12_to_16: [*const c_void; 5],
+    pub SetApplicationAutoLaunch: extern "system" fn(*const c_char, bool) -> i32,
+    pub GetApplicationAutoLaunch: extern "system" fn(*const c_char) -> bool,
 }
 
 #[repr(C)]
@@ -220,6 +257,32 @@ pub struct VR_IVRInput_FnTable {
         u32,
         VRInputValueHandle_t,
     ) -> i32,
+    // Slots 9..=21: GetSkeletalActionData, GetDominantHand, SetDominantHand, GetBoneCount,
+    // GetBoneHierarchy, GetBoneName, GetSkeletalReferenceTransforms, GetSkeletalTrackingLevel,
+    // GetSkeletalBoneData, GetSkeletalSummaryData, GetSkeletalBoneDataCompressed,
+    // DecompressSkeletalBoneData, TriggerHapticVibrationAction
+    _pad_9_to_21: [*const c_void; 13],
+    pub GetActionOrigins: extern "system" fn(
+        VRActionSetHandle_t,
+        VRActionHandle_t,
+        *mut VRInputValueHandle_t,
+        u32,
+    ) -> i32,
+    pub GetOriginLocalizedName:
+        extern "system" fn(VRInputValueHandle_t, *mut c_char, u32, i32) -> i32,
+    _slot24_origin_device_info: *const c_void,
+    pub GetActionBindingInfo: extern "system" fn(
+        VRActionHandle_t,
+        *mut InputBindingInfo_t,
+        u32,
+        u32,
+        *mut u32,
+    ) -> i32,
+    // Slots 26..=29: ShowActionOrigins, ShowBindingsForActionSet, GetComponentStateForBinding, IsUsingLegacyInput
+    _pad_26_to_29: [*const c_void; 4],
+    pub OpenBindingUI:
+        extern "system" fn(*const c_char, VRActionSetHandle_t, VRInputValueHandle_t, bool) -> i32,
+    _slot31_get_binding_variant: *const c_void,
 }
 
 type VrInitInternalFn = unsafe extern "C" fn(*mut i32, i32) -> u32;

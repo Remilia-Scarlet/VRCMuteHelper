@@ -233,9 +233,25 @@ impl TranslateProviderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowAnchorMode {
+    /// Fixed in the camera's world space (Standing tracking universe); stays stationary in VRChat world when turning head.
+    World,
+    /// Fixed relative to the HMD view; follows the player's head rotation.
+    Hmd,
+}
+
+impl Default for WindowAnchorMode {
+    fn default() -> Self {
+        Self::World
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WindowsConfig {
+    pub anchor_mode: WindowAnchorMode,
     pub speak: SpeakWindowConfig,
     pub translate: TranslateWindowConfig,
 }
@@ -243,6 +259,7 @@ pub struct WindowsConfig {
 impl Default for WindowsConfig {
     fn default() -> Self {
         Self {
+            anchor_mode: WindowAnchorMode::World,
             speak: SpeakWindowConfig::default(),
             translate: TranslateWindowConfig::default(),
         }

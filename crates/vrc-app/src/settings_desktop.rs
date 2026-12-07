@@ -8,14 +8,12 @@ use vrc_audio::{list_input_devices, list_output_devices};
 use vrc_core::{
     format_cny, format_tokens_compact, AppConfig, AudioConfig, HudKind, SpeakProviderConfig,
     TranslateCaptureMode, TranslateMode, TranslateProviderConfig, UsageSnapshot, UsageStats,
-    WindowPose,
+    WindowAnchorMode,
 };
-use vrc_openvr::math::clamp_pose;
+use vrc_openvr::SteamVrBindingSnapshot;
 use vrc_render::{
     ComponentHandle, Key, ModelRc, SettingsWindow, SettingsWindowHost, SharedString, VecModel,
 };
-
-use crate::{apply_pose_to_cfg, speak_pose_from_cfg, translate_pose_from_cfg};
 
 const DEFAULT_SETTINGS_W: u32 = 780;
 const DEFAULT_SETTINGS_H: u32 = 720;
@@ -24,15 +22,11 @@ const BAILIAN_API_KEY_URL: &str = "https://bailian.console.aliyun.com/cn-beijing
 /// Actions emitted by the desktop settings window for the main VR / preview loop to apply live.
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
-    PoseUpdated {
-        hud: HudKind,
-        pose: WindowPose,
-        opacity: f32,
-    },
+    AnchorModeChanged(WindowAnchorMode),
+    RecenterWorldAnchor,
     ResetPose(HudKind),
-    ResetAllPoses,
-    ToggleVisible(HudKind),
-    ToggleLocked(HudKind),
+    OpenSteamVrBindings,
+    ToggleSteamVrAutoLaunch,
     ModelsSaved {
         speak: SpeakProviderConfig,
         translate: TranslateProviderConfig,
@@ -450,47 +444,23 @@ fn hud_from_index(idx: i32) -> HudKind {
     }
 }
 
-fn populate_pose_ui(
-    ui: &SettingsWindow,
-    cfg: &AppConfig,
-    hud: HudKind,
-    speak_visible: bool,
-    translate_visible: bool,
-) {
-    let (pose, opacity, locked, visible) = match hud {
-        HudKind::Speak => (
-            speak_pose_from_cfg(cfg),
-            cfg.windows.speak.opacity,
-            cfg.windows.speak.locked,
-            speak_visible,
-        ),
-        HudKind::Translate => (
-            translate_pose_from_cfg(cfg),
-            cfg.windows.translate.opacity,
-            cfg.windows.translate.locked,
-            translate_visible,
-        ),
-    };
+fn anchor_mode_from_index(idx: i32) -> WindowAnchorMode {
+    if idx == 0 {
+        WindowAnchorMode::World
+    } else {
+        WindowAnchorMode::Hmd
+    }
+}
 
-    ui.set_selected_hud_visible(visible);
-    ui.set_selected_hud_locked(locked);
-    ui.set_pose_x(pose.offset_x);
-    ui.set_pose_y(pose.offset_y);
-    ui.set_pose_z(pose.offset_z);
-    ui.set_pose_pitch(pose.pitch_deg);
-    ui.set_pose_yaw(pose.yaw_deg);
-    ui.set_pose_width(pose.width_meters);
-    ui.set_pose_aspect(pose.aspect_ratio);
-    ui.set_pose_opacity(opacity);
+fn anchor_mode_to_index(mode: WindowAnchorMode) -> i32 {
+    match mode {
+        WindowAnchorMode::World => 0,
+        WindowAnchorMode::Hmd => 1,
+    }
+}
 
-    ui.set_pose_x_text(format!("{:+.2} m", pose.offset_x).into());
-    ui.set_pose_y_text(format!("{:+.2} m", pose.offset_y).into());
-    ui.set_pose_z_text(format!("{:.2} m", pose.offset_z).into());
-    ui.set_pose_pitch_text(format!("{:+.1}°", pose.pitch_deg).into());
-    ui.set_pose_yaw_text(format!("{:+.1}°", pose.yaw_deg).into());
-    ui.set_pose_width_text(format!("{:.2} m", pose.width_meters).into());
-    ui.set_pose_aspect_text(format!("{:.2}", pose.aspect_ratio).into());
-    ui.set_pose_opacity_text(format!("{}%", (opacity * 100.0).round() as i32).into());
+fn populate_general_ui(ui: &SettingsWindow, cfg: &AppConfig) {
+    ui.set_anchor_mode(anchor_mode_to_index(cfg.windows.anchor_mode));
 }
 
 fn populate_models_ui(ui: &SettingsWindow, cfg: &AppConfig) {
@@ -654,8 +624,8 @@ impl DesktopSettingsHost {
     pub fn open(
         config: Rc<RefCell<AppConfig>>,
         config_path: &Path,
-        speak_visible: Rc<RefCell<bool>>,
-        translate_visible: Rc<RefCell<bool>>,
+        _speak_visible: Rc<RefCell<bool>>,
+        _translate_visible: Rc<RefCell<bool>>,
     ) -> Result<Self> {
         let window = win32_settings::NativeSettingsWindow::create(
             DEFAULT_SETTINGS_W,
@@ -678,13 +648,7 @@ impl DesktopSettingsHost {
             let cfg = config.borrow();
             populate_models_ui(&host.ui, &cfg);
             populate_audio_ui(&host.ui, &cfg, &mic_device_values, &output_device_values);
-            populate_pose_ui(
-                &host.ui,
-                &cfg,
-                HudKind::Speak,
-                *speak_visible.borrow(),
-                *translate_visible.borrow(),
-            );
+            populate_general_ui(&host.ui, &cfg);
         }
 
         // Callback: Save model keys & provider settings (Speak + Translate Plan A/B)
@@ -924,111 +888,49 @@ impl DesktopSettingsHost {
             });
         }
 
-        // Callback: Switch Speak / Translate in pose tab
+        // Callback: Switch anchor mode ("相对VRC世界固定" vs "相对头显画面固定")
         {
-            let ui_weak = host.ui.as_weak();
             let cfg_rc = Rc::clone(&config);
-            let sv = Rc::clone(&speak_visible);
-            let tv = Rc::clone(&translate_visible);
-            host.ui.on_select_hud_changed(move |idx| {
-                if let Some(ui) = ui_weak.upgrade() {
-                    let hud = hud_from_index(idx);
-                    populate_pose_ui(&ui, &cfg_rc.borrow(), hud, *sv.borrow(), *tv.borrow());
-                }
+            let acts = Rc::clone(&actions);
+            host.ui.on_anchor_mode_changed(move |idx| {
+                let mode = anchor_mode_from_index(idx);
+                cfg_rc.borrow_mut().windows.anchor_mode = mode;
+                acts.borrow_mut()
+                    .push(SettingsAction::AnchorModeChanged(mode));
             });
         }
 
-        // Callback: Toggle visibility of selected VR window
+        // Callback: Recenter world-fixed HUDs to current HMD camera pose
         {
-            let ui_weak = host.ui.as_weak();
             let acts = Rc::clone(&actions);
-            host.ui.on_toggle_selected_hud_visible(move || {
-                if let Some(ui) = ui_weak.upgrade() {
-                    let hud = hud_from_index(ui.get_selected_hud());
-                    acts.borrow_mut().push(SettingsAction::ToggleVisible(hud));
-                }
+            host.ui.on_recenter_world_anchor(move || {
+                acts.borrow_mut().push(SettingsAction::RecenterWorldAnchor);
             });
         }
 
-        // Callback: Toggle lock of selected VR window
+        // Callback: Reset specific window pose (0=Speak, 1=Translate)
         {
-            let ui_weak = host.ui.as_weak();
             let acts = Rc::clone(&actions);
-            host.ui.on_toggle_selected_hud_locked(move || {
-                if let Some(ui) = ui_weak.upgrade() {
-                    let hud = hud_from_index(ui.get_selected_hud());
-                    acts.borrow_mut().push(SettingsAction::ToggleLocked(hud));
-                }
+            host.ui.on_reset_hud_pose(move |idx| {
+                let hud = hud_from_index(idx);
+                acts.borrow_mut().push(SettingsAction::ResetPose(hud));
             });
         }
 
-        // Callback: Live pose slider / stepper change
+        // Callback: Open SteamVR controller binding UI
         {
-            let ui_weak = host.ui.as_weak();
-            let cfg_rc = Rc::clone(&config);
-            let sv = Rc::clone(&speak_visible);
-            let tv = Rc::clone(&translate_visible);
             let acts = Rc::clone(&actions);
-            host.ui.on_pose_field_changed(move |field, value| {
-                let Some(ui) = ui_weak.upgrade() else {
-                    return;
-                };
-                let hud = hud_from_index(ui.get_selected_hud());
-                let (clamped_pose, opacity) = {
-                    let mut cfg = cfg_rc.borrow_mut();
-                    let mut pose = match hud {
-                        HudKind::Speak => speak_pose_from_cfg(&cfg),
-                        HudKind::Translate => translate_pose_from_cfg(&cfg),
-                    };
-                    let mut opacity = match hud {
-                        HudKind::Speak => cfg.windows.speak.opacity,
-                        HudKind::Translate => cfg.windows.translate.opacity,
-                    };
-                    match field.as_str() {
-                        "x" => pose.offset_x = value,
-                        "y" => pose.offset_y = value,
-                        "z" => pose.offset_z = value,
-                        "pitch" => pose.pitch_deg = value,
-                        "yaw" => pose.yaw_deg = value,
-                        "width" => pose.width_meters = value,
-                        "aspect" => pose.aspect_ratio = value,
-                        "opacity" => opacity = value.clamp(0.30, 1.0),
-                        _ => {}
-                    }
-                    let clamped = clamp_pose(pose);
-                    apply_pose_to_cfg(&mut cfg, hud, clamped);
-                    match hud {
-                        HudKind::Speak => cfg.windows.speak.opacity = opacity,
-                        HudKind::Translate => cfg.windows.translate.opacity = opacity,
-                    }
-                    populate_pose_ui(&ui, &cfg, hud, *sv.borrow(), *tv.borrow());
-                    (clamped, opacity)
-                };
-                acts.borrow_mut().push(SettingsAction::PoseUpdated {
-                    hud,
-                    pose: clamped_pose,
-                    opacity,
-                });
+            host.ui.on_open_steamvr_bindings(move || {
+                acts.borrow_mut().push(SettingsAction::OpenSteamVrBindings);
             });
         }
 
-        // Callback: Reset selected window pose
-        {
-            let ui_weak = host.ui.as_weak();
-            let acts = Rc::clone(&actions);
-            host.ui.on_reset_selected_pose(move || {
-                if let Some(ui) = ui_weak.upgrade() {
-                    let hud = hud_from_index(ui.get_selected_hud());
-                    acts.borrow_mut().push(SettingsAction::ResetPose(hud));
-                }
-            });
-        }
-
-        // Callback: Reset both window poses
+        // Callback: Toggle SteamVR auto-launch overlay setting
         {
             let acts = Rc::clone(&actions);
-            host.ui.on_reset_all_poses(move || {
-                acts.borrow_mut().push(SettingsAction::ResetAllPoses);
+            host.ui.on_toggle_steamvr_auto_launch(move || {
+                acts.borrow_mut()
+                    .push(SettingsAction::ToggleSteamVrAutoLaunch);
             });
         }
 
@@ -1072,15 +974,28 @@ impl DesktopSettingsHost {
         );
     }
 
-    /// Refresh pose sliders / visibility / lock buttons when changed externally (e.g. VR ray drag).
+    pub fn update_bindings(&self, bindings: &SteamVrBindingSnapshot) {
+        self.host.ui.set_binding_speak(bindings.toggle_speak.as_str().into());
+        self.host
+            .ui
+            .set_binding_translate(bindings.toggle_translate.as_str().into());
+        self.host.ui.set_binding_click(bindings.ui_click.as_str().into());
+        self.host.ui.set_binding_drag(bindings.ui_drag.as_str().into());
+    }
+
+    pub fn update_auto_launch(&self, connected: bool, enabled: bool) {
+        self.host.ui.set_steamvr_connected(connected);
+        self.host.ui.set_steamvr_auto_launch(enabled);
+    }
+
+    /// Refresh general settings UI when config changes externally.
     pub fn sync_pose_view(
         &self,
         cfg: &AppConfig,
-        speak_visible: bool,
-        translate_visible: bool,
+        _speak_visible: bool,
+        _translate_visible: bool,
     ) {
-        let hud = hud_from_index(self.host.ui.get_selected_hud());
-        populate_pose_ui(&self.host.ui, cfg, hud, speak_visible, translate_visible);
+        populate_general_ui(&self.host.ui, cfg);
     }
 
     /// Pump Win32 messages (optional when another window on the same thread already pumped),

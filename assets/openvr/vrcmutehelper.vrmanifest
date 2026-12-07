@@ -4,8 +4,8 @@
     {
       "app_key": "vrcmutehelper.overlay",
       "launch_type": "binary",
-      "binary_path_windows": "vrc-app.exe",
-      "is_dashboard_overlay": false,
+      "binary_path_windows": "VRCMuteHelper.exe",
+      "is_dashboard_overlay": true,
       "strings": {
         "en_us": {
           "name": "VRCMuteHelper",

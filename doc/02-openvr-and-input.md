@@ -7,19 +7,26 @@
 - 仅对本工具实际使用的接口做安全 Rust 封装：`IVRSystem`（头显与手柄位姿、退出事件）、`IVROverlay`（窗口与独立光标的创建/显隐/变换/透明度/D3D11 `SetOverlayTexture` 与光标单次 `SetOverlayRaw` 提交）、`IVRApplications`（`.vrmanifest` 应用清单注册）和 `IVRInput`（Action Manifest 加载与左右手布尔/位姿读取）。
 - 所有 `unsafe` FFI 调用严格收敛在 `vrc-openvr::ffi` 内部模块，对外仅暴露安全结构体与 `Result<T, OpenVrError>`。
 
-## 2. 双 HUD 相对头显定位与独立光标 Overlay
+## 2. 双 HUD 空间锚定（世界固定 / 头显固定）、清单注册与独立光标 Overlay
 
-启动时以 `VRApplication_Overlay` 模式初始化 OpenVR，注册 `assets/openvr/vrcmutehelper.vrmanifest`（`IVRApplications::AddApplicationManifest`，确保 SteamVR 控制器绑定界面能正确保存自定义按键并支持随 SteamVR 自启），并创建三个默认隐藏的 Overlay：
+启动时以 `VRApplication_Overlay` 模式初始化 OpenVR，动态将当前 `VRCMuteHelper.exe` 的真实绝对路径、`working_directory`、`action_manifest_path` 以及 `"is_dashboard_overlay": true` 写入 `%AppData%\VRCMuteHelper\vrcmutehelper.vrmanifest`，随后调用 `IVRApplications::AddApplicationManifest`（`bTemporary = false`）与 `IdentifyApplication(pid, "vrcmutehelper.overlay")`：
+- 确保 SteamVR 绑定界面与「启动时开启这些叠加界面应用」列表均正确识别为 **VRCMuteHelper**（而非临时 `VRC-App`）；
+- 通过 `IVRApplications::GetApplicationAutoLaunch` / `SetApplicationAutoLaunch` 与桌面控制台的「随 SteamVR 自动启动」开关实时双向同步。
+
+创建三个默认隐藏的 Overlay（若首次读取 SteamVR 绑定发现「开关语音转文字窗口」或「开关翻译窗口」任一未绑定，则在启动后自动默认打开两个 HUD）：
 
 - `vrcmutehelper.speak`（Speak HUD）
 - `vrcmutehelper.translate`（Translate HUD）
 - `vrcmutehelper.cursor`（独立射线光标，共用）
 
-两块 HUD 均通过 `SetOverlayTransformTrackedDeviceRelative` 绑定到头显（`k_unTrackedDeviceIndex_Hmd = 0`）：
+两块 HUD 支持在 `config.json`（`windows.anchor_mode`）及桌面控制台「通用设置」中实时切换两种锚定方式：
 
-- 使用 `glam` 数学库由配置的 `(offset_x, offset_y, offset_z)`（单位：米，头显正前方为 `-Z`）与 `(pitch_deg, yaw_deg)` 构造 `HmdMatrix34_t`。
-- 通过 `SetOverlayWidthInMeters` 控制物理宽度，由像素缓冲区宽高比决定高度；主 HUD 像素帧通过极简 D3D11 `ID3D11Texture2D`（`UpdateSubresource` + `Flush`）经 `SetOverlayTexture` 提交上屏（配合脏标记，画面未变时不重复提交，规避高频 `SetOverlayRaw` 的 SteamVR IPC 句柄耗尽问题）。
+- **相对 VRC 世界固定（`world`，默认）**：通过 `SetOverlayTransformAbsolute`（`TRACKING_UNIVERSE_STANDING`）固定在世界空间中，玩家转头时面板保持原地不动。每次打开窗口、切换至世界模式、重置窗口或点击「重新锚定到眼前」时，通过 `level_world_anchor` 从当前头显位姿中**剔除翻滚角（Roll）、保留位置与水平/俯仰（Yaw + Pitch）**，体验与 VRChat 官方菜单一致。
+- **相对头显画面固定（`hmd`）**：通过 `SetOverlayTransformTrackedDeviceRelative` 绑定到头显（`k_unTrackedDeviceIndex_Hmd = 0`），随玩家转头同步移动。
+- 使用 `glam` 数学库由配置的 `(offset_x, offset_y, offset_z)`（单位：米，正前方为 `-Z`）与 `(pitch_deg, yaw_deg)` 构造 `HmdMatrix34_t`；通过 `SetOverlayWidthInMeters` 控制物理宽度，由像素缓冲区宽高比决定高度；主 HUD 像素帧通过极简 D3D11 `ID3D11Texture2D`（`UpdateSubresource` + `Flush`）经 `SetOverlayTexture` 提交上屏（配合脏标记，画面未变时不重复提交，规避高频 `SetOverlayRaw` 的 SteamVR IPC 句柄耗尽问题）。
 - **独立光标 Overlay（`vrcmutehelper.cursor`）**：程序启动时仅需通过 `SetOverlayRaw` 上传一次极小的 `32 × 32` 抗锯齿半透明圆点纹理，并通过 `SetOverlaySortOrder` 将其排序层级设高于两块 HUD。交互期间只需根据射线交点调用轻量 `SetOverlayTransformAbsolute`（48 字节矩阵）贴合到交点沿法线微偏 `1~2mm` 处，彻底避免手柄抖动触发 HUD 2MB 整帧重绘与上传。
+
+此外，通过 `IVRInput_010` 的 `GetActionBindingInfo`（回退 `GetActionOrigins` + `GetOriginLocalizedName`）每 2 秒轮询当前 4 项动作的实际按键绑定并同步至桌面控制台；点击「打开SteamVR绑定页面」时调用 `OpenBindingUI`（传入右手源句柄）直接在桌面拉起 SteamVR 绑定界面。
 
 ## 3. SteamVR Input 双独立键位（`actions.json`）
 

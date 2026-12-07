@@ -35,6 +35,42 @@ pub fn pose_to_hmd_matrix34(pose: &WindowPose) -> Matrix34 {
     mat4_to_matrix34(Mat4::from_rotation_translation(rotation, translation))
 }
 
+/// Convert a HUD pose anchored to `anchor_world` into an absolute OpenVR Standing-space 3x4 matrix.
+pub fn pose_to_world_matrix34(anchor_world: Mat4, pose: &WindowPose) -> Matrix34 {
+    let local = matrix34_to_mat4(&pose_to_hmd_matrix34(pose));
+    mat4_to_matrix34(anchor_world * local)
+}
+
+/// Remove head roll from an HMD world transform while preserving position, yaw, and pitch.
+///
+/// This keeps world-anchored HUD panels horizontally level (matching VRChat's own menu behavior)
+/// while still pitching naturally when looking up or down.
+pub fn level_world_anchor(hmd_world: Mat4) -> Mat4 {
+    let pos = hmd_world.transform_point3(Vec3::ZERO);
+    let forward = hmd_world.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+    if forward.length_squared() < 1e-6 {
+        return Mat4::from_translation(pos);
+    }
+    let back = -forward;
+    let mut right = Vec3::Y.cross(back);
+    if right.length_squared() < 1e-6 {
+        // Looking nearly straight up or down: fall back to HMD right projected onto XZ plane.
+        let hmd_right = hmd_world.transform_vector3(Vec3::X);
+        right = Vec3::new(hmd_right.x, 0.0, hmd_right.z);
+        if right.length_squared() < 1e-6 {
+            right = Vec3::X;
+        }
+    }
+    let right = right.normalize();
+    let up = back.cross(right).normalize_or_zero();
+    Mat4::from_cols(
+        right.extend(0.0),
+        up.extend(0.0),
+        back.extend(0.0),
+        pos.extend(1.0),
+    )
+}
+
 /// Build an absolute world transform for the independent 32x32 cursor overlay,
 /// slightly offset along the HUD surface normal to prevent Z-fighting.
 pub fn cursor_matrix34(world_point: Vec3, world_normal: Vec3) -> Matrix34 {
@@ -217,5 +253,29 @@ mod tests {
         assert_eq!(clamped.width_meters, MAX_WIDTH_METERS);
         assert_eq!(clamped.aspect_ratio, MIN_ASPECT_RATIO);
         assert_eq!(clamped.offset_z, -0.25);
+    }
+
+    #[test]
+    fn level_world_anchor_strips_roll_and_preserves_yaw_pitch() {
+        let pos = Vec3::new(1.2, 1.65, -0.4);
+        let rot = Quat::from_euler(
+            EulerRot::YXZ,
+            40.0_f32.to_radians(),
+            -20.0_f32.to_radians(),
+            28.0_f32.to_radians(), // head roll that must be removed
+        );
+        let hmd = Mat4::from_rotation_translation(rot, pos);
+        let leveled = level_world_anchor(hmd);
+
+        // Position preserved
+        assert!((leveled.transform_point3(Vec3::ZERO) - pos).length() < 1e-5);
+        // Forward direction (yaw + pitch) preserved
+        let orig_fwd = hmd.transform_vector3(Vec3::NEG_Z).normalize();
+        let new_fwd = leveled.transform_vector3(Vec3::NEG_Z).normalize();
+        assert!((orig_fwd - new_fwd).length() < 1e-5);
+        // Right axis is strictly horizontal (zero roll)
+        let right = leveled.transform_vector3(Vec3::X);
+        assert!(right.y.abs() < 1e-5);
+        assert!((right.length() - 1.0).abs() < 1e-5);
     }
 }

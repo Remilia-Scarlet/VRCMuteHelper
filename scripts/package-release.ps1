@@ -1,0 +1,73 @@
+param(
+    [switch]$SkipBuild
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $RepoRoot
+try {
+    # Extract workspace version from Cargo.toml
+    $cargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
+    $version = "0.1.0"
+    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $version = $Matches[1]
+    }
+
+    if (-not $SkipBuild) {
+        Write-Host "==> Building VRCMuteHelper (release)..." -ForegroundColor Cyan
+        cargo build --release -p vrc-app
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    $exePath = Join-Path $RepoRoot "target\release\VRCMuteHelper.exe"
+    if (-not (Test-Path $exePath)) {
+        throw "Release binary not found at $exePath"
+    }
+
+    $distRoot = Join-Path $RepoRoot "dist"
+    $stageDir = Join-Path $distRoot "VRCMuteHelper"
+    $stageOpenVr = Join-Path $stageDir "assets\openvr"
+    $zipPath = Join-Path $distRoot ("VRCMuteHelper-v{0}-win64.zip" -f $version)
+
+    if (Test-Path $stageDir) {
+        Remove-Item -Recurse -Force $stageDir
+    }
+    if (Test-Path $zipPath) {
+        Remove-Item -Force $zipPath
+    }
+
+    New-Item -ItemType Directory -Force -Path $stageOpenVr | Out-Null
+
+    Copy-Item $exePath (Join-Path $stageDir "VRCMuteHelper.exe")
+
+    $openvrFiles = @(
+        "actions.json",
+        "default_bindings_oculus_touch.json",
+        "default_bindings_knuckles.json",
+        "vrcmutehelper.vrmanifest"
+    )
+    foreach ($f in $openvrFiles) {
+        $src = Join-Path $RepoRoot ("assets\openvr\{0}" -f $f)
+        if (-not (Test-Path $src)) {
+            throw "Missing required OpenVR asset: $src"
+        }
+        Copy-Item $src (Join-Path $stageOpenVr $f)
+    }
+
+    # Bundle openvr_api.dll if present in assets/openvr/
+    $localDll = Join-Path $RepoRoot "assets\openvr\openvr_api.dll"
+    if (Test-Path $localDll) {
+        Copy-Item $localDll (Join-Path $stageOpenVr "openvr_api.dll")
+    }
+
+    Write-Host "==> Creating zip archive: $zipPath" -ForegroundColor Cyan
+    Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+
+    $sizeMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+    Write-Host "==> Done! Packaged $zipPath ($sizeMb MB)" -ForegroundColor Green
+} finally {
+    Pop-Location
+}

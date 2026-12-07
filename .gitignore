@@ -1,5 +1,6 @@
-# Rust build artifacts
+# Rust build artifacts & release packages
 /target/
+/dist/
 **/*.rs.bk
 
 # Local runtime configs & secrets (API keys)

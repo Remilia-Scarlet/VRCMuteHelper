@@ -107,11 +107,17 @@ impl InteractionController {
     }
 
     /// Advance the interaction state machine by one frame.
+    ///
+    /// `speak_anchor` and `translate_anchor` specify each HUD's reference frame in world space:
+    /// `hmd_world` in HMD-relative mode, or the captured world anchor in World-fixed mode.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         input: &InputFrame,
         hit: Option<&IntersectionHit>,
         hmd_world: Option<Mat4>,
+        speak_anchor: Option<Mat4>,
+        translate_anchor: Option<Mat4>,
         speak_pose: WindowPose,
         translate_pose: WindowPose,
         speak_locked: bool,
@@ -129,6 +135,10 @@ impl InteractionController {
         let locked_for = |hud: HudKind| match hud {
             HudKind::Speak => speak_locked,
             HudKind::Translate => translate_locked,
+        };
+        let anchor_for = |hud: HudKind| match hud {
+            HudKind::Speak => speak_anchor,
+            HudKind::Translate => translate_anchor,
         };
 
         match &mut self.mode {
@@ -150,7 +160,7 @@ impl InteractionController {
                 };
 
                 if !locked && hand_state.ui_drag && hand_state.pose_valid {
-                    let Some(hmd) = hmd_world else {
+                    let Some(anchor) = anchor_for(hit.hud) else {
                         return out;
                     };
                     let current = pose_for(hit.hud);
@@ -158,7 +168,7 @@ impl InteractionController {
                     match zone {
                         HitZone::Resize(edges) => {
                             let hud_local = matrix34_to_mat4(&pose_to_hmd_matrix34(&current));
-                            let hud_world = hmd * hud_local;
+                            let hud_world = anchor * hud_local;
                             let plane_origin = hud_world.transform_point3(Vec3::ZERO);
                             let plane_right = hud_world.transform_vector3(Vec3::X).normalize_or_zero();
                             let plane_up = hud_world.transform_vector3(Vec3::Y).normalize_or_zero();
@@ -185,11 +195,11 @@ impl InteractionController {
                             out.forward_to_slint = false;
                         }
                         HitZone::DragBar | HitZone::Content => {
-                            let hmd_inv = hmd.inverse();
-                            let hit_hmd = hmd_inv.transform_point3(hit.world_point);
+                            let anchor_inv = anchor.inverse();
+                            let hit_in_anchor = anchor_inv.transform_point3(hit.world_point);
                             let hud_offset =
                                 Vec3::new(current.offset_x, current.offset_y, current.offset_z);
-                            let grab_offset_hmd = hit_hmd - hud_offset;
+                            let grab_offset_hmd = hit_in_anchor - hud_offset;
 
                             self.mode = InteractionMode::Moving {
                                 hud: hit.hud,
@@ -225,13 +235,17 @@ impl InteractionController {
                 }
 
                 if hand_state.pose_valid {
-                    if let Some(hmd) = hmd_world {
+                    if let Some(anchor) = anchor_for(*hud) {
+                        let anchor_inv = anchor.inverse();
                         let target_world = hand_state.origin + hand_state.forward * (*grab_distance);
-                        let target_hmd = hmd.inverse().transform_point3(target_world);
-                        let new_offset = target_hmd - *grab_offset_hmd;
+                        let target_anchor = anchor_inv.transform_point3(target_world);
+                        let new_offset = target_anchor - *grab_offset_hmd;
 
-                        // Gently orient HUD toward the user's HMD origin.
-                        let to_eye = -new_offset;
+                        // Gently orient HUD toward the user's current HMD origin (in anchor space).
+                        let eye_in_anchor = hmd_world
+                            .map(|hmd| anchor_inv.transform_point3(hmd.transform_point3(Vec3::ZERO)))
+                            .unwrap_or(Vec3::ZERO);
+                        let to_eye = eye_in_anchor - new_offset;
                         let yaw_deg = to_eye.x.atan2(to_eye.z.max(0.05)).to_degrees().clamp(-60.0, 60.0);
                         let horiz = (to_eye.x * to_eye.x + to_eye.z * to_eye.z).sqrt().max(0.05);
                         let pitch_deg = (-to_eye.y).atan2(horiz).to_degrees().clamp(-35.0, 35.0);
@@ -441,19 +455,19 @@ mod tests {
         };
 
         // Start drag
-        let out1 = ctrl.update(&input, Some(&hit), Some(hmd), pose, pose, false, false);
+        let out1 = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         assert!(!out1.forward_to_slint);
         assert!(ctrl.is_dragging());
 
         // Move hand ray to the right
         input.right.forward = Vec3::new(0.2, 0.0, -1.0).normalize();
-        let out2 = ctrl.update(&input, Some(&hit), Some(hmd), pose, pose, false, false);
+        let out2 = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         let (_, moved) = out2.pose_update.expect("expected live pose update");
         assert!(moved.offset_x > 0.15);
 
         // Release drag
         input.right.ui_drag = false;
-        let out3 = ctrl.update(&input, None, Some(hmd), moved, pose, false, false);
+        let out3 = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), moved, pose, false, false);
         let (hud, committed) = out3.committed_pose.expect("expected committed pose");
         assert_eq!(hud, HudKind::Speak);
         assert_eq!(committed.offset_x, moved.offset_x);
@@ -484,13 +498,13 @@ mod tests {
             world_normal: Vec3::Z,
         };
 
-        let out1 = ctrl.update(&input, Some(&hit), Some(hmd), pose, pose, false, false);
+        let out1 = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         assert_eq!(out1.resize_highlight, Some(HudKind::Speak));
 
         // Drag right edge further right by +0.1m -> width grows by +0.2m (0.40 -> 0.60),
         // physical height stays constant at 0.20m -> aspect_ratio grows from 2.0 to 3.0.
         input.right.forward = Vec3::new(0.3, 0.0, -1.0).normalize();
-        let out2 = ctrl.update(&input, None, Some(hmd), pose, pose, false, false);
+        let out2 = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         let (_, resized) = out2.pose_update.expect("expected resize update");
         assert!((resized.width_meters - 0.60).abs() < 0.01);
         assert!((resized.aspect_ratio - 3.0).abs() < 0.05);
@@ -498,14 +512,14 @@ mod tests {
 
         // Drag right edge inward by -0.05m from start -> width narrows to 0.30m, height stays 0.20m.
         input.right.forward = Vec3::new(0.15, 0.0, -1.0).normalize();
-        let out_narrow = ctrl.update(&input, None, Some(hmd), resized, pose, false, false);
+        let out_narrow = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), resized, pose, false, false);
         let (_, narrowed) = out_narrow.pose_update.expect("expected narrow update");
         assert!((narrowed.width_meters - 0.30).abs() < 0.01);
         assert!((narrowed.aspect_ratio - 1.5).abs() < 0.05);
         assert!(((narrowed.width_meters / narrowed.aspect_ratio) - 0.20).abs() < 0.005);
 
         input.right.ui_drag = false;
-        let out3 = ctrl.update(&input, None, Some(hmd), narrowed, pose, false, false);
+        let out3 = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), narrowed, pose, false, false);
         assert!(out3.committed_pose.is_some());
         assert_eq!(out3.resize_highlight, None);
     }
@@ -534,10 +548,10 @@ mod tests {
             world_normal: Vec3::Z,
         };
 
-        let _ = ctrl.update(&input, Some(&hit), Some(hmd), pose, pose, false, false);
+        let _ = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         // Drag top edge upward by +0.05m -> height grows from 0.20m to 0.30m, width stays 0.40m.
         input.right.forward = Vec3::new(0.0, 0.15, -1.0).normalize();
-        let out = ctrl.update(&input, None, Some(hmd), pose, pose, false, false);
+        let out = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         let (_, resized) = out.pose_update.expect("expected vertical resize update");
         assert!((resized.width_meters - 0.40).abs() < 0.005);
         assert!(((resized.width_meters / resized.aspect_ratio) - 0.30).abs() < 0.01);
@@ -567,10 +581,10 @@ mod tests {
             world_normal: Vec3::Z,
         };
 
-        let _ = ctrl.update(&input, Some(&hit), Some(hmd), pose, pose, false, false);
+        let _ = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         // Drag top-right corner outward to 1.5x (0.30, 0.15) -> width 0.60m, aspect stays 2.0.
         input.right.forward = Vec3::new(0.30, 0.15, -1.0).normalize();
-        let out = ctrl.update(&input, None, Some(hmd), pose, pose, false, false);
+        let out = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         let (_, resized) = out.pose_update.expect("expected corner resize update");
         assert!((resized.width_meters - 0.60).abs() < 0.01);
         assert!((resized.aspect_ratio - 2.0).abs() < 0.01);
@@ -598,9 +612,73 @@ mod tests {
             world_normal: Vec3::Z,
         };
 
-        let out = ctrl.update(&input, Some(&hit), Some(Mat4::IDENTITY), pose, pose, true, false);
+        let out = ctrl.update(
+            &input,
+            Some(&hit),
+            Some(Mat4::IDENTITY),
+            Some(Mat4::IDENTITY),
+            Some(Mat4::IDENTITY),
+            pose,
+            pose,
+            true,
+            false,
+        );
         assert!(out.forward_to_slint);
         assert_eq!(out.resize_highlight, None);
         assert!(!ctrl.is_dragging());
+    }
+
+    #[test]
+    fn world_anchored_drag_stays_stable_when_hmd_turns() {
+        let mut ctrl = InteractionController::new();
+        let pose = sample_pose();
+        let world_anchor = Mat4::IDENTITY;
+        // Player turned head 45 deg left, while the panel remains anchored at world_anchor.
+        let turned_hmd = Mat4::from_rotation_y(45.0_f32.to_radians());
+
+        let mut input = InputFrame::default();
+        input.right = HandInputState {
+            ui_drag: true,
+            pose_valid: true,
+            origin: Vec3::ZERO,
+            forward: Vec3::NEG_Z,
+            ..Default::default()
+        };
+        let hit = IntersectionHit {
+            hud: HudKind::Speak,
+            hand: Hand::Right,
+            u: 0.5,
+            v: 0.9,
+            distance: 1.0,
+            world_point: Vec3::new(0.0, 0.0, -1.0),
+            world_normal: Vec3::Z,
+        };
+
+        let _ = ctrl.update(
+            &input,
+            Some(&hit),
+            Some(turned_hmd),
+            Some(world_anchor),
+            Some(world_anchor),
+            pose,
+            pose,
+            false,
+            false,
+        );
+        // Keeping hand pointing straight down -Z should keep offset_x near 0 despite HMD yaw.
+        let out = ctrl.update(
+            &input,
+            None,
+            Some(turned_hmd),
+            Some(world_anchor),
+            Some(world_anchor),
+            pose,
+            pose,
+            false,
+            false,
+        );
+        let (_, moved) = out.pose_update.expect("expected live pose update");
+        assert!(moved.offset_x.abs() < 1e-4);
+        assert!((moved.offset_z + 1.0).abs() < 1e-4);
     }
 }

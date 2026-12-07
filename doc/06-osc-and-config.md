@@ -68,6 +68,7 @@
     "idle_timeout_secs": 25
   },
   "windows": {
+    "anchor_mode": "world",
     "speak": {
       "offset_x": 0.0,
       "offset_y": -0.18,

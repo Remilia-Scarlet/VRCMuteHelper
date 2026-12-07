@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod preview;
 #[cfg(windows)]
 mod settings_desktop;
@@ -11,11 +13,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use glam::Mat4;
 use tracing::{debug, info, warn};
-use vrc_core::{logging, AppConfig, HudKind, SharedUsageStore, UsageStats, WindowPose};
-use vrc_openvr::math::{clamp_pose, pose_to_hmd_matrix34};
+use vrc_core::{
+    logging, AppConfig, HudKind, SharedUsageStore, UsageStats, WindowAnchorMode, WindowPose,
+};
+use vrc_openvr::math::{
+    clamp_pose, level_world_anchor, pose_to_hmd_matrix34, pose_to_world_matrix34,
+};
 use vrc_openvr::{
-    classify_hit_zone, Hand, InteractionController, OpenVrBackend, OpenVrError, SteamVrRuntime,
+    classify_hit_zone, Hand, InteractionController, OpenVrBackend, OpenVrError,
+    SteamVrBindingSnapshot, SteamVrRuntime,
 };
 use vrc_render::{
     ComponentHandle, ModelRc, OffscreenSurface, SpeakHudHost, SubtitleItem, TranslateHudHost,
@@ -154,6 +162,36 @@ pub(crate) fn maybe_resize_surface_for_pose(
         true
     } else {
         false
+    }
+}
+
+fn apply_hud_transform(
+    vr: &mut SteamVrRuntime,
+    hud: HudKind,
+    anchor_mode: WindowAnchorMode,
+    world_anchor: Option<Mat4>,
+    pose: &WindowPose,
+    opacity: f32,
+) -> Result<(), OpenVrError> {
+    match anchor_mode {
+        WindowAnchorMode::Hmd => vr.set_hud_transform(
+            hud,
+            WindowAnchorMode::Hmd,
+            &pose_to_hmd_matrix34(pose),
+            pose.width_meters,
+            opacity,
+        ),
+        WindowAnchorMode::World => {
+            let anchor = world_anchor.unwrap_or(Mat4::IDENTITY);
+            let mat = pose_to_world_matrix34(anchor, pose);
+            vr.set_hud_transform(
+                hud,
+                WindowAnchorMode::World,
+                &mat,
+                pose.width_meters,
+                opacity,
+            )
+        }
     }
 }
 
@@ -462,8 +500,20 @@ fn main() -> Result<()> {
                 let actions = desktop_settings.tick(true);
                 for act in actions {
                     match act {
-                        SettingsAction::PoseUpdated { .. } => {
+                        SettingsAction::AnchorModeChanged(mode) => {
                             *config_dirty_since.borrow_mut() = Some(Instant::now());
+                            let msg = match mode {
+                                WindowAnchorMode::World => {
+                                    "已切换为「相对VRC世界固定」（启动 SteamVR 后生效）"
+                                }
+                                WindowAnchorMode::Hmd => {
+                                    "已切换为「相对头显画面固定」（启动 SteamVR 后生效）"
+                                }
+                            };
+                            desktop_settings.set_banner(msg, 0);
+                        }
+                        SettingsAction::RecenterWorldAnchor => {
+                            desktop_settings.set_banner("当前未连接 SteamVR，无需重新锚定", 0);
                         }
                         SettingsAction::ResetPose(hud) => {
                             let def = AppConfig::default();
@@ -487,57 +537,11 @@ fn main() -> Result<()> {
                                 "已重置所选窗口坐标并保存",
                             );
                         }
-                        SettingsAction::ResetAllPoses => {
-                            let def = AppConfig::default();
-                            config.borrow_mut().windows = def.windows;
-                            desktop_settings.sync_pose_view(
-                                &config.borrow(),
-                                *speak_visible.borrow(),
-                                *translate_visible.borrow(),
-                            );
-                            desktop_settings.persist_and_report(
-                                &config.borrow(),
-                                &config_path,
-                                "已重置全部窗口坐标并保存",
-                            );
+                        SettingsAction::OpenSteamVrBindings => {
+                            desktop_settings.set_banner("未检测到 SteamVR，请先启动 SteamVR 再打开绑定页面", 3);
                         }
-                        SettingsAction::ToggleVisible(hud) => {
-                            match hud {
-                                HudKind::Speak => {
-                                    let mut v = speak_visible.borrow_mut();
-                                    *v = !*v;
-                                }
-                                HudKind::Translate => {
-                                    let mut v = translate_visible.borrow_mut();
-                                    *v = !*v;
-                                }
-                            }
-                            desktop_settings.sync_pose_view(
-                                &config.borrow(),
-                                *speak_visible.borrow(),
-                                *translate_visible.borrow(),
-                            );
-                        }
-                        SettingsAction::ToggleLocked(hud) => {
-                            {
-                                let mut cfg = config.borrow_mut();
-                                match hud {
-                                    HudKind::Speak => {
-                                        cfg.windows.speak.locked = !cfg.windows.speak.locked;
-                                        speak_hud.ui.set_locked(cfg.windows.speak.locked);
-                                    }
-                                    HudKind::Translate => {
-                                        cfg.windows.translate.locked = !cfg.windows.translate.locked;
-                                        translate_hud.ui.set_locked(cfg.windows.translate.locked);
-                                    }
-                                }
-                            }
-                            *config_dirty_since.borrow_mut() = Some(Instant::now());
-                            desktop_settings.sync_pose_view(
-                                &config.borrow(),
-                                *speak_visible.borrow(),
-                                *translate_visible.borrow(),
-                            );
+                        SettingsAction::ToggleSteamVrAutoLaunch => {
+                            desktop_settings.set_banner("未检测到 SteamVR，请先启动 SteamVR 再设置自动启动", 3);
                         }
                         SettingsAction::ModelsSaved { speak, translate } => {
                             let fallback_key = speak.api_key.clone();
@@ -607,16 +611,26 @@ fn main() -> Result<()> {
     };
 
     #[cfg(windows)]
-    desktop_settings.set_banner("SteamVR 已连接：VR 窗口与桌面控制台已同步", 1);
+    {
+        desktop_settings.set_banner("SteamVR 已连接：VR 窗口与桌面控制台已同步", 1);
+        desktop_settings.update_auto_launch(true, vr.get_auto_launch());
+    }
 
     let mut speak_upload_state = HudUploadState::default();
     let mut translate_upload_state = HudUploadState::default();
 
-    // Apply initial HMD-relative transforms and upload initial frames
-    vr.set_hud_transform(
+    let mut cur_anchor_mode = config.borrow().windows.anchor_mode;
+    let initial_hmd = vr.get_hmd_world_pose().map(level_world_anchor);
+    let mut speak_world_anchor: Option<Mat4> = initial_hmd;
+    let mut translate_world_anchor: Option<Mat4> = initial_hmd;
+
+    // Apply initial HUD transforms (HMD-relative or World-fixed) and upload initial frames
+    apply_hud_transform(
+        &mut vr,
         HudKind::Speak,
-        &pose_to_hmd_matrix34(&cur_speak_pose),
-        cur_speak_pose.width_meters,
+        cur_anchor_mode,
+        speak_world_anchor,
+        &cur_speak_pose,
         config.borrow().windows.speak.opacity,
     )?;
     upload_if_dirty(
@@ -626,10 +640,12 @@ fn main() -> Result<()> {
         &mut speak_upload_state,
     );
 
-    vr.set_hud_transform(
+    apply_hud_transform(
+        &mut vr,
         HudKind::Translate,
-        &pose_to_hmd_matrix34(&cur_translate_pose),
-        cur_translate_pose.width_meters,
+        cur_anchor_mode,
+        translate_world_anchor,
+        &cur_translate_pose,
         config.borrow().windows.translate.opacity,
     )?;
     upload_if_dirty(
@@ -646,6 +662,9 @@ fn main() -> Result<()> {
     let mut active_resize_highlight: Option<HudKind> = None;
     let mut last_live_resize = Instant::now() - LIVE_RESIZE_INTERVAL;
     let mut last_debug_log = Instant::now();
+    let mut last_bindings_poll = Instant::now() - Duration::from_secs(5);
+    let mut last_bindings_snapshot: Option<SteamVrBindingSnapshot> = None;
+    let mut initial_unbound_checked = false;
 
     let cmd_tx = speak_ctrl.command_sender();
     let tr_cmd_tx = translate_ctrl.command_sender();
@@ -667,38 +686,90 @@ fn main() -> Result<()> {
             let actions = desktop_settings.tick(true);
             for act in actions {
                 match act {
-                    SettingsAction::PoseUpdated { hud, pose, opacity } => {
-                        match hud {
-                            HudKind::Speak => {
-                                cur_speak_pose = pose;
-                                maybe_resize_surface_for_pose(
-                                    &mut speak_hud.surface,
-                                    &pose,
-                                    LIVE_RESIZE_MIN_DELTA_PX,
-                                );
-                            }
-                            HudKind::Translate => {
-                                cur_translate_pose = pose;
-                                maybe_resize_surface_for_pose(
-                                    &mut translate_hud.surface,
-                                    &pose,
-                                    LIVE_RESIZE_MIN_DELTA_PX,
-                                );
+                    SettingsAction::AnchorModeChanged(mode) => {
+                        cur_anchor_mode = mode;
+                        if mode == WindowAnchorMode::World {
+                            if let Some(hmd) = vr.get_hmd_world_pose().map(level_world_anchor) {
+                                speak_world_anchor = Some(hmd);
+                                translate_world_anchor = Some(hmd);
                             }
                         }
-                        if let Err(err) = vr.set_hud_transform(
-                            hud,
-                            &pose_to_hmd_matrix34(&pose),
-                            pose.width_meters,
-                            opacity,
+                        let (s_op, t_op) = {
+                            let cfg = config.borrow();
+                            (cfg.windows.speak.opacity, cfg.windows.translate.opacity)
+                        };
+                        if let Err(err) = apply_hud_transform(
+                            &mut vr,
+                            HudKind::Speak,
+                            cur_anchor_mode,
+                            speak_world_anchor,
+                            &cur_speak_pose,
+                            s_op,
                         ) {
-                            warn!(?hud, %err, "Failed to apply settings HUD transform");
+                            warn!(?mode, %err, "Failed to switch Speak HUD anchor mode");
+                        }
+                        if let Err(err) = apply_hud_transform(
+                            &mut vr,
+                            HudKind::Translate,
+                            cur_anchor_mode,
+                            translate_world_anchor,
+                            &cur_translate_pose,
+                            t_op,
+                        ) {
+                            warn!(?mode, %err, "Failed to switch Translate HUD anchor mode");
                         }
                         *config_dirty_since.borrow_mut() = Some(Instant::now());
+                        let msg = match mode {
+                            WindowAnchorMode::World => {
+                                "已切换为「相对VRC世界固定」：面板已锚定在当前世界空间"
+                            }
+                            WindowAnchorMode::Hmd => {
+                                "已切换为「相对头显画面固定」：面板将随头显视野移动"
+                            }
+                        };
+                        desktop_settings.set_banner(msg, 1);
+                    }
+                    SettingsAction::RecenterWorldAnchor => {
+                        if cur_anchor_mode == WindowAnchorMode::World {
+                            if let Some(hmd) = vr.get_hmd_world_pose().map(level_world_anchor) {
+                                speak_world_anchor = Some(hmd);
+                                translate_world_anchor = Some(hmd);
+                                let (s_op, t_op) = {
+                                    let cfg = config.borrow();
+                                    (cfg.windows.speak.opacity, cfg.windows.translate.opacity)
+                                };
+                                let _ = apply_hud_transform(
+                                    &mut vr,
+                                    HudKind::Speak,
+                                    cur_anchor_mode,
+                                    speak_world_anchor,
+                                    &cur_speak_pose,
+                                    s_op,
+                                );
+                                let _ = apply_hud_transform(
+                                    &mut vr,
+                                    HudKind::Translate,
+                                    cur_anchor_mode,
+                                    translate_world_anchor,
+                                    &cur_translate_pose,
+                                    t_op,
+                                );
+                                desktop_settings.set_banner("已将世界固定窗口重新锚定到当前视野前方", 1);
+                            } else {
+                                desktop_settings.set_banner("未获取到头显姿态，暂无法重新锚定", 3);
+                            }
+                        }
                     }
                     SettingsAction::ResetPose(hud) => {
                         let def = AppConfig::default();
-                        let (pose, opacity) = {
+                        if cur_anchor_mode == WindowAnchorMode::World {
+                            let fresh_hmd = vr.get_hmd_world_pose().map(level_world_anchor);
+                            match hud {
+                                HudKind::Speak => speak_world_anchor = fresh_hmd,
+                                HudKind::Translate => translate_world_anchor = fresh_hmd,
+                            }
+                        }
+                        let (pose, opacity, world_anchor) = {
                             let mut cfg = config.borrow_mut();
                             match hud {
                                 HudKind::Speak => {
@@ -709,7 +780,7 @@ fn main() -> Result<()> {
                                         &cur_speak_pose,
                                         1,
                                     );
-                                    (cur_speak_pose, cfg.windows.speak.opacity)
+                                    (cur_speak_pose, cfg.windows.speak.opacity, speak_world_anchor)
                                 }
                                 HudKind::Translate => {
                                     cfg.windows.translate = def.windows.translate;
@@ -719,14 +790,20 @@ fn main() -> Result<()> {
                                         &cur_translate_pose,
                                         1,
                                     );
-                                    (cur_translate_pose, cfg.windows.translate.opacity)
+                                    (
+                                        cur_translate_pose,
+                                        cfg.windows.translate.opacity,
+                                        translate_world_anchor,
+                                    )
                                 }
                             }
                         };
-                        let _ = vr.set_hud_transform(
+                        let _ = apply_hud_transform(
+                            &mut vr,
                             hud,
-                            &pose_to_hmd_matrix34(&pose),
-                            pose.width_meters,
+                            cur_anchor_mode,
+                            world_anchor,
+                            &pose,
                             opacity,
                         );
                         *config_dirty_since.borrow_mut() = None;
@@ -735,92 +812,49 @@ fn main() -> Result<()> {
                             *speak_visible.borrow(),
                             *translate_visible.borrow(),
                         );
-                        desktop_settings.persist_and_report(
-                            &config.borrow(),
-                            &config_path,
-                            "已重置所选 VR 窗口坐标并生效",
-                        );
-                    }
-                    SettingsAction::ResetAllPoses => {
-                        let def = AppConfig::default();
-                        let (s_op, t_op) = {
-                            let mut cfg = config.borrow_mut();
-                            cfg.windows = def.windows;
-                            cur_speak_pose = speak_pose_from_cfg(&cfg);
-                            cur_translate_pose = translate_pose_from_cfg(&cfg);
-                            maybe_resize_surface_for_pose(
-                                &mut speak_hud.surface,
-                                &cur_speak_pose,
-                                1,
-                            );
-                            maybe_resize_surface_for_pose(
-                                &mut translate_hud.surface,
-                                &cur_translate_pose,
-                                1,
-                            );
-                            (cfg.windows.speak.opacity, cfg.windows.translate.opacity)
+                        let msg = if cur_anchor_mode == WindowAnchorMode::World {
+                            "已重置所选 VR 窗口坐标并重新锚定到眼前"
+                        } else {
+                            "已重置所选 VR 窗口坐标并生效"
                         };
-                        let _ = vr.set_hud_transform(
-                            HudKind::Speak,
-                            &pose_to_hmd_matrix34(&cur_speak_pose),
-                            cur_speak_pose.width_meters,
-                            s_op,
-                        );
-                        let _ = vr.set_hud_transform(
-                            HudKind::Translate,
-                            &pose_to_hmd_matrix34(&cur_translate_pose),
-                            cur_translate_pose.width_meters,
-                            t_op,
-                        );
-                        *config_dirty_since.borrow_mut() = None;
-                        desktop_settings.sync_pose_view(
-                            &config.borrow(),
-                            *speak_visible.borrow(),
-                            *translate_visible.borrow(),
-                        );
-                        desktop_settings.persist_and_report(
-                            &config.borrow(),
-                            &config_path,
-                            "已重置全部 VR 窗口坐标并生效",
-                        );
+                        desktop_settings.persist_and_report(&config.borrow(), &config_path, msg);
                     }
-                    SettingsAction::ToggleVisible(hud) => {
-                        match hud {
-                            HudKind::Speak => {
-                                let mut v = speak_visible.borrow_mut();
-                                *v = !*v;
+                    SettingsAction::OpenSteamVrBindings => {
+                        match vr.open_binding_ui() {
+                            Ok(()) => {
+                                info!("Opened SteamVR controller binding UI via OpenBindingUI");
+                                desktop_settings.set_banner("已打开 SteamVR 绑定设置页面", 1);
                             }
-                            HudKind::Translate => {
-                                let mut v = translate_visible.borrow_mut();
-                                *v = !*v;
+                            Err(err) => {
+                                warn!(%err, "OpenBindingUI failed");
+                                desktop_settings.set_banner(
+                                    format!("打开 SteamVR 绑定页面失败: {err}"),
+                                    3,
+                                );
                             }
                         }
-                        desktop_settings.sync_pose_view(
-                            &config.borrow(),
-                            *speak_visible.borrow(),
-                            *translate_visible.borrow(),
-                        );
+                        last_bindings_poll = Instant::now() - Duration::from_secs(5);
                     }
-                    SettingsAction::ToggleLocked(hud) => {
-                        {
-                            let mut cfg = config.borrow_mut();
-                            match hud {
-                                HudKind::Speak => {
-                                    cfg.windows.speak.locked = !cfg.windows.speak.locked;
-                                    speak_hud.ui.set_locked(cfg.windows.speak.locked);
-                                }
-                                HudKind::Translate => {
-                                    cfg.windows.translate.locked = !cfg.windows.translate.locked;
-                                    translate_hud.ui.set_locked(cfg.windows.translate.locked);
-                                }
+                    SettingsAction::ToggleSteamVrAutoLaunch => {
+                        let next = !vr.get_auto_launch();
+                        match vr.set_auto_launch(next) {
+                            Ok(()) => {
+                                desktop_settings.update_auto_launch(true, next);
+                                let msg = if next {
+                                    "已开启随 SteamVR 自动启动"
+                                } else {
+                                    "已关闭随 SteamVR 自动启动"
+                                };
+                                desktop_settings.set_banner(msg, 1);
+                            }
+                            Err(err) => {
+                                warn!(%err, "Failed to toggle SteamVR auto-launch");
+                                desktop_settings.set_banner(
+                                    format!("设置 SteamVR 自动启动失败: {err}"),
+                                    3,
+                                );
                             }
                         }
-                        *config_dirty_since.borrow_mut() = Some(Instant::now());
-                        desktop_settings.sync_pose_view(
-                            &config.borrow(),
-                            *speak_visible.borrow(),
-                            *translate_visible.borrow(),
-                        );
                     }
                     SettingsAction::ModelsSaved { speak, translate } => {
                         let fallback_key = speak.api_key.clone();
@@ -867,6 +901,30 @@ fn main() -> Result<()> {
 
         let input = vr.poll_input()?;
 
+        if last_bindings_poll.elapsed() >= Duration::from_secs(2) {
+            last_bindings_poll = Instant::now();
+            let snap = vr.query_bindings();
+            if !initial_unbound_checked {
+                initial_unbound_checked = true;
+                if snap.is_speak_unbound() || snap.is_translate_unbound() {
+                    info!(
+                        toggle_speak = %snap.toggle_speak,
+                        toggle_translate = %snap.toggle_translate,
+                        "Unbound Speak/Translate toggle detected on startup; opening both HUDs by default"
+                    );
+                    *speak_visible.borrow_mut() = true;
+                    *translate_visible.borrow_mut() = true;
+                }
+            }
+            if last_bindings_snapshot.as_ref() != Some(&snap) {
+                #[cfg(windows)]
+                desktop_settings.update_bindings(&snap);
+                last_bindings_snapshot = Some(snap);
+            }
+            #[cfg(windows)]
+            desktop_settings.update_auto_launch(true, vr.get_auto_launch());
+        }
+
         if input.left.ui_click_changed || input.left.ui_drag_changed {
             debug!(
                 hand = "Left",
@@ -902,6 +960,24 @@ fn main() -> Result<()> {
         let cur_translate = *translate_visible.borrow();
 
         if cur_speak != applied_speak_vis {
+            if cur_anchor_mode == WindowAnchorMode::World {
+                if cur_speak {
+                    speak_world_anchor = vr.get_hmd_world_pose().map(level_world_anchor);
+                    if speak_world_anchor.is_some() {
+                        let opacity = config.borrow().windows.speak.opacity;
+                        let _ = apply_hud_transform(
+                            &mut vr,
+                            HudKind::Speak,
+                            cur_anchor_mode,
+                            speak_world_anchor,
+                            &cur_speak_pose,
+                            opacity,
+                        );
+                    }
+                } else {
+                    speak_world_anchor = None;
+                }
+            }
             vr.set_hud_visible(HudKind::Speak, cur_speak)?;
             applied_speak_vis = cur_speak;
             #[cfg(windows)]
@@ -914,6 +990,24 @@ fn main() -> Result<()> {
             desktop_settings.update_usage(&snap);
         }
         if cur_translate != applied_translate_vis {
+            if cur_anchor_mode == WindowAnchorMode::World {
+                if cur_translate {
+                    translate_world_anchor = vr.get_hmd_world_pose().map(level_world_anchor);
+                    if translate_world_anchor.is_some() {
+                        let opacity = config.borrow().windows.translate.opacity;
+                        let _ = apply_hud_transform(
+                            &mut vr,
+                            HudKind::Translate,
+                            cur_anchor_mode,
+                            translate_world_anchor,
+                            &cur_translate_pose,
+                            opacity,
+                        );
+                    }
+                } else {
+                    translate_world_anchor = None;
+                }
+            }
             vr.set_hud_visible(HudKind::Translate, cur_translate)?;
             applied_translate_vis = cur_translate;
             #[cfg(windows)]
@@ -929,9 +1023,44 @@ fn main() -> Result<()> {
         let any_visible = cur_speak || cur_translate;
         if any_visible {
             let hmd_world = vr.get_hmd_world_pose();
+            if cur_anchor_mode == WindowAnchorMode::World {
+                if cur_speak && speak_world_anchor.is_none() {
+                    if let Some(hmd) = hmd_world.map(level_world_anchor) {
+                        speak_world_anchor = Some(hmd);
+                        let opacity = config.borrow().windows.speak.opacity;
+                        let _ = apply_hud_transform(
+                            &mut vr,
+                            HudKind::Speak,
+                            cur_anchor_mode,
+                            speak_world_anchor,
+                            &cur_speak_pose,
+                            opacity,
+                        );
+                    }
+                }
+                if cur_translate && translate_world_anchor.is_none() {
+                    if let Some(hmd) = hmd_world.map(level_world_anchor) {
+                        translate_world_anchor = Some(hmd);
+                        let opacity = config.borrow().windows.translate.opacity;
+                        let _ = apply_hud_transform(
+                            &mut vr,
+                            HudKind::Translate,
+                            cur_anchor_mode,
+                            translate_world_anchor,
+                            &cur_translate_pose,
+                            opacity,
+                        );
+                    }
+                }
+            }
+            let (speak_anchor, translate_anchor) = match cur_anchor_mode {
+                WindowAnchorMode::Hmd => (hmd_world, hmd_world),
+                WindowAnchorMode::World => (speak_world_anchor, translate_world_anchor),
+            };
             let hit = vr.compute_closest_intersection(
                 &input,
-                hmd_world,
+                speak_anchor,
+                translate_anchor,
                 cur_speak,
                 cur_translate,
                 &cur_speak_pose,
@@ -986,6 +1115,8 @@ fn main() -> Result<()> {
                 &input,
                 hit.as_ref(),
                 hmd_world,
+                speak_anchor,
+                translate_anchor,
                 cur_speak_pose,
                 cur_translate_pose,
                 speak_locked,
@@ -994,20 +1125,25 @@ fn main() -> Result<()> {
 
             // Apply live drag-move / edge-resize transform immediately
             if let Some((hud, new_pose)) = inter.pose_update {
-                let opacity = match hud {
+                let (opacity, world_anchor) = match hud {
                     HudKind::Speak => {
                         cur_speak_pose = new_pose;
-                        config.borrow().windows.speak.opacity
+                        (config.borrow().windows.speak.opacity, speak_world_anchor)
                     }
                     HudKind::Translate => {
                         cur_translate_pose = new_pose;
-                        config.borrow().windows.translate.opacity
+                        (
+                            config.borrow().windows.translate.opacity,
+                            translate_world_anchor,
+                        )
                     }
                 };
-                if let Err(err) = vr.set_hud_transform(
+                if let Err(err) = apply_hud_transform(
+                    &mut vr,
                     hud,
-                    &pose_to_hmd_matrix34(&new_pose),
-                    new_pose.width_meters,
+                    cur_anchor_mode,
+                    world_anchor,
+                    &new_pose,
                     opacity,
                 ) {
                     warn!(?hud, %err, "Failed to update live HUD transform");

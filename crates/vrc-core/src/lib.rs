@@ -7,7 +7,7 @@ pub mod usage;
 pub use config::{
     AppConfig, AudioConfig, ConfigError, OscConfig, SpeakProviderConfig, SpeakWindowConfig,
     TranslateCaptureMode, TranslateMode, TranslateProviderConfig, TranslateWindowConfig,
-    WindowsConfig,
+    WindowAnchorMode, WindowsConfig,
 };
 pub use events::{AppEvent, HudKind, WindowPose};
 pub use osc::{OscClient, OscError};

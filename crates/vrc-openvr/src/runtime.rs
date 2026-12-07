@@ -1,27 +1,28 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Vec3};
 use tracing::{debug, info, warn};
-use vrc_core::{HudKind, WindowPose};
+use vrc_core::{HudKind, WindowAnchorMode, WindowPose};
 
 use crate::cursor::{generate_cursor_rgba, CURSOR_SIZE_PX, CURSOR_WIDTH_METERS};
 #[cfg(windows)]
 use crate::d3d11::D3d11Uploader;
 use crate::ffi::{
-    self, InputDigitalActionData_t, InputPoseActionData_t, OpenVrApi, Texture_t,
-    TrackedDevicePose_t, VRActionHandle_t, VRActionSetHandle_t, VRActiveActionSet_t, VREvent_t,
-    VRInputValueHandle_t, VROverlayHandle_t, COLOR_SPACE_AUTO, TEXTURE_TYPE_DIRECTX,
-    TRACKED_DEVICE_INDEX_HMD, TRACKING_UNIVERSE_STANDING, VR_EVENT_QUIT,
+    self, InputBindingInfo_t, InputDigitalActionData_t, InputPoseActionData_t, OpenVrApi,
+    Texture_t, TrackedDevicePose_t, VRActionHandle_t, VRActionSetHandle_t, VRActiveActionSet_t,
+    VREvent_t, VRInputValueHandle_t, VROverlayHandle_t, COLOR_SPACE_AUTO, TEXTURE_TYPE_DIRECTX,
+    TRACKED_DEVICE_INDEX_HMD, TRACKING_UNIVERSE_STANDING, VR_EVENT_QUIT, VR_INPUT_STRING_HAND,
+    VR_INPUT_STRING_INPUT_SOURCE,
 };
 use crate::math::{cursor_matrix34, intersect_hud_quad, matrix34_to_mat4, Matrix34};
 use crate::{
     Hand, HandInputState, InputFrame, IntersectionHit, OpenVrBackend, OpenVrError,
-    ACTION_POINTER_POSE, ACTION_SET_MAIN, ACTION_TOGGLE_SPEAK, ACTION_TOGGLE_TRANSLATE,
-    ACTION_UI_CLICK, ACTION_UI_DRAG, INPUT_SOURCE_LEFT_HAND, INPUT_SOURCE_RIGHT_HAND,
-    OVERLAY_KEY_CURSOR, OVERLAY_KEY_SPEAK, OVERLAY_KEY_TRANSLATE, SORT_ORDER_CURSOR,
-    SORT_ORDER_HUD,
+    SteamVrBindingSnapshot, ACTION_POINTER_POSE, ACTION_SET_MAIN, ACTION_TOGGLE_SPEAK,
+    ACTION_TOGGLE_TRANSLATE, ACTION_UI_CLICK, ACTION_UI_DRAG, INPUT_SOURCE_LEFT_HAND,
+    INPUT_SOURCE_RIGHT_HAND, OVERLAY_APP_KEY, OVERLAY_KEY_CURSOR, OVERLAY_KEY_SPEAK,
+    OVERLAY_KEY_TRANSLATE, SORT_ORDER_CURSOR, SORT_ORDER_HUD,
 };
 
 /// Live SteamVR overlay & input runtime backed by `openvr_api.dll`.
@@ -50,19 +51,7 @@ impl SteamVrRuntime {
     pub fn connect(assets_openvr_dir: &Path) -> Result<Self, OpenVrError> {
         let api = OpenVrApi::init()?;
 
-        // 1. Register .vrmanifest (best-effort; logs warning if file not found in dev)
-        let manifest_path = assets_openvr_dir.join("vrcmutehelper.vrmanifest");
-        if let Ok(abs) = std::fs::canonicalize(&manifest_path) {
-            let c_path = ffi::to_cstring(&abs.to_string_lossy())?;
-            let rc = unsafe { ((*api.applications).AddApplicationManifest)(c_path.as_ptr(), false) };
-            if rc != 0 {
-                warn!(rc, path = %abs.display(), "AddApplicationManifest returned non-zero");
-            } else {
-                info!(path = %abs.display(), "Registered SteamVR .vrmanifest");
-            }
-        }
-
-        // 2. Load actions.json manifest
+        // 1. Resolve actions.json first so the dynamic .vrmanifest can reference its exact path.
         let actions_path = assets_openvr_dir.join("actions.json");
         let abs_actions = std::fs::canonicalize(&actions_path).map_err(|e| {
             OpenVrError::Input(format!(
@@ -70,7 +59,35 @@ impl SteamVrRuntime {
                 actions_path.display()
             ))
         })?;
-        let c_actions = ffi::to_cstring(&abs_actions.to_string_lossy())?;
+        let clean_actions = strip_verbatim_prefix(&abs_actions);
+
+        // 2. Write & register a dynamic .vrmanifest pointing to the actual running VRCMuteHelper.exe
+        // with `is_dashboard_overlay: true` so it appears in SteamVR's Startup Overlay Apps list.
+        let manifest_to_register = write_runtime_vrmanifest(&clean_actions)
+            .unwrap_or_else(|| assets_openvr_dir.join("vrcmutehelper.vrmanifest"));
+        if let Ok(abs) = std::fs::canonicalize(&manifest_to_register) {
+            let clean_manifest = strip_verbatim_prefix(&abs);
+            let c_path = ffi::to_cstring(&clean_manifest)?;
+            let rc = unsafe { ((*api.applications).AddApplicationManifest)(c_path.as_ptr(), false) };
+            if rc != 0 {
+                warn!(rc, path = %clean_manifest, "AddApplicationManifest returned non-zero");
+            } else {
+                info!(path = %clean_manifest, "Registered SteamVR .vrmanifest");
+            }
+        }
+        {
+            let pid = std::process::id();
+            let c_app_key = ffi::to_cstring(OVERLAY_APP_KEY)?;
+            let rc = unsafe { ((*api.applications).IdentifyApplication)(pid, c_app_key.as_ptr()) };
+            if rc != 0 {
+                warn!(rc, pid, app_key = OVERLAY_APP_KEY, "IdentifyApplication returned non-zero");
+            } else {
+                info!(pid, app_key = OVERLAY_APP_KEY, "Identified process to SteamVR");
+            }
+        }
+
+        // 3. Load actions.json manifest
+        let c_actions = ffi::to_cstring(&clean_actions)?;
         let rc = unsafe { ((*api.input).SetActionManifestPath)(c_actions.as_ptr()) };
         if rc != 0 {
             return Err(OpenVrError::Input(format!(
@@ -209,25 +226,32 @@ impl SteamVrRuntime {
     }
 
     /// Compute the closest ray intersection between active hands and visible HUDs
-    /// using exact analytical ray-quad intersection against each HUD's HMD-relative pose
+    /// using exact analytical ray-quad intersection against each HUD's anchor-relative pose
     /// and current texture aspect ratio.
     pub fn compute_closest_intersection(
         &self,
         input: &InputFrame,
-        hmd_world: Option<Mat4>,
+        speak_anchor: Option<Mat4>,
+        translate_anchor: Option<Mat4>,
         speak_visible: bool,
         translate_visible: bool,
         speak_pose: &WindowPose,
         translate_pose: &WindowPose,
     ) -> Option<IntersectionHit> {
-        let hmd = hmd_world?;
         let mut best: Option<IntersectionHit> = None;
         let hands = [(Hand::Right, input.right), (Hand::Left, input.left)];
         let huds = [
-            (HudKind::Speak, speak_visible, speak_pose, self.speak_tex_size),
+            (
+                HudKind::Speak,
+                speak_visible,
+                speak_anchor,
+                speak_pose,
+                self.speak_tex_size,
+            ),
             (
                 HudKind::Translate,
                 translate_visible,
+                translate_anchor,
                 translate_pose,
                 self.translate_tex_size,
             ),
@@ -237,16 +261,19 @@ impl SteamVrRuntime {
             if !state.pose_valid {
                 continue;
             }
-            for (hud, visible, pose, tex_size) in huds {
+            for (hud, visible, anchor, pose, tex_size) in huds {
                 if !visible {
                     continue;
                 }
+                let Some(anchor_mat) = anchor else {
+                    continue;
+                };
                 if let Some(hit) = intersect_hud_quad(
                     hud,
                     hand,
                     state.origin,
                     state.forward,
-                    hmd,
+                    anchor_mat,
                     pose,
                     tex_size,
                 ) {
@@ -257,6 +284,142 @@ impl SteamVrRuntime {
             }
         }
         best
+    }
+
+    /// Query whether SteamVR is configured to auto-launch VRCMuteHelper on startup.
+    pub fn get_auto_launch(&self) -> bool {
+        let Ok(c_app_key) = ffi::to_cstring(OVERLAY_APP_KEY) else {
+            return false;
+        };
+        unsafe { ((*self.api.applications).GetApplicationAutoLaunch)(c_app_key.as_ptr()) }
+    }
+
+    /// Enable or disable SteamVR auto-launch for VRCMuteHelper.
+    pub fn set_auto_launch(&self, enabled: bool) -> Result<(), OpenVrError> {
+        let c_app_key = ffi::to_cstring(OVERLAY_APP_KEY)?;
+        let rc = unsafe {
+            ((*self.api.applications).SetApplicationAutoLaunch)(c_app_key.as_ptr(), enabled)
+        };
+        if rc != 0 {
+            return Err(OpenVrError::Overlay(format!(
+                "SetApplicationAutoLaunch({enabled}) failed with EVRApplicationError({rc})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Query human-readable SteamVR controller bindings for all 4 main actions.
+    pub fn query_bindings(&self) -> SteamVrBindingSnapshot {
+        SteamVrBindingSnapshot {
+            toggle_speak: self.describe_action_bindings(self.action_toggle_speak),
+            toggle_translate: self.describe_action_bindings(self.action_toggle_translate),
+            ui_click: self.describe_action_bindings(self.action_ui_click),
+            ui_drag: self.describe_action_bindings(self.action_ui_drag),
+        }
+    }
+
+    /// Ask SteamVR to open the controller binding UI on desktop for VRCMuteHelper.
+    pub fn open_binding_ui(&self) -> Result<(), OpenVrError> {
+        let c_app_key = ffi::to_cstring(OVERLAY_APP_KEY)?;
+        let rc = unsafe {
+            ((*self.api.input).OpenBindingUI)(
+                c_app_key.as_ptr(),
+                self.action_set_main,
+                self.right_hand_source,
+                true,
+            )
+        };
+        // 0 = VRInputError_None; 9 = VRInputError_InvalidDevice (SteamVR still opens the desktop
+        // binding window when controllers are currently asleep/disconnected).
+        if rc == 0 || rc == 9 {
+            return Ok(());
+        }
+        // Fallback: pass NULL app key so SteamVR targets the calling process's active app key.
+        let rc2 = unsafe {
+            ((*self.api.input).OpenBindingUI)(
+                std::ptr::null(),
+                self.action_set_main,
+                self.right_hand_source,
+                true,
+            )
+        };
+        if rc2 == 0 || rc2 == 9 {
+            return Ok(());
+        }
+        Err(OpenVrError::Input(format!(
+            "OpenBindingUI failed with EVRInputError({rc}, fallback={rc2})"
+        )))
+    }
+
+    fn describe_action_bindings(&self, action: VRActionHandle_t) -> String {
+        let mut labels: Vec<String> = Vec::new();
+
+        // 1. Prefer GetActionBindingInfo: works even when controllers are idle/asleep and includes slot mode (click/double/long).
+        let mut infos = [InputBindingInfo_t::default(); 8];
+        let mut returned: u32 = 0;
+        let rc = unsafe {
+            ((*self.api.input).GetActionBindingInfo)(
+                action,
+                infos.as_mut_ptr(),
+                size_of::<InputBindingInfo_t>() as u32,
+                infos.len() as u32,
+                &mut returned,
+            )
+        };
+        if rc == 0 && returned > 0 {
+            for info in infos.iter().take((returned as usize).min(infos.len())) {
+                let device = c_buf_to_str(&info.rchDevicePathName);
+                let input = c_buf_to_str(&info.rchInputPathName);
+                let slot = c_buf_to_str(&info.rchSlotName);
+                if let Some(desc) = format_binding_info(device, input, slot) {
+                    if !labels.contains(&desc) {
+                        labels.push(desc);
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback to GetActionOrigins + GetOriginLocalizedName if GetActionBindingInfo returned nothing.
+        if labels.is_empty() {
+            let mut origins = [0u64; 8];
+            let rc_orig = unsafe {
+                ((*self.api.input).GetActionOrigins)(
+                    self.action_set_main,
+                    action,
+                    origins.as_mut_ptr(),
+                    origins.len() as u32,
+                )
+            };
+            if rc_orig == 0 {
+                let mut name_buf = [0 as c_char; 128];
+                for &origin in &origins {
+                    if origin == 0 {
+                        break;
+                    }
+                    name_buf[0] = 0;
+                    let rc_name = unsafe {
+                        ((*self.api.input).GetOriginLocalizedName)(
+                            origin,
+                            name_buf.as_mut_ptr(),
+                            name_buf.len() as u32,
+                            VR_INPUT_STRING_HAND | VR_INPUT_STRING_INPUT_SOURCE,
+                        )
+                    };
+                    if rc_name == 0 {
+                        let s = c_buf_to_str(&name_buf).trim().to_string();
+                        if !s.is_empty() && !labels.contains(&s) {
+                            labels.push(s);
+                        }
+                    }
+                }
+            }
+        }
+
+        if labels.is_empty() {
+            "未绑定".to_string()
+        } else {
+            labels.join(" / ")
+        }
     }
 
     fn read_hand_state(&self, restrict: VRInputValueHandle_t) -> HandInputState {
@@ -310,6 +473,7 @@ impl OpenVrBackend for SteamVrRuntime {
     fn set_hud_transform(
         &mut self,
         hud: HudKind,
+        anchor_mode: WindowAnchorMode,
         matrix: &Matrix34,
         width_meters: f32,
         opacity: f32,
@@ -317,11 +481,18 @@ impl OpenVrBackend for SteamVrRuntime {
         let handle = self.hud_handle(hud);
         unsafe {
             let ovr = &*self.api.overlay;
-            let rc1 = (ovr.SetOverlayTransformTrackedDeviceRelative)(
-                handle,
-                TRACKED_DEVICE_INDEX_HMD,
-                matrix,
-            );
+            let rc1 = match anchor_mode {
+                WindowAnchorMode::Hmd => (ovr.SetOverlayTransformTrackedDeviceRelative)(
+                    handle,
+                    TRACKED_DEVICE_INDEX_HMD,
+                    matrix,
+                ),
+                WindowAnchorMode::World => (ovr.SetOverlayTransformAbsolute)(
+                    handle,
+                    TRACKING_UNIVERSE_STANDING,
+                    matrix,
+                ),
+            };
             let rc2 = (ovr.SetOverlayWidthInMeters)(handle, width_meters);
             let rc3 = (ovr.SetOverlayAlpha)(handle, opacity.clamp(0.0, 1.0));
             if rc1 != 0 || rc2 != 0 || rc3 != 0 {
@@ -575,4 +746,152 @@ fn read_pose(
         );
     }
     data
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+/// Write a runtime `.vrmanifest` into `%AppData%\VRCMuteHelper\vrcmutehelper.vrmanifest`
+/// referencing the exact current executable path and `is_dashboard_overlay: true`.
+fn write_runtime_vrmanifest(actions_manifest_path: &str) -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok()?;
+    let exe_clean = strip_verbatim_prefix(&std::fs::canonicalize(&exe_path).unwrap_or(exe_path.clone()));
+    let exe_dir = exe_path.parent();
+    let working_dir = if exe_dir.map_or(false, |d| d.join("assets").join("openvr").exists()) {
+        exe_dir.map(strip_verbatim_prefix).unwrap_or_default()
+    } else {
+        std::env::current_dir()
+            .ok()
+            .map(|d| strip_verbatim_prefix(&d))
+            .or_else(|| exe_dir.map(strip_verbatim_prefix))
+            .unwrap_or_default()
+    };
+
+    let appdata = std::env::var("APPDATA").ok()?;
+    let dir = PathBuf::from(appdata).join("VRCMuteHelper");
+    std::fs::create_dir_all(&dir).ok()?;
+    let manifest_path = dir.join("vrcmutehelper.vrmanifest");
+
+    let manifest = serde_json::json!({
+        "source": "builtin",
+        "applications": [
+            {
+                "app_key": OVERLAY_APP_KEY,
+                "launch_type": "binary",
+                "binary_path_windows": exe_clean,
+                "working_directory": working_dir,
+                "is_dashboard_overlay": true,
+                "action_manifest_path": actions_manifest_path,
+                "strings": {
+                    "en_us": {
+                        "name": "VRCMuteHelper",
+                        "description": "Lightweight VRChat speech & live translation HUD overlay"
+                    },
+                    "zh_cn": {
+                        "name": "VRCMuteHelper",
+                        "description": "轻量级 VRChat 语音输入与实时翻译 HUD"
+                    }
+                }
+            }
+        ]
+    });
+
+    let json = serde_json::to_string_pretty(&manifest).ok()?;
+    std::fs::write(&manifest_path, json).ok()?;
+    Some(manifest_path)
+}
+
+fn c_buf_to_str(buf: &[c_char]) -> &str {
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+    let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if nul_pos < bytes.len() {
+        CStr::from_bytes_with_nul(&bytes[..=nul_pos])
+            .ok()
+            .and_then(|c| c.to_str().ok())
+            .unwrap_or("")
+    } else {
+        std::str::from_utf8(bytes).unwrap_or("")
+    }
+}
+
+fn format_binding_info(device: &str, input: &str, slot: &str) -> Option<String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return None;
+    }
+
+    let hand = match device.trim() {
+        "/user/hand/left" => "左手",
+        "/user/hand/right" => "右手",
+        "/user/head" => "头显",
+        other if !other.is_empty() => other.rsplit('/').next().unwrap_or(other),
+        _ => "",
+    };
+
+    let raw_input = input.strip_prefix("/input/").unwrap_or(input);
+    let input_name = match raw_input {
+        "trigger" => "扳机",
+        "grip" => "握持键",
+        "a" => "A 键",
+        "b" => "B 键",
+        "x" => "X 键",
+        "y" => "Y 键",
+        "thumbstick" | "joystick" => "摇杆",
+        "trackpad" => "触控板",
+        "system" => "系统键",
+        "application_menu" | "menu" => "菜单键",
+        other => other,
+    };
+
+    let slot_label = match slot.trim() {
+        "" | "click" => "",
+        "double" => "双击",
+        "long" => "长按",
+        "held" => "按住",
+        "touch" => "轻触",
+        "pull" => "扣动",
+        "force" => "用力按",
+        "north" => "上",
+        "south" => "下",
+        "east" => "右",
+        "west" => "左",
+        other => other,
+    };
+
+    let base = if hand.is_empty() {
+        input_name.to_string()
+    } else {
+        format!("{hand} {input_name}")
+    };
+
+    if slot_label.is_empty() {
+        Some(base)
+    } else {
+        Some(format!("{base} ({slot_label})"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_binding_info_produces_readable_labels() {
+        assert_eq!(
+            format_binding_info("/user/hand/right", "/input/trigger", "click").as_deref(),
+            Some("右手 扳机")
+        );
+        assert_eq!(
+            format_binding_info("/user/hand/left", "/input/x", "double").as_deref(),
+            Some("左手 X 键 (双击)")
+        );
+        assert_eq!(
+            format_binding_info("/user/hand/left", "/input/grip", "long").as_deref(),
+            Some("左手 握持键 (长按)")
+        );
+        assert_eq!(format_binding_info("/user/hand/right", "", "click"), None);
+    }
 }

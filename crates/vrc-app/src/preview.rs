@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use glam::{Mat4, Vec3};
 use tracing::{info, warn};
-use vrc_core::{AppConfig, HudKind, WindowPose};
+use vrc_core::{AppConfig, HudKind, WindowAnchorMode, WindowPose};
 use vrc_openvr::math::{clamp_pose, intersect_hud_quad, matrix34_to_mat4, pose_to_hmd_matrix34};
 use vrc_openvr::{
     classify_hit_zone, EdgeMask, Hand, HandInputState, HitZone, InputFrame, InteractionController,
@@ -943,26 +943,21 @@ pub fn run_desktop_preview(
         let settings_actions = desktop_settings.tick(false);
         for act in settings_actions {
             match act {
-                SettingsAction::PoseUpdated { hud, pose, .. } => {
-                    match hud {
-                        HudKind::Speak => {
-                            *cur_speak_pose = pose;
-                            maybe_resize_surface_for_pose(
-                                &mut speak_hud.surface,
-                                &pose,
-                                LIVE_RESIZE_MIN_DELTA_PX,
-                            );
-                        }
-                        HudKind::Translate => {
-                            *cur_translate_pose = pose;
-                            maybe_resize_surface_for_pose(
-                                &mut translate_hud.surface,
-                                &pose,
-                                LIVE_RESIZE_MIN_DELTA_PX,
-                            );
-                        }
-                    }
+                SettingsAction::AnchorModeChanged(mode) => {
                     *config_dirty_since.borrow_mut() = Some(Instant::now());
+                    let msg = match mode {
+                        WindowAnchorMode::World => {
+                            "已切换为「相对VRC世界固定」（VR 中转头时面板将保持在世界空间固定）"
+                        }
+                        WindowAnchorMode::Hmd => {
+                            "已切换为「相对头显画面固定」（VR 中面板将随头显视野移动）"
+                        }
+                    };
+                    desktop_settings.set_banner(msg, 1);
+                    scene_dirty = true;
+                }
+                SettingsAction::RecenterWorldAnchor => {
+                    desktop_settings.set_banner("桌面预览视角已居中", 1);
                     scene_dirty = true;
                 }
                 SettingsAction::ResetPose(hud) => {
@@ -1003,72 +998,11 @@ pub fn run_desktop_preview(
                     );
                     scene_dirty = true;
                 }
-                SettingsAction::ResetAllPoses => {
-                    let def = AppConfig::default();
-                    {
-                        let mut cfg = config.borrow_mut();
-                        cfg.windows = def.windows;
-                        *cur_speak_pose = speak_pose_from_cfg(&cfg);
-                        *cur_translate_pose = translate_pose_from_cfg(&cfg);
-                        maybe_resize_surface_for_pose(&mut speak_hud.surface, cur_speak_pose, 1);
-                        maybe_resize_surface_for_pose(
-                            &mut translate_hud.surface,
-                            cur_translate_pose,
-                            1,
-                        );
-                    }
-                    *config_dirty_since.borrow_mut() = None;
-                    desktop_settings.sync_pose_view(
-                        &config.borrow(),
-                        *speak_visible.borrow(),
-                        *translate_visible.borrow(),
-                    );
-                    desktop_settings.persist_and_report(
-                        &config.borrow(),
-                        config_path,
-                        "已重置全部 VR 窗口坐标并生效",
-                    );
-                    scene_dirty = true;
+                SettingsAction::OpenSteamVrBindings => {
+                    desktop_settings.set_banner("桌面预览模式未连接 SteamVR，请启动 SteamVR 后打开绑定页面", 0);
                 }
-                SettingsAction::ToggleVisible(hud) => {
-                    match hud {
-                        HudKind::Speak => {
-                            let mut v = speak_visible.borrow_mut();
-                            *v = !*v;
-                        }
-                        HudKind::Translate => {
-                            let mut v = translate_visible.borrow_mut();
-                            *v = !*v;
-                        }
-                    }
-                    desktop_settings.sync_pose_view(
-                        &config.borrow(),
-                        *speak_visible.borrow(),
-                        *translate_visible.borrow(),
-                    );
-                    scene_dirty = true;
-                }
-                SettingsAction::ToggleLocked(hud) => {
-                    {
-                        let mut cfg = config.borrow_mut();
-                        match hud {
-                            HudKind::Speak => {
-                                cfg.windows.speak.locked = !cfg.windows.speak.locked;
-                                speak_hud.ui.set_locked(cfg.windows.speak.locked);
-                            }
-                            HudKind::Translate => {
-                                cfg.windows.translate.locked = !cfg.windows.translate.locked;
-                                translate_hud.ui.set_locked(cfg.windows.translate.locked);
-                            }
-                        }
-                    }
-                    *config_dirty_since.borrow_mut() = Some(Instant::now());
-                    desktop_settings.sync_pose_view(
-                        &config.borrow(),
-                        *speak_visible.borrow(),
-                        *translate_visible.borrow(),
-                    );
-                    scene_dirty = true;
+                SettingsAction::ToggleSteamVrAutoLaunch => {
+                    desktop_settings.set_banner("桌面预览模式未连接 SteamVR，请启动 SteamVR 后设置自动启动", 0);
                 }
                 SettingsAction::ModelsSaved { speak, translate } => {
                     let fallback_key = speak.api_key.clone();
@@ -1285,6 +1219,8 @@ pub fn run_desktop_preview(
         let inter = interaction.update(
             &input,
             hit.as_ref(),
+            Some(Mat4::IDENTITY),
+            Some(Mat4::IDENTITY),
             Some(Mat4::IDENTITY),
             *cur_speak_pose,
             *cur_translate_pose,

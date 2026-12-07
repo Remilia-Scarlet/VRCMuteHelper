@@ -6,7 +6,7 @@
 
 - **Speak 窗口（我说 → 字幕发往 VRC）**：平时常关、零采集；通过独立 SteamVR 按键唤出后才启动麦克风采集与中/英文语音转文字。默认开启**自动发送**（本地 VAD 静音结束立即触发云端 `finish-task` 结句并上屏），也可取消勾选改为手动点击「发送到 Chatbox」；自动与手动发送共享 **10 秒两句防覆盖拼接**（`prev\ncurr`，超 144 字则单发新句）及 144 字硬截断保护，通过 [VRChat OSC](https://docs.vrchat.com/docs/osc-overview) 直发上屏，不做翻译。
 - **Translate 窗口（别人说 → 说话人分离 + 实时翻译）**：通过另一套独立 SteamVR 按键开关；捕获 `VRChat.exe` 进程音频（支持回退播放设备环回）并前置本地静音检测（VAD），支持**同传模式**（`qwen3.8-livetranslate-flash-realtime`，原生 `S1/S2/S3` 说话人分离）与**先转文字后翻译模式**（`qwen-audio-3.1-asr-flash-streaming` 原文秒出 + `qwen-mt-flash` / `deepseek-v4.1-flash` 等流式补齐译文），普通话自动单行直显原文、粤语及外语实时翻译。
-- **双 HUD 自由布局与桌面控制台**：两窗口均绑定于头显相对坐标系（HUD 模式），支持手柄射线点击按钮、直接拖拽移动与拉边缩放；配套原生 Win32 + Slint 软渲染桌面控制窗（`模型设置` / `音频与 VAD` / `VR 窗口坐标` 三标签），统一「阿里百炼配置」API Key、支持热重载配置、实时 Token 费用统计与一键重置位姿，调整后自动持久化保存。
+- **双 HUD 自由布局与桌面控制台**：支持 **相对 VRC 世界固定（默认）** 与 **相对头显画面固定** 两种锚定方式（世界模式下剔除头显翻滚角 Roll、保留水平与俯仰，每次打开或重置自动锚定到眼前），支持手柄射线点击按钮、直接拖拽移动与拉边缩放；配套原生 Win32 + Slint 软渲染桌面控制窗（`模型设置` / `音频与 VAD` / `通用设置` 三标签），统一「阿里百炼配置」API Key、实时 Token 费用统计、实时读取 SteamVR 按键绑定/一键打开绑定页与教程，以及「随 SteamVR 自动启动」开关。
 - **云端优先、本地可无缝切换**：AI 语音与翻译后端以 Rust Trait 彻底解耦；当前 Speak 通道内置阿里云百炼 `qwen-audio-3.1-asr-flash-streaming / message`，并在「自身语音转文字」卡片预留「本地模型或中转站（待实现）」切换入口。
 
 ## 项目目录结构
@@ -29,9 +29,11 @@ VRCMuteHelper/
 │   ├── vrc-render/                   # Slint MinimalSoftwareWindow 离屏渲染器、Win32 剪贴板与纹理缓冲
 │   ├── vrc-audio/                    # 麦克风采集（cpal）、WASAPI 进程/播放设备环回（loopback）、重采样与本地神经网 VAD
 │   └── vrc-speech/                   # STT / 翻译 Trait、百炼 Qwen-Audio 3.1 / LiveTranslate 3.8 / 文本 SSE 翻译客户端
-└── assets/
-    ├── openvr/                       # SteamVR vrcmutehelper.vrmanifest、actions.json 与默认手柄绑定
-    └── fonts/                        # 中/日/英回退字体
+├── assets/
+│   ├── openvr/                       # SteamVR vrcmutehelper.vrmanifest、actions.json 与默认手柄绑定
+│   └── fonts/                        # 中/日/英回退字体
+└── scripts/
+    └── package-release.ps1           # Windows --release 编译与绿色 zip 打包脚本
 ```
 
 ## 分模块设计文档导航
@@ -52,7 +54,7 @@ VRCMuteHelper/
 3. **Phase 3 — Speak 语音识别闭环与桌面控制窗** ✅：
    - 接入 Windows 麦克风（`cpal` WASAPI）、`rubato` 16kHz 重采样、纯 Rust 神经网本地 VAD（`earshot` + 300ms Pre-roll / 800ms Hangover + 静音门限）与阿里云百炼 `qwen-audio-3.1-asr-flash-streaming / message` 全双工流式识别。
    - 实现 `SpeechEnd` 立即 `finish-task` 零停顿结句 + 多会话 `session_id` 隔离、`generation` 代次 0 延迟打断取消、默认开启「自动发送」与 10 秒 2 句防覆盖拼接（`prev\ncurr`）、144 字硬截断停识、Speak 顶栏实时状态灯 / 麦克风名 / 14 柱波形图。
-   - 落地原生 Win32 + Slint 软渲染桌面控制窗（`模型设置` / `音频与 VAD` / `VR 窗口坐标` 三标签、统一「阿里百炼配置」与引导申请 API Key 弹窗），以及基于百炼服务端实返 Token 的精准费用统计（`usage.json`，跨日/跨月自动归零），VR 与 `--preview` 双模式共享闭环。
+   - 落地原生 Win32 + Slint 软渲染桌面控制窗（`模型设置` / `音频与 VAD` / `通用设置` 三标签、统一「阿里百炼配置」与引导申请 API Key 弹窗），以及基于百炼服务端实返 Token 的精准费用统计（`usage.json`，跨日/跨月自动归零），VR 与 `--preview` 双模式共享闭环。
 4. **Phase 4 — Translate 监听翻译双模式闭环** ✅：
    - 接入 `VRChat.exe` WASAPI 进程级环回捕获（`ActivateAudioInterfaceAsync`，每 2 秒探测重连，失败可切换播放设备环回）与 50ms 静音泵驱动本地 VAD 结句。
    - 落地双模式热切换：**同传模式**（`qwen3.8-livetranslate-flash-realtime` 强制纯文本输出、原生 `S1/S2/S3` 多人分离、会话累计 Token 差值精准计费）与**先转文字后翻译模式**（`qwen-audio-3.1-asr-flash-streaming` 原文下方秒出 + `"译文中…"` 上方占位流式补齐，支持 `qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）。
@@ -65,13 +67,16 @@ VRCMuteHelper/
 # 桌面 3D 预览模式（无需 SteamVR / 头显，同时打开桌面设置窗；Speak 窗默认开启本机首选麦克风 + 波形 + 百炼识别；快捷键 1/2/Space/O/R/Esc）
 # 也可直接在桌面设置窗的「模型设置」页粘贴保存 API Key（写入 %AppData%\VRCMuteHelper\config.json）
 $env:DASHSCOPE_API_KEY="sk-你的百炼Key"
-cargo run --bin vrc-app -- --preview
+cargo run --bin VRCMuteHelper -- --preview
 
 # 正常 VR 模式（连接 SteamVR + 同步打开桌面设置窗，按手柄绑定键唤出 HUD 后启动麦克风采集）
-cargo run --bin vrc-app
+cargo run --bin VRCMuteHelper
 
 # 开启详细调试日志（终端仅输出 INFO/WARN/ERROR，全量 DEBUG 写入 logs/debug.log）
-cargo run --bin vrc-app -- --preview --debug
+cargo run --bin VRCMuteHelper -- --preview --debug
+
+# 打包 Windows Release 绿色发布包（输出 dist/VRCMuteHelper-v0.1.0-win64.zip，Release 下自动隐藏命令行黑窗）
+powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
 
 # 日常离线全量测试（100% 离线 Mock，不调用百炼 API，零费用）
 cargo test --workspace
