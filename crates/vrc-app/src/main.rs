@@ -32,7 +32,7 @@ use vrc_render::{
 
 #[cfg(windows)]
 use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
-use crate::speak_session::{SpeakCommand, SpeakController};
+use crate::speak_session::{SpeakCommand, SpeakController, SpeakTranslateTargets};
 use crate::translate_session::{TranslateCommand, TranslateController};
 
 const HUD_PIXELS_PER_METER: f32 = 2000.0;
@@ -291,6 +291,15 @@ fn main() -> Result<()> {
     speak_hud
         .ui
         .set_auto_send(config.borrow().osc.auto_send);
+    speak_hud
+        .ui
+        .set_translate_en(config.borrow().speak_provider.translate_en);
+    speak_hud
+        .ui
+        .set_translate_ja(config.borrow().speak_provider.translate_ja);
+    speak_hud
+        .ui
+        .set_translate_ko(config.borrow().speak_provider.translate_ko);
     speak_hud.ui.set_locked(config.borrow().windows.speak.locked);
 
     let mut translate_hud = TranslateHudHost::new(initial_translate_w, initial_translate_h)?;
@@ -354,6 +363,66 @@ fn main() -> Result<()> {
                 ui.set_auto_send(next);
                 cfg.borrow_mut().osc.auto_send = next;
                 let _ = cmd_tx.send(SpeakCommand::SetAutoSend(next));
+                *dirty.borrow_mut() = Some(Instant::now());
+            }
+        });
+    }
+    {
+        let cmd_tx = speak_ctrl.command_sender();
+        let ui_weak = speak_hud.ui.as_weak();
+        let cfg = Rc::clone(&config);
+        let dirty = Rc::clone(&config_dirty_since);
+        speak_hud.ui.on_toggle_translate_en(move || {
+            info!("Slint callback fired: SpeakHud::toggle_translate_en");
+            if let Some(ui) = ui_weak.upgrade() {
+                let next = !ui.get_translate_en();
+                ui.set_translate_en(next);
+                let targets = {
+                    let mut c = cfg.borrow_mut();
+                    c.speak_provider.translate_en = next;
+                    SpeakTranslateTargets::from_config(&c.speak_provider)
+                };
+                let _ = cmd_tx.send(SpeakCommand::SetTranslateTargets(targets));
+                *dirty.borrow_mut() = Some(Instant::now());
+            }
+        });
+    }
+    {
+        let cmd_tx = speak_ctrl.command_sender();
+        let ui_weak = speak_hud.ui.as_weak();
+        let cfg = Rc::clone(&config);
+        let dirty = Rc::clone(&config_dirty_since);
+        speak_hud.ui.on_toggle_translate_ja(move || {
+            info!("Slint callback fired: SpeakHud::toggle_translate_ja");
+            if let Some(ui) = ui_weak.upgrade() {
+                let next = !ui.get_translate_ja();
+                ui.set_translate_ja(next);
+                let targets = {
+                    let mut c = cfg.borrow_mut();
+                    c.speak_provider.translate_ja = next;
+                    SpeakTranslateTargets::from_config(&c.speak_provider)
+                };
+                let _ = cmd_tx.send(SpeakCommand::SetTranslateTargets(targets));
+                *dirty.borrow_mut() = Some(Instant::now());
+            }
+        });
+    }
+    {
+        let cmd_tx = speak_ctrl.command_sender();
+        let ui_weak = speak_hud.ui.as_weak();
+        let cfg = Rc::clone(&config);
+        let dirty = Rc::clone(&config_dirty_since);
+        speak_hud.ui.on_toggle_translate_ko(move || {
+            info!("Slint callback fired: SpeakHud::toggle_translate_ko");
+            if let Some(ui) = ui_weak.upgrade() {
+                let next = !ui.get_translate_ko();
+                ui.set_translate_ko(next);
+                let targets = {
+                    let mut c = cfg.borrow_mut();
+                    c.speak_provider.translate_ko = next;
+                    SpeakTranslateTargets::from_config(&c.speak_provider)
+                };
+                let _ = cmd_tx.send(SpeakCommand::SetTranslateTargets(targets));
                 *dirty.borrow_mut() = Some(Instant::now());
             }
         });

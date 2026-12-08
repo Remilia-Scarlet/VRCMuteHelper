@@ -1,0 +1,89 @@
+import { Theme } from "theme.slint";
+
+export component ChatboxPreview inherits Window {
+    preferred-width: 420px;
+    preferred-height: 220px;
+    background: transparent;
+    default-font-family: "Microsoft YaHei UI";
+
+    in property <string> message-text: "";
+    in property <int> char-count: 0;
+    in property <int> max-chars: 144;
+    in property <bool> typing: false;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 16px;
+        background: #0c121ee0;
+        border-width: 1.5px;
+        border-color: root.typing ? #38bdf899 : #64748b55;
+        clip: true;
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            // Compact top bar showing "VRC Chatbox 模拟" + typing state + char count
+            HorizontalLayout {
+                height: 22px;
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.typing ? Theme.accent-primary
+                            : (root.message-text != "" ? Theme.status-ok : Theme.status-idle);
+                    }
+
+                    Text {
+                        text: root.typing ? "VRC Chatbox 模拟 · 输入中..." : "VRC Chatbox 模拟";
+                        color: root.typing ? #7dd3fc : Theme.text-secondary;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: root.char-count + " / " + root.max-chars;
+                    color: root.char-count >= root.max-chars ? Theme.accent-danger : Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+
+            // VRChat-style centered dark chatbox bubble body
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 12px;
+                background: #06090fcc;
+                border-width: 1px;
+                border-color: #ffffff18;
+
+                Text {
+                    x: 12px;
+                    y: 10px;
+                    width: parent.width - 24px;
+                    height: parent.height - 20px;
+                    text: root.message-text != "" ? root.message-text
+                        : (root.typing ? "..." : "发送后将在此模拟 VRChat 头顶气泡显示");
+                    color: root.message-text != "" ? #f8fafc
+                        : (root.typing ? #7dd3fc : Theme.text-muted);
+                    font-size: root.message-text != "" ? 16px : 14px;
+                    font-weight: root.message-text != "" ? 500 : 400;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

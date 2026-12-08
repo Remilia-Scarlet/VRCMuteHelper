@@ -214,6 +214,22 @@ impl SettingsWindowHost {
     }
 }
 
+/// Offscreen renderer host for the desktop `--preview` VRChat Chatbox simulator widget.
+pub struct ChatboxPreviewHost {
+    pub ui: ChatboxPreview,
+    pub surface: OffscreenSurface,
+}
+
+impl ChatboxPreviewHost {
+    pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
+        let ui = ChatboxPreview::new()?;
+        let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;
+        let surface = OffscreenSurface::new(window, width, height);
+        ui.window().show()?;
+        Ok(Self { ui, surface })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

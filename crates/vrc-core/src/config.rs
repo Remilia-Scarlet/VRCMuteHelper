@@ -119,6 +119,11 @@ pub struct SpeakProviderConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub translate_base_url: String,
+    pub translate_model: String,
+    pub translate_en: bool,
+    pub translate_ja: bool,
+    pub translate_ko: bool,
     pub language_hints: Vec<String>,
     pub semantic_punctuation_enabled: bool,
     pub max_sentence_silence_ms: u32,
@@ -132,6 +137,11 @@ impl Default for SpeakProviderConfig {
             base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".to_string(),
             api_key: String::new(),
             model: "qwen-audio-3.1-asr-flash-streaming".to_string(),
+            translate_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
+            translate_model: "qwen-mt-flash".to_string(),
+            translate_en: false,
+            translate_ja: false,
+            translate_ko: false,
             language_hints: vec!["zh".to_string(), "en".to_string()],
             semantic_punctuation_enabled: false,
             max_sentence_silence_ms: 600,
@@ -444,6 +454,10 @@ mod tests {
         assert!(cfg.audio.local_vad_enabled);
         assert!((cfg.audio.vad_sensitivity - 0.6).abs() < 1e-6);
         assert_eq!(cfg.speak_provider.resolve_api_key().as_deref(), Some("sk-test-123"));
+        assert_eq!(cfg.speak_provider.translate_model, "qwen-mt-flash");
+        assert!(!cfg.speak_provider.translate_en);
+        assert!(!cfg.speak_provider.translate_ja);
+        assert!(!cfg.speak_provider.translate_ko);
         assert!(!cfg.speak_provider.semantic_punctuation_enabled);
         assert_eq!(cfg.speak_provider.max_sentence_silence_ms, 600);
         assert_eq!(cfg.speak_provider.idle_timeout_secs, 15);

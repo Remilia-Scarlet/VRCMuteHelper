@@ -28,6 +28,62 @@ component HudButton inherits Rectangle {
     }
 }
 
+component LangCheckToggle inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked: false;
+    callback toggled;
+
+    height: 34px;
+    border-radius: 8px;
+    background: root.checked
+        ? (cb-touch.has-hover ? #38bdf838 : #38bdf824)
+        : (cb-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+    border-width: 1px;
+    border-color: root.checked || cb-touch.has-hover
+        ? Theme.border-active
+        : Theme.border-color;
+
+    cb-touch := TouchArea {
+        clicked => { root.toggled(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 7px;
+        alignment: center;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.checked ? Theme.accent-primary : #0d1320;
+            border-width: 1.5px;
+            border-color: root.checked ? Theme.accent-primary : #64748b;
+
+            if root.checked : Text {
+                width: parent.width;
+                height: parent.height;
+                text: "✓";
+                color: #09101a;
+                font-size: 12px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.checked ? #e0f2fe : Theme.text-primary;
+            font-size: 15px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component SpeakHud inherits Window {
     preferred-width: 840px;
     preferred-height: 350px;
@@ -43,11 +99,17 @@ export component SpeakHud inherits Window {
     in property <int> char-count: 0;
     in property <int> max-chars: 144;
     in property <bool> auto-send: true;
+    in property <bool> translate-en: false;
+    in property <bool> translate-ja: false;
+    in property <bool> translate-ko: false;
     in property <bool> locked: false;
     in property <bool> resize-highlight: false;
 
     callback send-clicked;
     callback toggle-auto-send;
+    callback toggle-translate-en;
+    callback toggle-translate-ja;
+    callback toggle-translate-ko;
     callback clear-clicked;
     callback close-clicked;
     callback toggle-lock;
@@ -63,7 +125,7 @@ export component SpeakHud inherits Window {
 
         VerticalLayout {
             padding: 16px;
-            spacing: 12px;
+            spacing: 10px;
 
             // Header / Drag bar
             Rectangle {
@@ -174,6 +236,39 @@ export component SpeakHud inherits Window {
                     color: root.preview-text == "" ? Theme.text-muted : Theme.text-primary;
                     font-size: 24px;
                     wrap: word-wrap;
+                }
+            }
+
+            // Translation language toggles
+            HorizontalLayout {
+                height: 34px;
+                spacing: 10px;
+                alignment: start;
+
+                Text {
+                    text: "翻译：";
+                    color: Theme.text-secondary;
+                    font-size: 16px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                LangCheckToggle {
+                    label: "英语";
+                    checked: root.translate-en;
+                    toggled => { root.toggle-translate-en(); }
+                }
+
+                LangCheckToggle {
+                    label: "日语";
+                    checked: root.translate-ja;
+                    toggled => { root.toggle-translate-ja(); }
+                }
+
+                LangCheckToggle {
+                    label: "韩语";
+                    checked: root.translate-ko;
+                    toggled => { root.toggle-translate-ko(); }
                 }
             }
 

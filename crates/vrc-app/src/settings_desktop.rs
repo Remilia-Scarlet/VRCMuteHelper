@@ -480,6 +480,14 @@ fn populate_models_ui(ui: &SettingsWindow, cfg: &AppConfig) {
     };
     ui.set_speak_model(model.into());
 
+    let speak_mt_model = match cfg.speak_provider.translate_model.trim() {
+        "qwen-mt-flash" | "qwen-mt-lite" | "deepseek-v4.1-flash" | "qwen3.8-flash" => {
+            cfg.speak_provider.translate_model.trim()
+        }
+        _ => "qwen-mt-flash",
+    };
+    ui.set_speak_translate_model(speak_mt_model.into());
+
     let tr_mode_idx = match cfg.translate_provider.mode {
         TranslateMode::LiveTranslate => 0,
         TranslateMode::CascadeAsrMt => 1,
@@ -666,9 +674,15 @@ impl DesktopSettingsHost {
                         cfg.speak_provider.base_url =
                             SpeakProviderConfig::default().base_url;
                     }
+                    if cfg.speak_provider.translate_base_url.trim().is_empty() {
+                        cfg.speak_provider.translate_base_url =
+                            SpeakProviderConfig::default().translate_base_url;
+                    }
                     let unified_key = ui.get_bailian_api_key().trim().to_string();
                     cfg.speak_provider.api_key = unified_key;
                     cfg.speak_provider.model = ui.get_speak_model().trim().to_string();
+                    cfg.speak_provider.translate_model =
+                        ui.get_speak_translate_model().trim().to_string();
 
                     if cfg.translate_provider.base_url.trim().is_empty() {
                         cfg.translate_provider.base_url =

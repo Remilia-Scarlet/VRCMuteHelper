@@ -8,14 +8,15 @@
 - `ui/speak_hud.slint`：Speak 预览发送窗口：
   - 顶栏：4 态状态灯（`0` 灰待命 / `1` 绿识别中 / `2` 琥珀字数已满 / `3` 红连接中或异常）、`状态 · 麦克风名`（过长省略）、14 柱实时音频波形（窗口宽 ≥ 540px 时显示）、`字数 / 144` 计数（触及上限变红）与锁定按钮；
   - 中部：流式识别预览区；
-  - 底栏：「发送到 Chatbox」（缩放至原宽 70%，`horizontal-stretch: 1.4`）、「自动发送」勾选开关（默认勾选，`132px`）、「清空」与「关闭」。
+  - 底栏：「发送到 Chatbox」（缩放至原宽 70%，`horizontal-stretch: 1.4`）、「自动发送」勾选开关（默认勾选）、`翻译：英语 / 日语 / 韩语` 多语种开关、「清空」与「关闭」。
+- `ui/chatbox_preview.slint`：`--preview` 桌面预览模式右下角的 VRChat Chatbox 实时模拟气泡（`ChatboxPreviewHost`），用于无头显时直接观察发往 OSC 的多语种聚合结果、字数计数与 `/chatbox/typing` 态。
 - `ui/translate_hud.slint`：Translate 实时翻译窗口：
   - 顶栏：状态灯 + `Translate · 状态 · 捕获源`、「原文」显隐开关、「清空」、「锁定」与「关闭」按钮；
   - 字幕列表：底部锚定展示最近 5 条，左侧说话人彩色徽章 + 语种标签，右侧上方显示译文（级联模式待译时先在上方显示 `"译文中…"` 占位，流式到达后原地填充不跳动）与下方次级原文；纯普通话识别结果仅单行显示原文。
 - `ui/settings_window.slint`：三标签桌面控制设置窗口（`模型设置` / `音频与 VAD` / `通用设置`）：
   - `模型设置` 页：顶部展示实时 Token 用量统计条（`本次 / 今日 / 本月` + 「清零统计」），下方包含三张卡片：
     - **阿里百炼配置**：统一 API Key 密文框与显示切换、「打开阿里云百炼官网」及 `?` 5 分钟申请教程弹窗；
-    - **自身语音转文字**：切换「阿里百炼 / 本地模型或中转站（待实现）」，百炼下提供 `qwen-audio-3.1-asr-flash-streaming` 与 `qwen-audio-3.1-asr-flash-message` 下拉选择及 `?` 对比卡片；
+    - **自身语音转文字**：切换「阿里百炼 / 本地模型或中转站（待实现）」，百炼下提供 ASR 模型（`qwen-audio-3.1-asr-flash-streaming` / `qwen-audio-3.1-asr-flash-message`）与出站文本翻译模型（`qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）下拉选择及 `?` 对比卡片；
     - **实时翻译他人语音**：切换「同传模式（`qwen3.8-livetranslate-flash-realtime`）」与「先转文字后翻译模式（`qwen-audio-3.1-asr-flash-streaming` + `qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）」，并附 `?` 模式区别说明弹窗。
   - `音频与 VAD` 页：麦克风设备枚举与刷新、Translate 音频捕获源（「进程环回(推荐)」自定义目标进程名 vs 「播放设备环回」）、本地 VAD 开关、灵敏度与尾音停顿时长（Hangover）滑块；
   - `通用设置` 页：包含三张卡片——**「窗口设置」**（窗口固定方式下拉框：`相对VRC世界固定`（默认）/ `相对头显画面固定`、世界固定下的「重新锚定到眼前」按钮、以及「重置语音转文字窗口」「重置翻译窗口」）、**「绑定设置」**（实时展示当前 SteamVR 4 项动作绑定、「打开SteamVR绑定页面」按钮与 `?` 摇杆单双击绑定教程弹窗）与 **「随 SteamVR 自动启动」** 开关（未连接 SteamVR 时显示「未连接」，连接后与 SteamVR 自启列表实时同步）；
@@ -51,5 +52,5 @@ Rust 侧不接触任何像素排版细节，只负责：
 
 为避免在日常调整 HUD 排版与联调语音识别时反复佩戴头显或依赖第三方 VR 模拟器，`crates/vrc-app/src/preview.rs` 内置纯 Win32 窗口 + CPU 透视软合成器（`DesktopCompositor`），无需新增外部依赖：
 
-- **完全复用核心管线**：直接渲染 `SpeakHudHost` / `TranslateHudHost` 的离屏预乘 `RGBA8` 缓冲，按真实 `WindowPose`（含 `pitch_deg`/`yaw_deg`/透明度）做双线性透视合成，并共用 `intersect_hud_quad`、`InteractionController`、`SpeakController`（真实本机麦克风 + 百炼语音识别）与 `config.json` 防抖落盘，同时拉起桌面控制窗方便实时调参。
+- **完全复用核心管线**：直接渲染 `SpeakHudHost` / `TranslateHudHost` 的离屏预乘 `RGBA8` 缓冲，按真实 `WindowPose`（含 `pitch_deg`/`yaw_deg`/透明度）做双线性透视合成，并在视口右下角叠加 `ChatboxPreviewHost` 模拟展示 VRChat Chatbox 实际收到的消息与打字状态；共用 `intersect_hud_quad`、`InteractionController`、`SpeakController`（真实本机麦克风 + 百炼语音识别/翻译）与 `config.json` 防抖落盘，同时拉起桌面控制窗方便实时调参。
 - **键鼠映射**：鼠标左键对应 VR `UiClick`（悬停与点击按钮，包括「自动发送」开关与发送/清空/关闭），右键拖动对应 VR `UiDrag`（四边单向调形、四角等比缩放、主体拖移），滚轮调节悬停窗口前后距离（`offset_z`）；快捷键 `1`/`2` 开关窗口、`Space` 追加示例多语种字幕、`O` 切换原文显示、`R` 重置位姿、`Esc` 退出。

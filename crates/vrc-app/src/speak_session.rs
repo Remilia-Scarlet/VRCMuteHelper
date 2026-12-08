@@ -13,8 +13,8 @@ use vrc_core::{
 };
 use vrc_render::{Model, ModelRc, SpeakHudHost, VecModel};
 use vrc_speech::{
-    pcm16_to_le_bytes, AudioUsageTracker, DashScopeParaformerProvider, SpeechToTextProvider,
-    SttAudioInput, SttEvent, SttProviderEvent, SttTokenUsage,
+    pcm16_to_le_bytes, AudioUsageTracker, DashScopeParaformerProvider, DashScopeTextTranslator,
+    SpeechToTextProvider, SttAudioInput, SttEvent, SttProviderEvent, SttTokenUsage,
 };
 
 /// Number of vertical bars displayed in the Speak HUD header waveform visualizer.
@@ -27,13 +27,216 @@ const MAX_RECONNECT_ATTEMPTS: u32 = 4;
 /// so a short follow-up utterance does not immediately wipe it out in VRChat's Chatbox.
 pub const CHATBOX_PREV_RETENTION: Duration = Duration::from_secs(10);
 
+/// Which target languages are enabled on the Speak HUD (`翻译：[ ]英语 [ ]日语 [ ]韩语`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpeakTranslateTargets {
+    pub en: bool,
+    pub ja: bool,
+    pub ko: bool,
+}
+
+impl SpeakTranslateTargets {
+    pub fn from_config(cfg: &SpeakProviderConfig) -> Self {
+        Self {
+            en: cfg.translate_en,
+            ja: cfg.translate_ja,
+            ko: cfg.translate_ko,
+        }
+    }
+
+    pub fn enabled_codes(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(3);
+        if self.en {
+            out.push("en");
+        }
+        if self.ja {
+            out.push("ja");
+        }
+        if self.ko {
+            out.push("ko");
+        }
+        out
+    }
+
+    pub fn any(&self) -> bool {
+        self.en || self.ja || self.ko
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+/// Canonical display order for translated lines (all placed above the original Chinese text).
+const TRANSLATION_LANG_ORDER: &[&str] = &["en", "ja", "ko"];
+
+/// Structured utterance with original text and language-tagged translations so consecutive
+/// utterances can be aggregated by language (`EN1\nEN2\nZH1\nZH2`) instead of interleaved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ChatboxUtterance {
+    orig: String,
+    translations: Vec<(&'static str, String)>,
+}
+
+impl ChatboxUtterance {
+    fn new(orig: &str, translations: &[(&'static str, String)]) -> Self {
+        let orig = orig.trim().to_string();
+        let mut normalized: Vec<(&'static str, String)> = Vec::new();
+        for (code, text) in translations {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((_, existing)) = normalized.iter_mut().find(|(c, _)| c == code) {
+                existing.push('\n');
+                existing.push_str(trimmed);
+            } else {
+                normalized.push((*code, trimmed.to_string()));
+            }
+        }
+        Self {
+            orig,
+            translations: normalized,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.orig.is_empty() && self.translations.is_empty()
+    }
+}
+
+/// Format one or more utterances aggregated by language, with translations placed ABOVE the
+/// original Chinese text:
+/// - single utterance: `en\nja\norig`
+/// - multiple utterances: `en_1\nen_2\nja_1\nja_2\norig_1\norig_2`
+fn format_grouped_utterances(utterances: &[ChatboxUtterance]) -> String {
+    let mut lang_codes: Vec<&'static str> = Vec::new();
+    for &code in TRANSLATION_LANG_ORDER {
+        if utterances.iter().any(|u| {
+            u.translations
+                .iter()
+                .any(|(c, t)| *c == code && !t.trim().is_empty())
+        }) {
+            lang_codes.push(code);
+        }
+    }
+    for u in utterances {
+        for (code, text) in &u.translations {
+            if !text.trim().is_empty() && !lang_codes.contains(code) {
+                lang_codes.push(*code);
+            }
+        }
+    }
+
+    let mut lines: Vec<&str> = Vec::new();
+    for code in lang_codes {
+        for u in utterances {
+            for (c, text) in &u.translations {
+                if *c == code {
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        lines.push(t);
+                    }
+                }
+            }
+        }
+    }
+    for u in utterances {
+        let orig = u.orig.trim();
+        if !orig.is_empty() {
+            lines.push(orig);
+        }
+    }
+    lines.join("\n")
+}
+
+/// Format a single utterance within `max_chars`, prioritizing dropping the Chinese original if
+/// `translations + "\n" + orig` exceeds `max_chars`.
+/// Returns both the rendered text and the fitted `ChatboxUtterance` to retain in history.
+fn fit_single_utterance(u: &ChatboxUtterance, max_chars: usize) -> (String, ChatboxUtterance) {
+    let full = format_grouped_utterances(std::slice::from_ref(u));
+    if full.chars().count() <= max_chars {
+        return (full, u.clone());
+    }
+
+    if !u.translations.is_empty() {
+        let trans_only_u = ChatboxUtterance {
+            orig: String::new(),
+            translations: u.translations.clone(),
+        };
+        let trans_only = format_grouped_utterances(std::slice::from_ref(&trans_only_u));
+        if trans_only.chars().count() <= max_chars {
+            return (trans_only, trans_only_u);
+        }
+        let truncated = truncate_chars(&trans_only, max_chars);
+        let mut ordered_codes: Vec<&'static str> = Vec::new();
+        for &code in TRANSLATION_LANG_ORDER {
+            if u.translations.iter().any(|(c, _)| *c == code) {
+                ordered_codes.push(code);
+            }
+        }
+        for (code, _) in &u.translations {
+            if !ordered_codes.contains(code) {
+                ordered_codes.push(*code);
+            }
+        }
+        let fitted_trans = if ordered_codes.len() == 1 {
+            let trimmed = truncated.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![(ordered_codes[0], trimmed.to_string())]
+            }
+        } else {
+            ordered_codes
+                .into_iter()
+                .zip(truncated.split('\n'))
+                .filter_map(|(code, line)| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some((code, trimmed.to_string()))
+                    }
+                })
+                .collect()
+        };
+        return (
+            truncated,
+            ChatboxUtterance {
+                orig: String::new(),
+                translations: fitted_trans,
+            },
+        );
+    }
+
+    let truncated = truncate_chars(u.orig.trim(), max_chars);
+    (
+        truncated.clone(),
+        ChatboxUtterance {
+            orig: truncated,
+            translations: Vec::new(),
+        },
+    )
+}
+
 /// Keeps the most recent sent utterance for `retention` so a quick follow-up utterance
-/// merges as `prev\ncurr` (when `<= max_chars`) instead of overwriting it in VRChat.
+/// merges grouped by language (`en_1\nen_2\norig_1\norig_2`, when `<= max_chars`) instead of
+/// overwriting it in VRChat.
+///
+/// When translations are enabled, length-limit fallback strictly follows:
+/// 1. `prev + curr` aggregated by language (if within retention & `<= max_chars`)
+/// 2. Drop previous sentence: `curr_translations\ncurr_orig` (if `<= max_chars`)
+/// 3. Drop Chinese original: `curr_translations` (truncated to `max_chars` if still over).
 #[derive(Debug, Clone)]
 pub struct ChatboxHistoryMerger {
     max_chars: usize,
     retention: Duration,
-    last_sent: Option<(String, Instant)>,
+    last_sent: Option<(ChatboxUtterance, Instant)>,
 }
 
 impl ChatboxHistoryMerger {
@@ -51,27 +254,40 @@ impl ChatboxHistoryMerger {
 
     /// Build the OSC chatbox payload for `curr` at `now`, merging with the previous single
     /// utterance (`prev\ncurr`) if within `retention` and `<= max_chars`; otherwise sends `curr` alone.
+    #[cfg(test)]
     pub fn compose_at(&mut self, curr: &str, now: Instant) -> Option<String> {
-        let trimmed = curr.trim();
-        if trimmed.is_empty() {
+        self.compose_with_translations_at(curr, &[], now)
+    }
+
+    /// Build the OSC chatbox payload for `(orig, translations)` at `now`, grouping consecutive
+    /// utterances by language (translations above `orig`) and applying the priority rule:
+    /// 1) keep previous + current aggregated by language if `<= max_chars`;
+    /// 2) else drop previous sentence;
+    /// 3) if still `> max_chars`, drop Chinese `orig` and keep translations only.
+    pub fn compose_with_translations_at(
+        &mut self,
+        orig: &str,
+        translations: &[(&'static str, String)],
+        now: Instant,
+    ) -> Option<String> {
+        let curr = ChatboxUtterance::new(orig, translations);
+        if curr.is_empty() {
             return None;
         }
-        let payload = if let Some((ref prev, sent_at)) = self.last_sent {
+
+        if let Some((ref prev, sent_at)) = self.last_sent {
             if now.saturating_duration_since(sent_at) <= self.retention {
-                let merged = format!("{prev}\n{trimmed}");
+                let merged = format_grouped_utterances(&[prev.clone(), curr.clone()]);
                 if merged.chars().count() <= self.max_chars {
-                    merged
-                } else {
-                    trimmed.to_string()
+                    self.last_sent = Some((curr, now));
+                    return Some(merged);
                 }
-            } else {
-                trimmed.to_string()
             }
-        } else {
-            trimmed.to_string()
-        };
-        self.last_sent = Some((trimmed.to_string(), now));
-        Some(payload)
+        }
+
+        let (single, fitted) = fit_single_utterance(&curr, self.max_chars);
+        self.last_sent = Some((fitted, now));
+        Some(single)
     }
 }
 
@@ -233,6 +449,7 @@ pub enum SpeakCommand {
     Clear,
     SendText(String),
     SetAutoSend(bool),
+    SetTranslateTargets(SpeakTranslateTargets),
     UpdateProviderConfig(SpeakProviderConfig),
     UpdateAudioConfig(AudioConfig),
     ResetUsage,
@@ -256,6 +473,8 @@ pub enum SpeakUiUpdate {
         generation: u64,
         text: String,
     },
+    ChatboxSent(String),
+    ChatboxTyping(bool),
     UsageUpdated(UsageSnapshot),
 }
 
@@ -268,6 +487,114 @@ struct ActiveSttSession {
     pcm_accum: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+struct PreviewUtterance {
+    id: u64,
+    orig: String,
+    translations: Vec<(&'static str, String)>,
+}
+
+impl PreviewUtterance {
+    fn ordered_translations(&self, targets: SpeakTranslateTargets) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for code in targets.enabled_codes() {
+            if let Some((_, text)) = self.translations.iter().find(|(c, _)| *c == code) {
+                let t = text.trim();
+                if !t.is_empty() {
+                    out.push((code, t.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    fn missing_codes(&self, targets: SpeakTranslateTargets) -> Vec<&'static str> {
+        targets
+            .enabled_codes()
+            .into_iter()
+            .filter(|code| !self.translations.iter().any(|(c, _)| c == code))
+            .collect()
+    }
+}
+
+/// Build the rendered text and aggregated `ChatboxUtterance` for committed manual-mode preview
+/// utterances (+ optional streaming partial) within `max_chars`, grouped by language
+/// (translations above Chinese) and dropping oldest sentences first, then Chinese if still over.
+fn compose_manual_preview_utterance(
+    utterances: &[PreviewUtterance],
+    active_partial: &str,
+    targets: SpeakTranslateTargets,
+    max_chars: usize,
+) -> (String, ChatboxUtterance) {
+    let active_trimmed = active_partial.trim();
+    if utterances.is_empty() {
+        let u = ChatboxUtterance::new(active_trimmed, &[]);
+        return (active_trimmed.to_string(), u);
+    }
+
+    let structured: Vec<ChatboxUtterance> = utterances
+        .iter()
+        .map(|u| ChatboxUtterance::new(&u.orig, &u.ordered_translations(targets)))
+        .collect();
+
+    for start in 0..structured.len() {
+        let mut group: Vec<ChatboxUtterance> = structured[start..].to_vec();
+        if !active_trimmed.is_empty() {
+            group.push(ChatboxUtterance::new(active_trimmed, &[]));
+        }
+        let joined = format_grouped_utterances(&group);
+        if joined.chars().count() <= max_chars {
+            let mut orig_lines: Vec<&str> = Vec::new();
+            let mut trans_merged: Vec<(&'static str, String)> = Vec::new();
+            for u in &group {
+                if !u.orig.is_empty() {
+                    orig_lines.push(&u.orig);
+                }
+                for (code, text) in &u.translations {
+                    if let Some((_, existing)) = trans_merged.iter_mut().find(|(c, _)| c == code) {
+                        existing.push('\n');
+                        existing.push_str(text);
+                    } else {
+                        trans_merged.push((*code, text.clone()));
+                    }
+                }
+            }
+            return (
+                joined,
+                ChatboxUtterance {
+                    orig: orig_lines.join("\n"),
+                    translations: trans_merged,
+                },
+            );
+        }
+    }
+
+    // Even the single latest utterance exceeds `max_chars` -> prioritize removing Chinese.
+    let last = structured.last().expect("non-empty utterances");
+    fit_single_utterance(last, max_chars)
+}
+
+/// Render committed manual-mode preview utterances (+ optional streaming partial) within `max_chars`,
+/// aggregated by language (translations above Chinese) and dropping oldest sentences first, then
+/// Chinese if still over.
+fn compose_manual_preview(
+    utterances: &[PreviewUtterance],
+    active_partial: &str,
+    targets: SpeakTranslateTargets,
+    max_chars: usize,
+) -> String {
+    compose_manual_preview_utterance(utterances, active_partial, targets, max_chars).0
+}
+
+struct SpeakTranslateOutcome {
+    generation: u64,
+    job_id: u64,
+    orig: String,
+    translations: Vec<(&'static str, String)>,
+    usage: Vec<(String, SttTokenUsage)>,
+    auto_send: bool,
+}
+
 /// Background event-driven coordinator owning the microphone handle, Bailian STT sessions,
 /// generation-stamped cancellation, idle sleep, reconnect backoff, and paced OSC sending.
 pub struct SpeakSessionManager {
@@ -275,6 +602,8 @@ pub struct SpeakSessionManager {
     speak_cfg: SpeakProviderConfig,
     max_chars: usize,
     auto_send: bool,
+    translate_targets: SpeakTranslateTargets,
+    translator: Option<DashScopeTextTranslator>,
     chatbox_merger: ChatboxHistoryMerger,
     provider: Arc<dyn SpeechToTextProvider>,
     usage: Arc<AudioUsageTracker>,
@@ -286,6 +615,7 @@ pub struct SpeakSessionManager {
 
     generation: u64,
     next_session_id: u64,
+    next_translate_job_id: u64,
     listening: bool,
     mic: Option<MicCaptureHandle>,
     audio_rx: Option<mpsc::Receiver<AudioEvent>>,
@@ -293,8 +623,12 @@ pub struct SpeakSessionManager {
     finishing_cancels: Vec<(u64, watch::Sender<bool>)>,
     stt_event_tx: mpsc::Sender<(u64, u64, SttProviderEvent)>,
     stt_event_rx: mpsc::Receiver<(u64, u64, SttProviderEvent)>,
+    translate_tx: mpsc::UnboundedSender<SpeakTranslateOutcome>,
+    translate_rx: mpsc::UnboundedReceiver<SpeakTranslateOutcome>,
+    translate_cancels: Vec<(u64, watch::Sender<bool>)>,
 
     transcript: SpeakTranscriptBuffer,
+    preview_utterances: Vec<PreviewUtterance>,
     speech_open: bool,
     limit_reached: bool,
     idle_sleep_deadline: Option<Instant>,
@@ -321,12 +655,17 @@ impl SpeakSessionManager {
         osc_tx: mpsc::UnboundedSender<OscTaskMsg>,
     ) -> Self {
         let (stt_event_tx, stt_event_rx) = mpsc::channel(64);
+        let (translate_tx, translate_rx) = mpsc::unbounded_channel();
         let clamped_max = max_chars.max(1);
+        let translate_targets = SpeakTranslateTargets::from_config(&speak_cfg);
+        let translator = DashScopeTextTranslator::from_speak_config(&speak_cfg).ok();
         Self {
             audio_cfg,
             speak_cfg,
             max_chars: clamped_max,
             auto_send,
+            translate_targets,
+            translator,
             chatbox_merger: ChatboxHistoryMerger::new(clamped_max, CHATBOX_PREV_RETENTION),
             provider,
             usage: Arc::new(AudioUsageTracker::default()),
@@ -337,6 +676,7 @@ impl SpeakSessionManager {
             osc_tx,
             generation: 0,
             next_session_id: 1,
+            next_translate_job_id: 1,
             listening: false,
             mic: None,
             audio_rx: None,
@@ -344,7 +684,11 @@ impl SpeakSessionManager {
             finishing_cancels: Vec::new(),
             stt_event_tx,
             stt_event_rx,
+            translate_tx,
+            translate_rx,
+            translate_cancels: Vec::new(),
             transcript: SpeakTranscriptBuffer::default(),
+            preview_utterances: Vec::new(),
             speech_open: false,
             limit_reached: false,
             idle_sleep_deadline: None,
@@ -387,6 +731,9 @@ impl SpeakSessionManager {
                             self.auto_send = enabled;
                             info!(auto_send = enabled, "Updated Speak auto-send mode");
                         }
+                        Some(SpeakCommand::SetTranslateTargets(targets)) => {
+                            self.handle_set_translate_targets(targets);
+                        }
                         Some(SpeakCommand::UpdateProviderConfig(new_cfg)) => {
                             self.handle_update_provider_config(new_cfg);
                         }
@@ -410,6 +757,11 @@ impl SpeakSessionManager {
                 maybe_stt = self.stt_event_rx.recv() => {
                     if let Some((ev_gen, ev_session_id, ev)) = maybe_stt {
                         self.handle_stt_event(ev_gen, ev_session_id, ev);
+                    }
+                }
+                maybe_tr = self.translate_rx.recv() => {
+                    if let Some(outcome) = maybe_tr {
+                        self.handle_translate_outcome(outcome);
                     }
                 }
                 maybe_audio = recv_audio => {
@@ -441,9 +793,19 @@ impl SpeakSessionManager {
     }
 
     fn emit_transcript(&self) {
+        let text = if self.preview_utterances.is_empty() {
+            self.transcript.full_text()
+        } else {
+            compose_manual_preview(
+                &self.preview_utterances,
+                &self.transcript.full_text(),
+                self.translate_targets,
+                self.max_chars,
+            )
+        };
         let _ = self.ui_tx.send(SpeakUiUpdate::Transcript {
             generation: self.generation,
-            text: self.transcript.full_text(),
+            text,
         });
     }
 
@@ -462,15 +824,16 @@ impl SpeakSessionManager {
     }
 
     fn record_token_usage_delta(&mut self, delta: SttTokenUsage) {
+        let model = self.speak_cfg.model.clone();
+        self.record_token_usage_for_model(delta, &model);
+    }
+
+    fn record_token_usage_for_model(&mut self, delta: SttTokenUsage, model: &str) {
         if delta.is_empty() {
             return;
         }
         if let Some(ref store) = self.usage_store {
-            match store.record_tokens(
-                delta.input_tokens,
-                delta.output_tokens,
-                &self.speak_cfg.model,
-            ) {
+            match store.record_tokens(delta.input_tokens, delta.output_tokens, model) {
                 Ok(snap) => {
                     if self.last_usage_emit.elapsed() >= Duration::from_millis(250) {
                         self.last_usage_emit = Instant::now();
@@ -502,6 +865,7 @@ impl SpeakSessionManager {
 
     fn set_typing(&self, typing: bool) {
         let _ = self.osc_tx.send(OscTaskMsg::Typing(typing));
+        let _ = self.ui_tx.send(SpeakUiUpdate::ChatboxTyping(typing));
     }
 
     fn advance_generation_and_hard_cancel(&mut self, clear_transcript: bool) {
@@ -527,6 +891,14 @@ impl SpeakSessionManager {
                 "Hard-cancelled finishing STT session"
             );
         }
+        for (jid, cancel_tx) in self.translate_cancels.drain(..) {
+            let _ = cancel_tx.send(true);
+            debug!(
+                job_id = jid,
+                new_gen = self.generation,
+                "Hard-cancelled in-flight Speak translation job"
+            );
+        }
 
         // Drain any stale audio frames already queued in the audio channel and reset VAD Pre-roll.
         if let Some(rx) = self.audio_rx.as_mut() {
@@ -546,12 +918,25 @@ impl SpeakSessionManager {
         if clear_transcript {
             self.limit_reached = false;
             self.transcript.clear();
+            self.preview_utterances.clear();
             self.emit_transcript();
         }
     }
 
     fn send_chatbox_utterance(&mut self, text: &str) {
-        if let Some(payload) = self.chatbox_merger.compose_at(text, Instant::now()) {
+        self.send_chatbox_utterance_with_translations(text, &[]);
+    }
+
+    fn send_chatbox_utterance_with_translations(
+        &mut self,
+        orig: &str,
+        translations: &[(&'static str, String)],
+    ) {
+        if let Some(payload) =
+            self.chatbox_merger
+                .compose_with_translations_at(orig, translations, Instant::now())
+        {
+            let _ = self.ui_tx.send(SpeakUiUpdate::ChatboxSent(payload.clone()));
             let _ = self.osc_tx.send(OscTaskMsg::SendText(payload));
         }
     }
@@ -569,6 +954,10 @@ impl SpeakSessionManager {
             .send(SpeakUiUpdate::GenerationAdvanced(self.generation));
         self.limit_reached = false;
         self.transcript.clear();
+        self.preview_utterances.clear();
+        for (_, cancel_tx) in self.translate_cancels.drain(..) {
+            let _ = cancel_tx.send(true);
+        }
         self.emit_transcript();
 
         self.fatal_error_latched = false;
@@ -623,6 +1012,62 @@ impl SpeakSessionManager {
     }
 
     fn handle_send_text(&mut self, text: String) {
+        if !self.preview_utterances.is_empty() {
+            let tail = self.transcript.full_text();
+            let tail_trimmed = tail.trim();
+            if !tail_trimmed.is_empty() {
+                let job_id = self.alloc_translate_job_id();
+                self.preview_utterances.push(PreviewUtterance {
+                    id: job_id,
+                    orig: tail_trimmed.to_string(),
+                    translations: Vec::new(),
+                });
+            }
+
+            let utterances = std::mem::take(&mut self.preview_utterances);
+            if utterances.len() == 1 {
+                let u = &utterances[0];
+                let trans = u.ordered_translations(self.translate_targets);
+                if self.translate_targets.any() && trans.is_empty() && self.translator.is_some() {
+                    let orig = u.orig.clone();
+                    let codes = self.translate_targets.enabled_codes();
+                    self.advance_generation_and_hard_cancel(true);
+                    let job_id = self.alloc_translate_job_id();
+                    self.spawn_translation_job(job_id, orig, codes, true);
+                    self.flush_usage_to_disk(false);
+                    return;
+                }
+                self.send_chatbox_utterance_with_translations(&u.orig, &trans);
+            } else {
+                let (_, aggregated) = compose_manual_preview_utterance(
+                    &utterances,
+                    "",
+                    self.translate_targets,
+                    self.max_chars,
+                );
+                self.send_chatbox_utterance_with_translations(
+                    &aggregated.orig,
+                    &aggregated.translations,
+                );
+            }
+            self.advance_generation_and_hard_cancel(true);
+            self.flush_usage_to_disk(false);
+            if self.listening && self.mic.is_some() {
+                self.emit_status("待命", 0, false);
+            }
+            return;
+        }
+
+        if self.translate_targets.any() && self.translator.is_some() && !text.trim().is_empty() {
+            let orig = text.trim().to_string();
+            let codes = self.translate_targets.enabled_codes();
+            self.advance_generation_and_hard_cancel(true);
+            let job_id = self.alloc_translate_job_id();
+            self.spawn_translation_job(job_id, orig, codes, true);
+            self.flush_usage_to_disk(false);
+            return;
+        }
+
         self.send_chatbox_utterance(&text);
         self.advance_generation_and_hard_cancel(true);
         self.flush_usage_to_disk(false);
@@ -631,8 +1076,56 @@ impl SpeakSessionManager {
         }
     }
 
+    fn handle_set_translate_targets(&mut self, targets: SpeakTranslateTargets) {
+        self.translate_targets = targets;
+        self.speak_cfg.translate_en = targets.en;
+        self.speak_cfg.translate_ja = targets.ja;
+        self.speak_cfg.translate_ko = targets.ko;
+        info!(
+            en = targets.en,
+            ja = targets.ja,
+            ko = targets.ko,
+            "Updated Speak HUD translation target languages"
+        );
+
+        if targets.any() && !self.auto_send {
+            // Promote any committed raw Chinese text into `preview_utterances` so it can be translated.
+            let committed = self.transcript.take_committed_text();
+            let trimmed = committed.trim();
+            if !trimmed.is_empty() {
+                let id = self.alloc_translate_job_id();
+                self.preview_utterances.push(PreviewUtterance {
+                    id,
+                    orig: trimmed.to_string(),
+                    translations: Vec::new(),
+                });
+            }
+
+            let pending_jobs: Vec<(u64, String, Vec<&'static str>)> = self
+                .preview_utterances
+                .iter()
+                .filter_map(|u| {
+                    let missing = u.missing_codes(targets);
+                    if missing.is_empty() {
+                        None
+                    } else {
+                        Some((u.id, u.orig.clone(), missing))
+                    }
+                })
+                .collect();
+
+            for (job_id, orig, missing) in pending_jobs {
+                self.spawn_translation_job(job_id, orig, missing, false);
+            }
+        }
+
+        self.emit_transcript();
+    }
+
     fn handle_update_provider_config(&mut self, new_cfg: SpeakProviderConfig) {
         self.speak_cfg = new_cfg.clone();
+        self.translate_targets = SpeakTranslateTargets::from_config(&self.speak_cfg);
+        self.translator = DashScopeTextTranslator::from_speak_config(&self.speak_cfg).ok();
         self.provider = Arc::new(DashScopeParaformerProvider::new(new_cfg));
         self.advance_generation_and_hard_cancel(false);
         if self.listening && self.mic.is_some() {
@@ -641,8 +1134,151 @@ impl SpeakSessionManager {
         info!(
             base_url = %self.speak_cfg.base_url,
             model = %self.speak_cfg.model,
+            translate_model = %self.speak_cfg.translate_model,
             "Hot-reloaded Speak provider configuration"
         );
+    }
+
+    fn alloc_translate_job_id(&mut self) -> u64 {
+        let id = self.next_translate_job_id;
+        self.next_translate_job_id = self.next_translate_job_id.saturating_add(1);
+        id
+    }
+
+    fn spawn_translation_job(
+        &mut self,
+        job_id: u64,
+        orig: String,
+        lang_codes: Vec<&'static str>,
+        auto_send: bool,
+    ) {
+        if lang_codes.is_empty() {
+            if auto_send {
+                let to_send = truncate_chars(&orig, self.max_chars);
+                self.send_chatbox_utterance(&to_send);
+            }
+            return;
+        }
+
+        let Some(translator) = self.translator.clone() else {
+            warn!("Speak translation enabled but translator is not configured (missing API key); falling back to original text");
+            if auto_send {
+                let to_send = truncate_chars(&orig, self.max_chars);
+                self.send_chatbox_utterance(&to_send);
+            }
+            return;
+        };
+
+        let gen = self.generation;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.translate_cancels.push((job_id, cancel_tx));
+
+        if !self.speech_open && !self.fatal_error_latched && !self.limit_reached {
+            self.emit_status("翻译中", 1, false);
+        }
+
+        let tx = self.translate_tx.clone();
+        let model_name = translator.model().to_string();
+
+        tokio::spawn(async move {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, code) in lang_codes.into_iter().enumerate() {
+                let tr = translator.clone();
+                let src = orig.clone();
+                let cancel = cancel_rx.clone();
+                join_set.spawn(async move {
+                    let res = tr
+                        .translate_streaming_to(code, &src, &[], cancel, |_| {})
+                        .await;
+                    (idx, code, res)
+                });
+            }
+
+            let mut results: Vec<(usize, &'static str, String)> = Vec::new();
+            let mut usage_list: Vec<(String, SttTokenUsage)> = Vec::new();
+
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((idx, code, Ok(res))) => {
+                        if !res.usage.is_empty() {
+                            usage_list.push((model_name.clone(), res.usage));
+                        }
+                        if !res.translated_text.trim().is_empty() {
+                            results.push((idx, code, res.translated_text));
+                        }
+                    }
+                    Ok((_, code, Err(vrc_speech::SpeechError::Cancelled))) => {
+                        debug!(job_id, code, "Speak translation cancelled");
+                    }
+                    Ok((_, code, Err(err))) => {
+                        warn!(job_id, code, %err, "Speak translation failed for target language");
+                    }
+                    Err(err) => {
+                        warn!(job_id, %err, "Speak translation task panicked/cancelled");
+                    }
+                }
+            }
+
+            results.sort_by_key(|(idx, _, _)| *idx);
+            let translations: Vec<(&'static str, String)> = results
+                .into_iter()
+                .map(|(_, code, text)| (code, text))
+                .collect();
+
+            let _ = tx.send(SpeakTranslateOutcome {
+                generation: gen,
+                job_id,
+                orig,
+                translations,
+                usage: usage_list,
+                auto_send,
+            });
+        });
+    }
+
+    fn handle_translate_outcome(&mut self, outcome: SpeakTranslateOutcome) {
+        self.translate_cancels
+            .retain(|(jid, _)| *jid != outcome.job_id);
+
+        for (model, usage) in outcome.usage {
+            self.record_token_usage_for_model(usage, &model);
+        }
+
+        if outcome.generation != self.generation {
+            debug!(
+                ev_gen = outcome.generation,
+                job_id = outcome.job_id,
+                current_gen = self.generation,
+                "Dropped stale Speak translation outcome from cancelled generation"
+            );
+            return;
+        }
+
+        if outcome.auto_send {
+            self.send_chatbox_utterance_with_translations(&outcome.orig, &outcome.translations);
+        } else if let Some(u) = self
+            .preview_utterances
+            .iter_mut()
+            .find(|u| u.id == outcome.job_id)
+        {
+            for (code, text) in outcome.translations {
+                if let Some((_, existing)) = u.translations.iter_mut().find(|(c, _)| *c == code) {
+                    *existing = text;
+                } else {
+                    u.translations.push((code, text));
+                }
+            }
+            self.emit_transcript();
+        }
+
+        if self.listening
+            && !self.speech_open
+            && !self.fatal_error_latched
+            && !self.limit_reached
+            && self.translate_cancels.is_empty()
+        {
+            self.emit_status("待命", 0, false);
+        }
     }
 
     fn handle_update_audio_config(&mut self, new_audio: AudioConfig) {
@@ -845,14 +1481,36 @@ impl SpeakSessionManager {
     fn auto_send_committed_if_nonempty(&mut self) {
         let ready = self.transcript.take_committed_text();
         let trimmed = ready.trim();
-        if !trimmed.is_empty() {
-            let to_send: String = if trimmed.chars().count() > self.max_chars {
-                trimmed.chars().take(self.max_chars).collect()
-            } else {
-                trimmed.to_string()
-            };
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.translate_targets.any() {
+            let job_id = self.alloc_translate_job_id();
+            let codes = self.translate_targets.enabled_codes();
+            self.spawn_translation_job(job_id, trimmed.to_string(), codes, true);
+        } else {
+            let to_send = truncate_chars(trimmed, self.max_chars);
             self.send_chatbox_utterance(&to_send);
         }
+    }
+
+    fn commit_manual_with_translation_if_enabled(&mut self) {
+        if !self.translate_targets.any() {
+            return;
+        }
+        let ready = self.transcript.take_committed_text();
+        let trimmed = ready.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let job_id = self.alloc_translate_job_id();
+        self.preview_utterances.push(PreviewUtterance {
+            id: job_id,
+            orig: trimmed.to_string(),
+            translations: Vec::new(),
+        });
+        let codes = self.translate_targets.enabled_codes();
+        self.spawn_translation_job(job_id, trimmed.to_string(), codes, false);
     }
 
     fn handle_stt_event(&mut self, ev_gen: u64, ev_session_id: u64, ev: SttProviderEvent) {
@@ -903,6 +1561,9 @@ impl SpeakSessionManager {
                 if self.auto_send && is_final {
                     self.auto_send_committed_if_nonempty();
                     self.emit_transcript();
+                } else if !self.auto_send && is_final && self.translate_targets.any() {
+                    self.commit_manual_with_translation_if_enabled();
+                    self.emit_transcript();
                 } else {
                     let full = self.transcript.full_text();
                     if full.chars().count() >= self.max_chars {
@@ -928,6 +1589,8 @@ impl SpeakSessionManager {
                 if self.transcript.commit_session_active(ev_session_id) {
                     if self.auto_send {
                         self.auto_send_committed_if_nonempty();
+                    } else if self.translate_targets.any() {
+                        self.commit_manual_with_translation_if_enabled();
                     }
                     self.emit_transcript();
                 }
@@ -979,6 +1642,8 @@ impl SpeakSessionManager {
                     if self.transcript.commit_session_active(ev_session_id) {
                         if self.auto_send {
                             self.auto_send_committed_if_nonempty();
+                        } else if self.translate_targets.any() {
+                            self.commit_manual_with_translation_if_enabled();
                         }
                         self.emit_transcript();
                     }
@@ -1040,6 +1705,8 @@ pub struct SpeakController {
     ui_generation: u64,
     listening_requested: bool,
     pending_usage: Option<UsageSnapshot>,
+    pending_chatbox_sent: Option<String>,
+    pending_chatbox_typing: Option<bool>,
 }
 
 impl SpeakController {
@@ -1088,6 +1755,8 @@ impl SpeakController {
             ui_generation: 0,
             listening_requested: false,
             pending_usage: None,
+            pending_chatbox_sent: None,
+            pending_chatbox_typing: None,
         })
     }
 
@@ -1099,6 +1768,18 @@ impl SpeakController {
     /// Take the latest live usage snapshot emitted since the last frame, if any.
     pub fn take_usage_update(&mut self) -> Option<UsageSnapshot> {
         self.pending_usage.take()
+    }
+
+    /// Take the latest OSC Chatbox message payload sent since the last frame (for `--preview` simulator).
+    #[cfg(windows)]
+    pub fn take_chatbox_sent(&mut self) -> Option<String> {
+        self.pending_chatbox_sent.take()
+    }
+
+    /// Take the latest OSC Chatbox typing indicator state since the last frame (for `--preview` simulator).
+    #[cfg(windows)]
+    pub fn take_chatbox_typing(&mut self) -> Option<bool> {
+        self.pending_chatbox_typing.take()
     }
 
     /// Bind the shared waveform `VecModel` to the Slint `SpeakHud` once after creation.
@@ -1186,6 +1867,14 @@ impl SpeakController {
                     let count = text.chars().count() as i32;
                     speak_hud.ui.set_preview_text(text.into());
                     speak_hud.ui.set_char_count(count);
+                    changed = true;
+                }
+                SpeakUiUpdate::ChatboxSent(text) => {
+                    self.pending_chatbox_sent = Some(text);
+                    changed = true;
+                }
+                SpeakUiUpdate::ChatboxTyping(typing) => {
+                    self.pending_chatbox_typing = Some(typing);
                     changed = true;
                 }
                 SpeakUiUpdate::UsageUpdated(snap) => {
@@ -1802,5 +2491,124 @@ mod tests {
         }
         assert_eq!(sent, vec!["收到".to_string()]);
         assert_eq!(mgr.transcript.full_text(), "");
+    }
+
+    #[test]
+    fn chatbox_merger_groups_by_language_and_prioritizes_dropping_prev_then_chinese() {
+        // Limit = 30 chars
+        let mut merger = ChatboxHistoryMerger::new(30, CHATBOX_PREV_RETENTION);
+        let t0 = Instant::now();
+
+        // 1) First sentence: translation ABOVE Chinese ("Hi!\n你好。" = 7 chars <= 30)
+        assert_eq!(
+            merger
+                .compose_with_translations_at("你好。", &[("en", "Hi!".to_string())], t0)
+                .as_deref(),
+            Some("Hi!\n你好。")
+        );
+
+        // 2) Second short sentence within 10s: aggregated by language (EN together, ZH together)
+        //    "Hi!\nGood morning!\n你好。\n早安！" = 25 chars <= 30
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            merger
+                .compose_with_translations_at("早安！", &[("en", "Good morning!".to_string())], t1)
+                .as_deref(),
+            Some("Hi!\nGood morning!\n你好。\n早安！")
+        );
+
+        // 3) Third sentence: prev + curr > 30, so DROP previous sentence first ("优先移除上一句话")
+        // curr = "Let's go play.\n我们一起去玩吧。" (14 + 1 + 8 = 23 <= 30)
+        let t2 = t1 + Duration::from_secs(2);
+        assert_eq!(
+            merger
+                .compose_with_translations_at(
+                    "我们一起去玩吧。",
+                    &[("en", "Let's go play.".to_string())],
+                    t2
+                )
+                .as_deref(),
+            Some("Let's go play.\n我们一起去玩吧。")
+        );
+
+        // 4) Fourth sentence: even single utterance (translation + Chinese) > 30,
+        //    so DROP Chinese ("如果还超过长度，优先移除中文") and keep translation only!
+        //    EN = "The weather is really nice!" (27 chars <= 30)
+        //    ZH = "今天天气真是太好了！" (10 chars; 27 + 1 + 10 = 38 > 30)
+        let t3 = t2 + Duration::from_secs(2);
+        assert_eq!(
+            merger
+                .compose_with_translations_at(
+                    "今天天气真是太好了！",
+                    &[("en", "The weather is really nice!".to_string())],
+                    t3
+                )
+                .as_deref(),
+            Some("The weather is really nice!")
+        );
+
+        // 5) Multiple languages (EN + JA) across two utterances: grouped EN -> JA -> ZH
+        let mut wide = ChatboxHistoryMerger::new(100, CHATBOX_PREV_RETENTION);
+        assert_eq!(
+            wide.compose_with_translations_at(
+                "晚上好。",
+                &[
+                    ("en", "Good evening.".to_string()),
+                    ("ja", "こんばんは。".to_string()),
+                ],
+                t0
+            )
+            .as_deref(),
+            Some("Good evening.\nこんばんは。\n晚上好。")
+        );
+        assert_eq!(
+            wide.compose_with_translations_at(
+                "吃饭了吗？",
+                &[
+                    ("en", "Have you eaten?".to_string()),
+                    ("ja", "ご飯食べた？".to_string()),
+                ],
+                t0 + Duration::from_secs(3)
+            )
+            .as_deref(),
+            Some("Good evening.\nHave you eaten?\nこんばんは。\nご飯食べた？\n晚上好。\n吃饭了吗？")
+        );
+    }
+
+    #[test]
+    fn manual_preview_groups_by_language_and_applies_drop_prev_then_drop_chinese_priority() {
+        let targets = SpeakTranslateTargets {
+            en: true,
+            ja: false,
+            ko: false,
+        };
+        let u1 = PreviewUtterance {
+            id: 1,
+            orig: "你好。".into(),
+            translations: vec![("en", "Hi!".into())],
+        };
+        let u2 = PreviewUtterance {
+            id: 2,
+            orig: "我们去拍照吧。".into(),
+            translations: vec![("en", "Let's take photos.".into())],
+        };
+
+        // Both fit in 40 chars -> grouped by language (EN together, ZH together)
+        assert_eq!(
+            compose_manual_preview(&[u1.clone(), u2.clone()], "", targets, 40),
+            "Hi!\nLet's take photos.\n你好。\n我们去拍照吧。"
+        );
+
+        // 28 chars: drops previous sentence u1 first, keeps u2 with EN + ZH (18 + 1 + 7 = 26 <= 28)
+        assert_eq!(
+            compose_manual_preview(&[u1.clone(), u2.clone()], "", targets, 28),
+            "Let's take photos.\n我们去拍照吧。"
+        );
+
+        // 20 chars: even u2 alone is 26 > 20, so drops Chinese and keeps EN (18 <= 20)
+        assert_eq!(
+            compose_manual_preview(&[u1, u2], "", targets, 20),
+            "Let's take photos."
+        );
     }
 }

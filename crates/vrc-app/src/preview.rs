@@ -13,7 +13,9 @@ use vrc_openvr::{
     classify_hit_zone, EdgeMask, Hand, HandInputState, HitZone, InputFrame, InteractionController,
     IntersectionHit,
 };
-use vrc_render::{Color, OffscreenSurface, SpeakHudHost, SubtitleItem, TranslateHudHost};
+use vrc_render::{
+    ChatboxPreviewHost, Color, OffscreenSurface, SpeakHudHost, SubtitleItem, TranslateHudHost,
+};
 
 #[cfg(windows)]
 use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
@@ -423,6 +425,51 @@ impl DesktopCompositor {
                 w_val += dw_dx;
                 u_val += du_dx;
                 v_val += dv_dx;
+            }
+        }
+    }
+
+    /// Alpha-blend a 2D screen-space Slint `OffscreenSurface` (premultiplied RGBA8) onto `frame_bgra`
+    /// at pixel offset `(dst_x, dst_y)`.
+    pub fn blit_screen_overlay(&mut self, surface: &OffscreenSurface, dst_x: i32, dst_y: i32) {
+        let tex_w = surface.width() as i32;
+        let tex_h = surface.height() as i32;
+        let rgba = surface.rgba_bytes();
+        if tex_w <= 0 || tex_h <= 0 || rgba.len() < (tex_w as usize) * (tex_h as usize) * 4 {
+            return;
+        }
+
+        let vp_w = self.width as i32;
+        let vp_h = self.height as i32;
+        let x_start = dst_x.max(0);
+        let y_start = dst_y.max(0);
+        let x_end = (dst_x + tex_w).min(vp_w);
+        let y_end = (dst_y + tex_h).min(vp_h);
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+
+        for py in y_start..y_end {
+            let sy = (py - dst_y) as usize;
+            let dst_row = (py as usize) * (self.width as usize) * 4;
+            let src_row = sy * (tex_w as usize) * 4;
+            for px in x_start..x_end {
+                let sx = (px - dst_x) as usize;
+                let si = src_row + sx * 4;
+                let sa = rgba[si + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let di = dst_row + (px as usize) * 4;
+                let sr = rgba[si] as f32;
+                let sg = rgba[si + 1] as f32;
+                let sb = rgba[si + 2] as f32;
+                let inv_a = 1.0 - (sa as f32 * (1.0 / 255.0));
+                self.frame_bgra[di] = (sb + self.frame_bgra[di] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+                self.frame_bgra[di + 1] =
+                    (sg + self.frame_bgra[di + 1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+                self.frame_bgra[di + 2] =
+                    (sr + self.frame_bgra[di + 2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -915,7 +962,12 @@ pub fn run_desktop_preview(
     let (init_w, init_h) = window.client_size();
     let mut compositor = DesktopCompositor::new(init_w, init_h);
 
-    // Ensure both HUD surfaces render their initial frame before first blit.
+    // Ensure both HUD surfaces and the bottom-right VRChat Chatbox simulator render their initial frame.
+    let mut chatbox_preview = ChatboxPreviewHost::new(420, 220)?;
+    chatbox_preview
+        .ui
+        .set_max_chars(config.borrow().osc.max_chars_per_message as i32);
+    let _ = chatbox_preview.surface.render_if_needed();
     let _ = speak_hud.surface.render_if_needed();
     let _ = translate_hud.surface.render_if_needed();
 
@@ -1132,6 +1184,17 @@ pub fn run_desktop_preview(
 
         speak_ctrl.set_listening(cur_speak, speak_hud);
         if speak_ctrl.poll_ui(speak_hud) {
+            scene_dirty = true;
+        }
+        if let Some(sent_text) = speak_ctrl.take_chatbox_sent() {
+            let count = sent_text.chars().count() as i32;
+            chatbox_preview.ui.set_message_text(sent_text.into());
+            chatbox_preview.ui.set_char_count(count);
+            chatbox_preview.ui.set_typing(false);
+            scene_dirty = true;
+        }
+        if let Some(typing) = speak_ctrl.take_chatbox_typing() {
+            chatbox_preview.ui.set_typing(typing);
             scene_dirty = true;
         }
         if let Some(snap) = speak_ctrl.take_usage_update() {
@@ -1367,6 +1430,9 @@ pub fn run_desktop_preview(
         if translate_hud.surface.render_if_needed().is_some() {
             scene_dirty = true;
         }
+        if chatbox_preview.surface.render_if_needed().is_some() {
+            scene_dirty = true;
+        }
 
         // Visibility may have just changed inside a Slint close-button callback
         let speak_now = *speak_visible.borrow();
@@ -1397,6 +1463,9 @@ pub fn run_desktop_preview(
                 )),
                 cursor_for_render,
             );
+            let cb_x = compositor.width() as i32 - chatbox_preview.surface.width() as i32 - 20;
+            let cb_y = compositor.height() as i32 - chatbox_preview.surface.height() as i32 - 20;
+            compositor.blit_screen_overlay(&chatbox_preview.surface, cb_x, cb_y);
             window.present_bgra(
                 compositor.width(),
                 compositor.height(),

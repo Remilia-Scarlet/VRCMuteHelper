@@ -6,12 +6,13 @@
 - **使用地址**：
   - `/chatbox/input`（参数 `string text, bool immediate`）：自动发送或手动点击 Speak 窗口「发送到 Chatbox」后以 `immediate = true` 直发上屏，跳过 VRChat 内置键盘（[VRChat 2022.2.2p3](https://docs.vrchat.com/docs/vrchat-202222p3)）。
   - `/chatbox/typing`（参数 `bool typing`）：可选开关，在 Speak 窗口打开且本地 VAD 检测到人声时置 `true`，停止说话、发送后或关闭窗口时置 `false`。
-- **自动发送与 10 秒两句防覆盖拼接（`ChatboxHistoryMerger`）**：
-  - Speak HUD 底栏提供「自动发送」勾选开关（默认勾选，`osc.auto_send = true`，切换时持久化写回 `config.json`）。开启后，每当一句识别完成（`sentence_end: true`）即自动发往 Chatbox 并清空预览框。
-  - 由于 VRChat `/chatbox/input` 没有消息队列，每次发送都会直接覆盖当前气泡（例如刚发完长句，接着一句「嗯。」就会瞬间冲掉上一句）；同时 VRChat 原生支持 `\n` 换行。因此**自动发送与手动点击发送共享同一套两句防覆盖规则**：
-    - 保留最近一次已发送句子 **10 秒**；
-    - 若新句发送时距上一句 ≤ 10 秒且 `prev + "\n" + curr` 总字数 ≤ **144 字符**，则合并为两行发出（最多保留两句，绝不堆叠三行）；
-    - 若超过 144 字符、超过 10 秒，或执行过清空/关闭重开，则仅发送当前新句。
+- **自动发送、多语种按语言聚合与 10 秒两句防覆盖（`ChatboxHistoryMerger`）**：
+  - Speak HUD 底栏提供「自动发送」勾选开关（默认勾选，`osc.auto_send = true`）以及 `翻译：英语 / 日语 / 韩语` 开关（持久化写回 `config.json`）。开启自动发送后，每当一句识别完成（并完成所选语种翻译）即自动发往 Chatbox 并清空预览框。
+  - 由于 VRChat `/chatbox/input` 没有消息队列，每次发送都会直接覆盖当前气泡（例如刚发完长句，接着一句「嗯。」就会瞬间冲掉上一句）；同时 VRChat 原生支持 `\n` 换行。因此**自动发送与手动点击发送共享同一套两句防覆盖与按语言聚合规则**：
+    - 保留最近一次已发送句子的语言结构 **10 秒**；
+    - 译文统一置于中文原文上方，多句合并时**按语言种类聚合**（`en → ja → ko → 中文原文`，例如 `EN1\nEN2\nZH1\nZH2`，同语种放一起而不是中英交错），最多保留两句；
+    - 超过 **144 字符** 时的降级优先级严格为：① 先丢弃上一句（仅发当前句的译文 + 中文）；② 若单句仍超 144 字符，则丢弃中文原文仅保留译文（仍超长时截断至 144 字符）；
+    - 若超过 10 秒，或执行过清空/关闭重开，则仅发送当前新句。
 - **字符上限、硬截断与发送限流**：
   - 单条 Chatbox 消息遵循 **144 字符** 上限（[vrchat-community/osc #138](https://github.com/vrchat-community/osc/issues/138)）。Speak 窗口顶栏实时显示 `字数 / 144`；预览内容一旦触及 144 字符，立即截断至 144 字、硬取消当前识别流并切换琥珀色 `字数已满` 状态，直到发送或清空后恢复识别。
   - 客户端内置最小发送间隔保护（默认 `1500ms`），防止高频发送触发 VRChat 限流丢包。
@@ -46,6 +47,11 @@
     "base_url": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
     "api_key": "",
     "model": "qwen-audio-3.1-asr-flash-streaming",
+    "translate_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "translate_model": "qwen-mt-flash",
+    "translate_en": false,
+    "translate_ja": false,
+    "translate_ko": false,
     "language_hints": ["zh", "en"],
     "semantic_punctuation_enabled": false,
     "max_sentence_silence_ms": 600,

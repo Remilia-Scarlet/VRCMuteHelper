@@ -40,7 +40,7 @@ VRCMuteHelper 运行于 Windows PCVR（SteamVR + VRChat 同机运行）环境，
 2. `vrc-openvr` 检测到上升沿 → 显示 Speak Overlay 并清空上次残留字幕 → `vrc-audio` 启动独立 OS 线程麦克风采集 + `earshot` 本地 VAD，20Hz 电平推送至顶栏 14 柱波形图。
 3. 本地 VAD 检测到人声（`SpeechStart`）才懒建立阿里云百炼 WebSocket，附带 300ms Pre-roll 音频帧并置 `/chatbox/typing = true`；识别文本实时更新 `SpeakHud` 并触发脏区离屏重绘。
 4. 说完停顿超过 Hangover（默认 800ms）触发 `SpeechEnd` → 立即冲刷尾字节并发送 `finish-task`，云端数百毫秒内返回带标点的 `sentence_end: true`（同时以 `session_id` 隔离，若此时立刻开口说下一句不串句、不误杀新连接）。
-5. **自动发送（默认开启）** 在收到 `sentence_end: true` 时（或用户手动射线点击「发送到 Chatbox」时）走同一套 `ChatboxHistoryMerger` 规则：距上一句 ≤ 10 秒且 `prev + "\n" + curr ≤ 144` 字则拼成两行发送防覆盖，否则单发新句，经 `vrc-core` 限流发往 `127.0.0.1:9000`；若预览字数触及 144 字上限，则立刻截断、硬取消识别并提示 `字数已满`。
+5. **自动发送（默认开启）** 在收到 `sentence_end: true` 时（或用户手动射线点击「发送到 Chatbox」时）：若勾选了 `翻译：英语 / 日语 / 韩语`，先并发调用文本翻译模型补齐各语种译文，再走同一套 `ChatboxHistoryMerger` 规则——距上一句 ≤ 10 秒且总字数 ≤ 144 字时**按语言种类聚合**（`en → ja → ko → 中文原文`，同语种两句放一起而非交错）；超长时优先丢弃上一句，单句仍超长则优先丢弃中文仅保留译文，经 `vrc-core` 限流发往 `127.0.0.1:9000`。若未启用翻译且手动预览字数触及 144 字上限，则立刻截断、硬取消识别并提示 `字数已满`。
 6. 点击「清空」「关闭」或再次按键 → 递增 `generation` 毫秒级硬取消所有活跃/收尾中的 STT 会话、重置 VAD 缓冲、落盘 Token 用量并关闭麦克风。
 
 ### Translate 通道（独立开关）

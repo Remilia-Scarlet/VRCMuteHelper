@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tracing::{debug, warn};
-use vrc_core::TranslateProviderConfig;
+use vrc_core::{SpeakProviderConfig, TranslateProviderConfig};
 
 use crate::{is_fatal_dashscope_error_code, SpeechError, SttTokenUsage};
 
@@ -202,14 +202,88 @@ impl DashScopeTextTranslator {
         })
     }
 
+    pub fn from_speak_config(cfg: &SpeakProviderConfig) -> Result<Self, SpeechError> {
+        let api_key = cfg.resolve_api_key().ok_or(SpeechError::MissingApiKey)?;
+        Self::new(
+            &cfg.translate_base_url,
+            api_key,
+            &cfg.translate_model,
+            "en",
+        )
+    }
+
+    pub fn new(
+        base_url: &str,
+        api_key: String,
+        model: &str,
+        target_language: &str,
+    ) -> Result<Self, SpeechError> {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(SpeechError::InvalidConfig(
+                "translate base_url is empty".to_string(),
+            ));
+        }
+        let endpoint = if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
+        };
+        let model = if model.trim().is_empty() {
+            "qwen-mt-flash".to_string()
+        } else {
+            model.trim().to_string()
+        };
+        let target_language = if target_language.trim().is_empty() {
+            "zh".to_string()
+        } else {
+            target_language.trim().to_string()
+        };
+        let client = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| SpeechError::InvalidConfig(format!("HTTP client build failed: {e}")))?;
+
+        Ok(Self {
+            client,
+            endpoint,
+            api_key,
+            model,
+            target_language,
+        })
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }
 
-    /// Translate `source_text` via SSE streaming, invoking `on_delta` with the accumulated text on
-    /// every incoming chunk so the HUD updates live in place.
+    /// Translate `source_text` into `self.target_language` via SSE streaming, invoking `on_delta`
+    /// with the accumulated text on every incoming chunk so the HUD updates live in place.
     pub async fn translate_streaming<F>(
         &self,
+        source_text: &str,
+        recent_context: &[String],
+        cancel: watch::Receiver<bool>,
+        on_delta: F,
+    ) -> Result<TextTranslateResult, SpeechError>
+    where
+        F: FnMut(&str),
+    {
+        self.translate_streaming_to(
+            &self.target_language,
+            source_text,
+            recent_context,
+            cancel,
+            on_delta,
+        )
+        .await
+    }
+
+    /// Translate `source_text` into an explicit `target_language` (`"en"`, `"ja"`, `"ko"`, `"zh"`, ...)
+    /// via SSE streaming, reusing this client's connection pool.
+    pub async fn translate_streaming_to<F>(
+        &self,
+        target_language: &str,
         source_text: &str,
         recent_context: &[String],
         mut cancel: watch::Receiver<bool>,
@@ -224,7 +298,7 @@ impl DashScopeTextTranslator {
 
         let body = build_translate_request_body(
             &self.model,
-            &self.target_language,
+            target_language,
             source_text,
             recent_context,
         );

@@ -265,6 +265,9 @@ export component SettingsWindow inherits Window {
     in-out property <string> speak-model: "";
     in-out property <bool> speak-model-dropdown-open: false;
     in-out property <bool> show-speak-model-help: false;
+    in-out property <string> speak-translate-model: "qwen-mt-flash";
+    in-out property <bool> speak-translate-model-dropdown-open: false;
+    in-out property <bool> show-speak-translate-model-help: false;
 
     in-out property <int> translate-mode: 0; // 0=同传模式, 1=先转文字后翻译模式
     in-out property <string> translate-model: "qwen3.8-livetranslate-flash-realtime";
@@ -611,6 +614,8 @@ export component SettingsWindow inherits Window {
                                         root.speak-backend = 1;
                                         root.speak-model-dropdown-open = false;
                                         root.show-speak-model-help = false;
+                                        root.speak-translate-model-dropdown-open = false;
+                                        root.show-speak-translate-model-help = false;
                                     }
                                 }
                             }
@@ -620,7 +625,7 @@ export component SettingsWindow inherits Window {
 
                                 HorizontalLayout {
                                     spacing: 10px;
-                                    Text { width: 92px; text: "Model"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                                    Text { width: 92px; text: "识别模型"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
 
                                     // ComboBox trigger for compatible DashScope /api-ws/v1/inference ASR models
                                     Rectangle {
@@ -811,6 +816,169 @@ export component SettingsWindow inherits Window {
                                             color: Theme.text-muted;
                                             font-size: 12px;
                                             wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Speak translation model selector (used when Speak HUD translation toggles are checked)
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { width: 92px; text: "翻译模型"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 34px;
+                                        border-radius: 7px;
+                                        background: #0d1320;
+                                        border-width: 1px;
+                                        border-color: root.speak-translate-model-dropdown-open || speak-mt-dd-touch.has-hover ? Theme.border-active : Theme.border-color;
+
+                                        speak-mt-dd-touch := TouchArea {
+                                            clicked => {
+                                                root.speak-translate-model-dropdown-open = !root.speak-translate-model-dropdown-open;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 6px;
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: root.speak-translate-model != "" ? root.speak-translate-model : "qwen-mt-flash";
+                                                color: Theme.text-primary;
+                                                font-size: 14px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            Text {
+                                                width: 14px;
+                                                text: root.speak-translate-model-dropdown-open ? "▲" : "▼";
+                                                color: Theme.text-secondary;
+                                                font-size: 11px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    ActionButton {
+                                        width: 66px;
+                                        height: 34px;
+                                        label: "?";
+                                        base-color: root.show-speak-translate-model-help ? Theme.accent-primary : Theme.accent-neutral;
+                                        hover-color: root.show-speak-translate-model-help ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                        label-color: root.show-speak-translate-model-help ? #09101a : Theme.text-primary;
+                                        clicked => {
+                                            root.show-speak-translate-model-help = !root.show-speak-translate-model-help;
+                                        }
+                                    }
+                                }
+
+                                if root.speak-translate-model-dropdown-open : Rectangle {
+                                    border-radius: 8px;
+                                    background: #0b101b;
+                                    border-width: 1px;
+                                    border-color: Theme.border-active;
+
+                                    VerticalLayout {
+                                        padding: 6px;
+                                        spacing: 4px;
+
+                                        Rectangle {
+                                            height: 36px; border-radius: 6px;
+                                            background: root.speak-translate-model == "qwen-mt-flash" ? #38bdf82e : (smt1.has-hover ? #1d2739 : transparent);
+                                            smt1 := TouchArea {
+                                                clicked => {
+                                                    root.speak-translate-model = "qwen-mt-flash";
+                                                    root.speak-translate-model-dropdown-open = false;
+                                                    root.status-banner = "已选择自身翻译模型 qwen-mt-flash（请点「保存并热生效」应用）";
+                                                    root.status-banner-level = 0;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                Text { text: "qwen-mt-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                Text { text: "推荐 · 翻译专用92语种 · ¥0.7/¥1.95"; color: Theme.status-ok; font-size: 12px; vertical-alignment: center; }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 36px; border-radius: 6px;
+                                            background: root.speak-translate-model == "qwen-mt-lite" ? #38bdf82e : (smt2.has-hover ? #1d2739 : transparent);
+                                            smt2 := TouchArea {
+                                                clicked => {
+                                                    root.speak-translate-model = "qwen-mt-lite";
+                                                    root.speak-translate-model-dropdown-open = false;
+                                                    root.status-banner = "已选择自身翻译模型 qwen-mt-lite（请点「保存并热生效」应用）";
+                                                    root.status-banner-level = 0;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                Text { text: "qwen-mt-lite"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                Text { text: "极速弹幕版 · 32语种 · ¥0.6/¥1.6"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 36px; border-radius: 6px;
+                                            background: root.speak-translate-model == "deepseek-v4.1-flash" ? #38bdf82e : (smt3.has-hover ? #1d2739 : transparent);
+                                            smt3 := TouchArea {
+                                                clicked => {
+                                                    root.speak-translate-model = "deepseek-v4.1-flash";
+                                                    root.speak-translate-model-dropdown-open = false;
+                                                    root.status-banner = "已选择自身翻译模型 deepseek-v4.1-flash（请点「保存并热生效」应用）";
+                                                    root.status-banner-level = 0;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                Text { text: "deepseek-v4.1-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                Text { text: "口语/二次元梗意译强 · ¥2/¥8(闲半价)"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 36px; border-radius: 6px;
+                                            background: root.speak-translate-model == "qwen3.8-flash" ? #38bdf82e : (smt4.has-hover ? #1d2739 : transparent);
+                                            smt4 := TouchArea {
+                                                clicked => {
+                                                    root.speak-translate-model = "qwen3.8-flash";
+                                                    root.speak-translate-model-dropdown-open = false;
+                                                    root.status-banner = "已选择自身翻译模型 qwen3.8-flash（请点「保存并热生效」应用）";
+                                                    root.status-banner-level = 0;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                Text { text: "qwen3.8-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                Text { text: "高速通用意译 · ¥0.8/¥2.7"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.show-speak-translate-model-help : Rectangle {
+                                    border-radius: 8px;
+                                    background: #131c2e;
+                                    border-width: 1px;
+                                    border-color: #38bdf855;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 5px;
+                                        Text { text: "自身发言翻译模型对比（在发言面板勾选英/日/韩语时启用）："; color: Theme.accent-primary; font-size: 13px; font-weight: 600; wrap: word-wrap; }
+                                        Text {
+                                            text: "• qwen-mt-flash（默认推荐）：翻译专用模型，92 语种、速度快且稳，输入 ¥0.7 / 输出 ¥1.95 百万 tok。\n• qwen-mt-lite：极速轻量化版本，32 语种，价格更低（¥0.6 / ¥1.6）。\n• deepseek-v4.1-flash：通用大模型意译，更懂口语/网络梗/二次元用语（¥2 / ¥8，22:00-08:00 闲时半价）。\n• qwen3.8-flash：通义高速通用模型，带上下文意译均衡（¥0.8 / ¥2.7）。";
+                                            color: Theme.text-secondary; font-size: 12px; wrap: word-wrap;
                                         }
                                     }
                                 }
