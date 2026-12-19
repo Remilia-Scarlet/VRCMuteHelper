@@ -5116,11 +5116,15 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vrc-app"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures-util",
  "glam",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "vrc-audio",
@@ -5133,7 +5137,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-audio"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "cpal",
  "earshot",
@@ -5148,7 +5152,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-core"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "directories",
@@ -5162,7 +5166,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-openvr"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "glam",
  "libloading",
@@ -5175,7 +5179,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-render"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "slint",
  "slint-build",
@@ -5185,7 +5189,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-speech"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

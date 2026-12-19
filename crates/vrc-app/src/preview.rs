@@ -994,6 +994,7 @@ pub fn run_desktop_preview(
         if desktop_settings.is_closed() {
             break;
         }
+        let mut quit_for_update = false;
         let settings_actions = desktop_settings.tick(false);
         for act in settings_actions {
             match act {
@@ -1158,7 +1159,15 @@ pub fn run_desktop_preview(
                     );
                 }
                 SettingsAction::CloseVrOverlay => {}
+                SettingsAction::QuitForUpdate => {
+                    info!("Exiting preview mode to apply downloaded update");
+                    quit_for_update = true;
+                    break;
+                }
             }
+        }
+        if quit_for_update {
+            break;
         }
 
         if *settings_btn_clicked.borrow() {

@@ -10,22 +10,11 @@ Push-Location $RepoRoot
 $prevRustFlags = $env:RUSTFLAGS
 $prevEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
-    # Resolve version from git tag/describe (fallback to Cargo.toml)
-    $version = $null
-    try {
-        $gitVer = (git describe --tags --always 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitVer)) {
-            $version = $gitVer -replace '^v', ''
-        }
-    } catch {
-        $version = $null
-    }
-    if ([string]::IsNullOrWhiteSpace($version)) {
-        $cargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-        $version = "0.1.0"
-        if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-            $version = $Matches[1]
-        }
+    # Resolve version from workspace Cargo.toml
+    $cargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
+    $version = "0.1.0"
+    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $version = $Matches[1]
     }
     Write-Host "==> Target version: v$version" -ForegroundColor Cyan
 

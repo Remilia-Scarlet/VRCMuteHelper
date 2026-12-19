@@ -251,6 +251,17 @@ export component SettingsWindow inherits Window {
     in-out property <int> status-banner-level: 0; // 0=neutral, 1=ok, 3=err
     in-out property <int> active-tab: 0; // 0=models, 1=audio-vad, 2=vr-mode, 3=desktop-mode
 
+    // Auto-update badge & download progress dialog
+    in property <bool> update-available: false;
+    in property <bool> update-ready: false;
+    in property <bool> update-failed: false;
+    in property <string> update-badge-text: "有新版本";
+    in property <string> update-current-version: "";
+    in property <string> update-latest-version: "";
+    in property <float> update-progress: 0.0;
+    in property <string> update-status-text: "";
+    in-out property <bool> show-update-dialog: false;
+
     // Live speech token usage & exact CNY cost stats bar
     in property <string> usage-session-text: "0 tok (¥0.000)";
     in property <string> usage-today-text: "0 tok (¥0.000)";
@@ -344,6 +355,10 @@ export component SettingsWindow inherits Window {
     callback reset-desktop-window(int);
     callback close-vr-overlay;
     callback drag-surface-pressed;
+    callback update-badge-clicked;
+    callback retry-update-download;
+    callback open-releases-page;
+    callback apply-update-now;
 
     // Lowest z-order hit target: fires only when pressing non-interactive empty areas (used to drag VR Settings panel).
     bg-drag-touch := TouchArea {
@@ -381,11 +396,55 @@ export component SettingsWindow inherits Window {
                     alignment: center;
                     spacing: 4px;
 
-                    Text {
-                        text: "VRCMuteHelper 控制台";
-                        color: Theme.text-primary;
-                        font-size: 20px;
-                        font-weight: 700;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+
+                        Text {
+                            text: "VRCMuteHelper 控制台";
+                            color: Theme.text-primary;
+                            font-size: 20px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        if root.update-available : Rectangle {
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: root.update-ready
+                                ? (upd-touch.has-hover ? #1f4d35 : #163b28)
+                                : (upd-touch.has-hover ? #522634 : #3d1c27);
+                            border-width: 1px;
+                            border-color: root.update-ready ? Theme.status-ok : Theme.accent-danger;
+
+                            upd-touch := TouchArea {
+                                clicked => { root.update-badge-clicked(); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 5px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 3px;
+                                    background: root.update-ready ? Theme.status-ok : Theme.accent-danger;
+                                }
+
+                                Text {
+                                    text: root.update-badge-text;
+                                    color: root.update-ready ? #86efac : #fda4af;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
                     }
 
                     Text {
@@ -3030,6 +3089,153 @@ export component SettingsWindow inherits Window {
                         clicked => {
                             root.show-binding-help-dialog = false;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Modal dialog: Auto-update download progress / retry
+    if root.show-update-dialog : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #060910cc;
+
+        TouchArea {
+            clicked => { root.show-update-dialog = false; }
+        }
+
+        Rectangle {
+            width: Math.min(parent.width - 64px, 480px);
+            height: 256px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: #141b29;
+            border-width: 1.5px;
+            border-color: root.update-failed ? Theme.accent-danger : Theme.border-active;
+            clip: true;
+
+            TouchArea {}
+
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "发现新版本 v" + root.update-latest-version;
+                        color: Theme.text-primary;
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "当前 v" + root.update-current-version;
+                        color: Theme.text-muted;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 10px;
+                    background: #0d1320;
+                    border-width: 1px;
+                    border-color: Theme.border-color;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: root.update-status-text;
+                            color: root.update-failed ? #fda4af : (root.update-ready ? #86efac : Theme.text-primary);
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        // Download progress bar
+                        Rectangle {
+                            height: 10px;
+                            border-radius: 5px;
+                            background: #253044;
+                            clip: true;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * Math.max(0.0, Math.min(1.0, root.update-progress));
+                                height: parent.height;
+                                border-radius: 5px;
+                                background: root.update-failed
+                                    ? Theme.accent-danger
+                                    : (root.update-ready ? Theme.status-ok : Theme.accent-primary);
+                            }
+                        }
+
+                        Text {
+                            text: root.update-failed
+                                ? "可点击「重试下载」，或前往 GitHub 发布页手动下载更新包。"
+                                : (root.update-ready
+                                    ? "下载已完成，点击「立即覆盖更新」将自动覆盖当前程序并重启。"
+                                    : "下载完成后将自动覆盖当前程序并重启；点击「后台下载」可先收起此窗口。");
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    if root.update-failed : ActionButton {
+                        width: 126px;
+                        height: 34px;
+                        label: "打开发布页";
+                        base-color: #1c324a;
+                        hover-color: #254466;
+                        label-color: #7dd3fc;
+                        clicked => { root.open-releases-page(); }
+                    }
+
+                    if root.update-failed : ActionButton {
+                        width: 96px;
+                        height: 34px;
+                        label: "重试下载";
+                        base-color: Theme.accent-primary;
+                        hover-color: Theme.accent-primary-hover;
+                        label-color: #09101a;
+                        clicked => { root.retry-update-download(); }
+                    }
+
+                    if root.update-ready && !root.update-failed : ActionButton {
+                        width: 124px;
+                        height: 34px;
+                        label: "立即覆盖更新";
+                        base-color: Theme.status-ok;
+                        hover-color: #34d399;
+                        label-color: #09101a;
+                        clicked => { root.apply-update-now(); }
+                    }
+
+                    ActionButton {
+                        width: 96px;
+                        height: 34px;
+                        label: root.update-failed || root.update-ready ? "关闭" : "后台下载";
+                        clicked => { root.show-update-dialog = false; }
                     }
                 }
             }

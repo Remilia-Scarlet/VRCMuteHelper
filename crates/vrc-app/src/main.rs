@@ -7,6 +7,7 @@ mod preview;
 mod settings_desktop;
 mod speak_session;
 mod translate_session;
+mod updater;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -765,7 +766,8 @@ fn main() -> Result<()> {
             let mut speak_resize_hl = false;
             let mut translate_resize_hl = false;
 
-            while !desktop_settings.is_closed() {
+            let mut quit_for_update = false;
+            while !desktop_settings.is_closed() && !quit_for_update {
                 let actions = desktop_settings.tick(true);
                 for act in actions {
                     match act {
@@ -963,7 +965,15 @@ fn main() -> Result<()> {
                             );
                         }
                         SettingsAction::CloseVrOverlay => {}
+                        SettingsAction::QuitForUpdate => {
+                            info!("Exiting desktop mode to apply downloaded update");
+                            quit_for_update = true;
+                            break;
+                        }
                     }
+                }
+                if quit_for_update {
+                    break;
                 }
 
                 if *settings_btn_clicked.borrow() {
@@ -1202,6 +1212,7 @@ fn main() -> Result<()> {
                 info!("Desktop settings window closed, shutting down cleanly");
                 break;
             }
+            let mut quit_for_update = false;
             let actions = desktop_settings.tick(true);
             for act in actions {
                 match act {
@@ -1501,7 +1512,15 @@ fn main() -> Result<()> {
                         settings_vr_visible = false;
                         info!("Closed in-VR Settings overlay via Close button");
                     }
+                    SettingsAction::QuitForUpdate => {
+                        info!("Exiting VR mode to apply downloaded update");
+                        quit_for_update = true;
+                        break;
+                    }
                 }
+            }
+            if quit_for_update {
+                break;
             }
         }
 

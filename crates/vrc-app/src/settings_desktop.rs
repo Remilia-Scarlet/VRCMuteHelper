@@ -16,6 +16,8 @@ use vrc_render::{
     SharedString, VecModel,
 };
 
+use crate::updater::{UpdateController, UpdateSnapshot, UpdateStage, CURRENT_VERSION};
+
 const DEFAULT_SETTINGS_W: u32 = 840;
 const DEFAULT_SETTINGS_H: u32 = 720;
 const BAILIAN_API_KEY_URL: &str = "https://bailian.console.aliyun.com/cn-beijing/?tab=app#/api-key";
@@ -45,6 +47,7 @@ pub enum SettingsAction {
     DesktopAlwaysOnTopChanged(bool),
     ResetDesktopWindow(HudKind),
     CloseVrOverlay,
+    QuitForUpdate,
 }
 
 #[cfg(windows)]
@@ -66,13 +69,14 @@ mod win32_settings {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetWindowLongPtrW, IsIconic, LoadCursorW, PeekMessageW, RegisterClassExW,
-        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
-        CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SW_RESTORE, SW_SHOW,
-        WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
-        WS_VISIBLE,
+        GetClientRect, GetSystemMetrics, GetWindowLongPtrW, IsIconic, LoadCursorW, LoadImageW,
+        PeekMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+        TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, IDC_ARROW,
+        IMAGE_ICON, LR_SHARED, MSG, PM_REMOVE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+        SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -310,11 +314,35 @@ mod win32_settings {
                 let class_name = to_wide("VRCMuteHelperDesktopSettingsClass");
                 let title_w = to_wide(title);
 
+                let icon_res = PCWSTR(1usize as *const u16);
+                let hicon_big = LoadImageW(
+                    Some(hinstance),
+                    icon_res,
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXICON),
+                    GetSystemMetrics(SM_CYICON),
+                    LR_SHARED,
+                )
+                .map(|h| HICON(h.0))
+                .unwrap_or_default();
+                let hicon_small = LoadImageW(
+                    Some(hinstance),
+                    icon_res,
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXSMICON),
+                    GetSystemMetrics(SM_CYSMICON),
+                    LR_SHARED,
+                )
+                .map(|h| HICON(h.0))
+                .unwrap_or(hicon_big);
+
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     style: CS_HREDRAW | CS_VREDRAW,
                     lpfnWndProc: Some(wnd_proc),
                     hInstance: hinstance,
+                    hIcon: hicon_big,
+                    hIconSm: hicon_small,
                     hCursor: LoadCursorW(None, IDC_ARROW)?,
                     lpszClassName: PCWSTR(class_name.as_ptr()),
                     ..Default::default()
@@ -769,6 +797,17 @@ fn populate_usage_ui(
     );
 }
 
+fn apply_update_snapshot_to_ui(ui: &SettingsWindow, snap: &UpdateSnapshot) {
+    ui.set_update_available(snap.has_new_version());
+    ui.set_update_ready(snap.stage == UpdateStage::Ready);
+    ui.set_update_failed(snap.stage == UpdateStage::Failed);
+    ui.set_update_current_version(snap.current_version.as_str().into());
+    ui.set_update_latest_version(snap.latest_version.as_deref().unwrap_or("").into());
+    ui.set_update_progress(snap.progress_ratio());
+    ui.set_update_status_text(snap.progress_text().into());
+    ui.set_update_badge_text("有新版本".into());
+}
+
 /// Non-VR desktop control window hosting `SettingsWindow` on the same Slint software renderer.
 #[cfg(windows)]
 pub struct DesktopSettingsHost {
@@ -781,6 +820,9 @@ pub struct DesktopSettingsHost {
     recording_slot: Rc<RefCell<Option<i32>>>,
     drag_surface_pressed: Rc<Cell<bool>>,
     vr_frame_dirty: bool,
+    updater: Rc<UpdateController>,
+    auto_apply_when_ready: Rc<Cell<bool>>,
+    last_update_ui: (UpdateStage, u64, Option<u64>),
 }
 
 #[cfg(windows)]
@@ -791,10 +833,11 @@ impl DesktopSettingsHost {
         speak_visible: Rc<RefCell<bool>>,
         translate_visible: Rc<RefCell<bool>>,
     ) -> Result<Self> {
+        let window_title = format!("VRCMuteHelper 控制台 v{}", CURRENT_VERSION);
         let window = win32_settings::NativeSettingsWindow::create(
             DEFAULT_SETTINGS_W,
             DEFAULT_SETTINGS_H,
-            "VRCMuteHelper 控制台",
+            &window_title,
         )?;
         let (init_w, init_h) = window.client_size();
         let host = SettingsWindowHost::new(init_w, init_h)?;
@@ -1298,6 +1341,101 @@ impl DesktopSettingsHost {
             });
         }
 
+        // Background GitHub Releases auto-updater
+        let updater = Rc::new(UpdateController::start());
+        let auto_apply_when_ready = Rc::new(Cell::new(false));
+        host.ui.set_update_current_version(CURRENT_VERSION.into());
+
+        // Callback: Header "有新版本" badge clicked
+        {
+            let ui_weak = host.ui.as_weak();
+            let upd = Rc::clone(&updater);
+            let acts = Rc::clone(&actions);
+            let auto_apply = Rc::clone(&auto_apply_when_ready);
+            host.ui.on_update_badge_clicked(move || {
+                let Some(ui) = ui_weak.upgrade() else {
+                    return;
+                };
+                let snap = upd.snapshot();
+                apply_update_snapshot_to_ui(&ui, &snap);
+                if snap.stage == UpdateStage::Ready {
+                    match upd.apply_prepared_update() {
+                        Ok(()) => {
+                            ui.set_status_banner("新版本已就绪，正在覆盖当前程序并重启...".into());
+                            ui.set_status_banner_level(1);
+                            acts.borrow_mut().push(SettingsAction::QuitForUpdate);
+                        }
+                        Err(err) => {
+                            warn!(%err, "Failed to apply prepared update");
+                            ui.set_status_banner(format!("应用更新失败: {err}").into());
+                            ui.set_status_banner_level(3);
+                            ui.set_show_update_dialog(true);
+                        }
+                    }
+                } else {
+                    if matches!(snap.stage, UpdateStage::Downloading | UpdateStage::Extracting) {
+                        auto_apply.set(true);
+                    } else {
+                        auto_apply.set(false);
+                    }
+                    ui.set_show_update_dialog(true);
+                }
+            });
+        }
+
+        // Callback: "立即覆盖更新" button inside update dialog
+        {
+            let ui_weak = host.ui.as_weak();
+            let upd = Rc::clone(&updater);
+            let acts = Rc::clone(&actions);
+            host.ui.on_apply_update_now(move || {
+                let Some(ui) = ui_weak.upgrade() else {
+                    return;
+                };
+                match upd.apply_prepared_update() {
+                    Ok(()) => {
+                        ui.set_status_banner("正在覆盖当前程序并重启...".into());
+                        ui.set_status_banner_level(1);
+                        acts.borrow_mut().push(SettingsAction::QuitForUpdate);
+                    }
+                    Err(err) => {
+                        warn!(%err, "Failed to apply prepared update from dialog");
+                        ui.set_status_banner(format!("应用更新失败: {err}").into());
+                        ui.set_status_banner_level(3);
+                    }
+                }
+            });
+        }
+
+        // Callback: Retry download button inside update dialog
+        {
+            let upd = Rc::clone(&updater);
+            let auto_apply = Rc::clone(&auto_apply_when_ready);
+            host.ui.on_retry_update_download(move || {
+                auto_apply.set(true);
+                upd.retry_download();
+            });
+        }
+
+        // Callback: Open GitHub Releases page in default browser
+        {
+            let ui_weak = host.ui.as_weak();
+            let upd = Rc::clone(&updater);
+            host.ui.on_open_releases_page(move || {
+                let url = upd.snapshot().release_url;
+                if let Err(err) = std::process::Command::new("rundll32.exe")
+                    .args(["url.dll,FileProtocolHandler", &url])
+                    .spawn()
+                {
+                    warn!(%err, url = %url, "Failed to open GitHub Releases page");
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_status_banner(format!("无法打开浏览器: {err}").into());
+                        ui.set_status_banner_level(3);
+                    }
+                }
+            });
+        }
+
         // Initial render and present immediately so the desktop window appears crisp on startup.
         let mut me = Self {
             window,
@@ -1309,6 +1447,9 @@ impl DesktopSettingsHost {
             recording_slot,
             drag_surface_pressed,
             vr_frame_dirty: true,
+            updater,
+            auto_apply_when_ready,
+            last_update_ui: (UpdateStage::Idle, 0, None),
         };
         let (w, h) = (me.host.surface.width(), me.host.surface.height());
         if let Some(rgba) = me.host.surface.render_if_needed() {
@@ -1417,12 +1558,43 @@ impl DesktopSettingsHost {
         populate_desktop_ui(&self.host.ui, cfg, speak_visible, translate_visible);
     }
 
+    fn sync_update_ui(&mut self) {
+        if !self.host.ui.get_show_update_dialog() {
+            self.auto_apply_when_ready.set(false);
+        }
+
+        let snap = self.updater.snapshot();
+        let key = (snap.stage, snap.downloaded_bytes, snap.total_bytes);
+        if key != self.last_update_ui {
+            self.last_update_ui = key;
+            apply_update_snapshot_to_ui(&self.host.ui, &snap);
+        }
+
+        if snap.stage == UpdateStage::Ready
+            && self.auto_apply_when_ready.get()
+            && self.host.ui.get_show_update_dialog()
+        {
+            self.auto_apply_when_ready.set(false);
+            match self.updater.apply_prepared_update() {
+                Ok(()) => {
+                    self.set_banner("新版本下载完成，正在覆盖当前程序并重启...", 1);
+                    self.actions.borrow_mut().push(SettingsAction::QuitForUpdate);
+                }
+                Err(err) => {
+                    warn!(%err, "Failed to auto-apply update after download completed");
+                    self.set_banner(format!("应用更新失败: {err}"), 3);
+                }
+            }
+        }
+    }
+
     /// Pump Win32 messages (optional when another window on the same thread already pumped),
     /// inject desktop mouse/keyboard events into Slint, redraw if dirty, and drain pending actions.
     pub fn tick(&mut self, pump_os_messages: bool) -> Vec<SettingsAction> {
         if self.window.is_closed() {
             return Vec::new();
         }
+        self.sync_update_ui();
         self.window
             .set_recording_hotkey(self.recording_slot.borrow().is_some());
         if pump_os_messages {
