@@ -805,6 +805,7 @@ fn apply_update_snapshot_to_ui(ui: &SettingsWindow, snap: &UpdateSnapshot) {
     ui.set_update_latest_version(snap.latest_version.as_deref().unwrap_or("").into());
     ui.set_update_progress(snap.progress_ratio());
     ui.set_update_status_text(snap.progress_text().into());
+    ui.set_update_release_notes(snap.release_notes.as_str().into());
     ui.set_update_badge_text("有新版本".into());
 }
 
@@ -821,7 +822,6 @@ pub struct DesktopSettingsHost {
     drag_surface_pressed: Rc<Cell<bool>>,
     vr_frame_dirty: bool,
     updater: Rc<UpdateController>,
-    auto_apply_when_ready: Rc<Cell<bool>>,
     last_update_ui: (UpdateStage, u64, Option<u64>),
 }
 
@@ -1343,47 +1343,23 @@ impl DesktopSettingsHost {
 
         // Background GitHub Releases auto-updater
         let updater = Rc::new(UpdateController::start());
-        let auto_apply_when_ready = Rc::new(Cell::new(false));
         host.ui.set_update_current_version(CURRENT_VERSION.into());
 
-        // Callback: Header "有新版本" badge clicked
+        // Callback: Header "有新版本" badge clicked -> always open info/progress dialog first
         {
             let ui_weak = host.ui.as_weak();
             let upd = Rc::clone(&updater);
-            let acts = Rc::clone(&actions);
-            let auto_apply = Rc::clone(&auto_apply_when_ready);
             host.ui.on_update_badge_clicked(move || {
                 let Some(ui) = ui_weak.upgrade() else {
                     return;
                 };
                 let snap = upd.snapshot();
                 apply_update_snapshot_to_ui(&ui, &snap);
-                if snap.stage == UpdateStage::Ready {
-                    match upd.apply_prepared_update() {
-                        Ok(()) => {
-                            ui.set_status_banner("新版本已就绪，正在覆盖当前程序并重启...".into());
-                            ui.set_status_banner_level(1);
-                            acts.borrow_mut().push(SettingsAction::QuitForUpdate);
-                        }
-                        Err(err) => {
-                            warn!(%err, "Failed to apply prepared update");
-                            ui.set_status_banner(format!("应用更新失败: {err}").into());
-                            ui.set_status_banner_level(3);
-                            ui.set_show_update_dialog(true);
-                        }
-                    }
-                } else {
-                    if matches!(snap.stage, UpdateStage::Downloading | UpdateStage::Extracting) {
-                        auto_apply.set(true);
-                    } else {
-                        auto_apply.set(false);
-                    }
-                    ui.set_show_update_dialog(true);
-                }
+                ui.set_show_update_dialog(true);
             });
         }
 
-        // Callback: "立即覆盖更新" button inside update dialog
+        // Callback: "立即更新" button inside update dialog (explicit user confirmation)
         {
             let ui_weak = host.ui.as_weak();
             let upd = Rc::clone(&updater);
@@ -1410,9 +1386,7 @@ impl DesktopSettingsHost {
         // Callback: Retry download button inside update dialog
         {
             let upd = Rc::clone(&updater);
-            let auto_apply = Rc::clone(&auto_apply_when_ready);
             host.ui.on_retry_update_download(move || {
-                auto_apply.set(true);
                 upd.retry_download();
             });
         }
@@ -1448,7 +1422,6 @@ impl DesktopSettingsHost {
             drag_surface_pressed,
             vr_frame_dirty: true,
             updater,
-            auto_apply_when_ready,
             last_update_ui: (UpdateStage::Idle, 0, None),
         };
         let (w, h) = (me.host.surface.width(), me.host.surface.height());
@@ -1559,32 +1532,11 @@ impl DesktopSettingsHost {
     }
 
     fn sync_update_ui(&mut self) {
-        if !self.host.ui.get_show_update_dialog() {
-            self.auto_apply_when_ready.set(false);
-        }
-
         let snap = self.updater.snapshot();
         let key = (snap.stage, snap.downloaded_bytes, snap.total_bytes);
         if key != self.last_update_ui {
             self.last_update_ui = key;
             apply_update_snapshot_to_ui(&self.host.ui, &snap);
-        }
-
-        if snap.stage == UpdateStage::Ready
-            && self.auto_apply_when_ready.get()
-            && self.host.ui.get_show_update_dialog()
-        {
-            self.auto_apply_when_ready.set(false);
-            match self.updater.apply_prepared_update() {
-                Ok(()) => {
-                    self.set_banner("新版本下载完成，正在覆盖当前程序并重启...", 1);
-                    self.actions.borrow_mut().push(SettingsAction::QuitForUpdate);
-                }
-                Err(err) => {
-                    warn!(%err, "Failed to auto-apply update after download completed");
-                    self.set_banner(format!("应用更新失败: {err}"), 3);
-                }
-            }
         }
     }
 

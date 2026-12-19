@@ -30,7 +30,7 @@ VRCMuteHelper 运行于 Windows 环境，同时支持 **PCVR（SteamVR）模式*
 - **`vrc-render`**（依赖 `vrc-core`、`ui/*.slint`）：基于 Slint [WindowAdapter / MinimalSoftwareWindow](https://docs.rs/slint/latest/slint/platform/trait.WindowAdapter.html) 构建双离屏 HUD 宿主与桌面设置宿主，内置 Windows 剪贴板桥接（`CF_UNICODETEXT`），负责注入指针/键盘事件、执行脏区光栅化并输出预乘 `RGBA8` 像素缓冲。
 - **`vrc-audio`**（依赖 `vrc-core`）：`cpal` 麦克风捕获、统一 `rubato` 16kHz / 16-bit / Mono PCM 重采样、`earshot` 前置神经网 VAD 门控（Pre-roll + Hangover + 电平表）与 `VRChat.exe` 进程/播放设备环回捕获（`loopback.rs`）。
 - **`vrc-speech`**（依赖 `vrc-core`）：`SpeechToTextProvider` 与 `LiveTranslateProvider` Trait 定义、阿里云百炼 Qwen-Audio 3.1 / Qwen3.8 LiveTranslate / 兼容模式 SSE 文本翻译客户端、累计 Token 差值去重统计与致命/瞬态错误分类。
-- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务与 `SpeakSessionManager` / `TranslateSessionManager`、按 SteamVR 运行态自动切换 VR Overlay 帧循环或桌面透明悬浮窗循环（`desktop_overlay.rs`，含 `RegisterHotKey` 全局热键与鼠标穿透），支持 `--preview` 3D 软合成预览与 `--desktop-overlay` 强制桌面模式，并托管原生 Win32 桌面控制窗（`settings_desktop.rs`）。
+- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务与 `SpeakSessionManager` / `TranslateSessionManager`、按 SteamVR 运行态自动切换 VR Overlay 帧循环或桌面透明悬浮窗循环（`desktop_overlay.rs`，含 `RegisterHotKey` 全局热键与鼠标穿透），支持 `--preview` 3D 软合成预览与 `--desktop-overlay` 强制桌面模式，托管原生 Win32 桌面控制窗（`settings_desktop.rs`），内置后台自动更新器（`updater.rs`，通过 GitHub Releases 网页端探查避免 API 限流、自动读取 Windows 系统代理流式下载并在用户确认后自覆盖重启），并通过 `build.rs` / `app.rc` 注入 `Cargo.toml` 版本号与 `.exe`/窗口图标资源。
 
 ## 4. 核心数据流
 
@@ -64,13 +64,14 @@ VRCMuteHelper/
 │   └── 06-osc-and-config.md          # VRChat OSC 协议、config.json 规范与异常边界
 ├── ui/                               # 纯 Slint 声明式界面目录（speak_hud / translate_hud / settings）
 ├── crates/                           # Rust Cargo Workspace 各业务模块（逻辑归逻辑）
-│   ├── vrc-app/                      # 程序入口、tokio 运行时、Speak / Translate 会话编排、VR/桌面透明悬浮窗（desktop_overlay.rs）、3D 预览与桌面控制窗
+│   ├── vrc-app/                      # 程序入口、tokio 运行时、Speak / Translate 会话编排、VR/桌面透明悬浮窗（desktop_overlay.rs）、后台更新器（updater.rs）、构建脚本（build.rs / app.rc）、3D 预览与桌面控制窗
 │   ├── vrc-core/                     # 配置模型（含桌面模式）、全局热键解析（hotkey.rs）、共享 Token 计费统计（usage.json）、事件通道、OSC 客户端与日志
 │   ├── vrc-openvr/                   # vrserver.exe 检测、OpenVR 动态加载、Overlay/Input 封装、射线求交与拖拽缩放状态机
 │   ├── vrc-render/                   # Slint MinimalSoftwareWindow 离屏渲染器、Win32 剪贴板与纹理缓冲
 │   ├── vrc-audio/                    # 麦克风采集（cpal）、WASAPI 进程/播放设备环回（loopback）、重采样与本地神经网 VAD
 │   └── vrc-speech/                   # STT / 翻译 Trait、百炼 Qwen-Audio 3.1 / LiveTranslate 3.8 / 文本 SSE 翻译客户端
 ├── assets/
+│   ├── icon/                         # 多尺寸应用图标（app.ico，编译期嵌入 exe 与控制窗）
 │   ├── openvr/                       # SteamVR vrcmutehelper.vrmanifest、actions.json 与默认手柄绑定
 │   └── fonts/                        # 中/日/英回退字体
 └── scripts/
@@ -125,7 +126,7 @@ cargo run --bin VRCMuteHelper -- --desktop-overlay
 # 开启详细调试日志（终端仅输出 INFO/WARN/ERROR，全量 DEBUG 写入 logs/debug.log）
 cargo run --bin VRCMuteHelper -- --preview --debug
 
-# 打包 Windows Release 绿色发布包（输出 dist/VRCMuteHelper-v0.1.0-win64.zip，Release 下自动隐藏命令行黑窗）
+# 打包 Windows Release 绿色发布包（读取 Cargo.toml 版本号输出 dist/VRCMuteHelper-v<version>-win64.zip，Release 下自动隐藏命令行黑窗）
 powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
 
 # 日常离线全量测试（100% 离线 Mock，不调用百炼 API，零费用）

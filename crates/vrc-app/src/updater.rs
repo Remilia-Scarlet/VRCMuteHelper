@@ -17,6 +17,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const CURRENT_VERSION: &str = env!("APP_VERSION");
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases";
+const GITHUB_LATEST_RELEASE_WEB: &str =
+    "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases/latest";
+const GITHUB_EXPANDED_ASSETS_PREFIX: &str =
+    "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases/expanded_assets";
 const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Remilia-Scarlet/VRCMuteHelper/releases/latest";
 
@@ -300,53 +304,18 @@ async fn check_and_download(state: &Arc<Mutex<UpdateSnapshot>>, is_retry: bool) 
 
     debug!(
         current = CURRENT_VERSION,
-        url = GITHUB_LATEST_RELEASE_API,
+        url = GITHUB_LATEST_RELEASE_WEB,
         "Checking GitHub Releases for updates"
     );
 
-    let resp = match client
-        .get(GITHUB_LATEST_RELEASE_API)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    {
+    let release = match fetch_latest_release(&client).await {
         Ok(r) => r,
         Err(err) => {
-            warn!(%err, "Update check request failed");
+            warn!(%err, "Update check failed");
             if let Ok(mut g) = state.lock() {
                 if is_retry {
                     g.stage = UpdateStage::Failed;
                     g.error_message = Some(format!("检查更新失败: {err}"));
-                } else {
-                    g.stage = UpdateStage::Idle;
-                }
-            }
-            return;
-        }
-    };
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        warn!(%status, "GitHub Releases API returned non-success status");
-        if let Ok(mut g) = state.lock() {
-            if is_retry {
-                g.stage = UpdateStage::Failed;
-                g.error_message = Some(format!("GitHub API 返回状态码 {status}"));
-            } else {
-                g.stage = UpdateStage::Idle;
-            }
-        }
-        return;
-    }
-
-    let release: GitHubRelease = match resp.json().await {
-        Ok(r) => r,
-        Err(err) => {
-            warn!(%err, "Failed to parse GitHub Releases JSON");
-            if let Ok(mut g) = state.lock() {
-                if is_retry {
-                    g.stage = UpdateStage::Failed;
-                    g.error_message = Some(format!("解析版本信息失败: {err}"));
                 } else {
                     g.stage = UpdateStage::Idle;
                 }
@@ -429,6 +398,243 @@ async fn check_and_download(state: &Arc<Mutex<UpdateSnapshot>>, is_retry: bool) 
             }
         }
     }
+}
+
+async fn fetch_latest_release(client: &reqwest::Client) -> Result<GitHubRelease> {
+    match fetch_latest_release_via_web(client).await {
+        Ok(rel) => Ok(rel),
+        Err(web_err) => {
+            warn!(%web_err, "Web release check failed; falling back to GitHub REST API");
+            fetch_latest_release_via_api(client).await
+        }
+    }
+}
+
+/// Primary check via `github.com/.../releases/latest` redirect + `expanded_assets/<tag>`.
+/// Avoids `api.github.com`'s strict 60 req/hr per-IP limit that commonly triggers HTTP 403
+/// on shared proxy nodes.
+async fn fetch_latest_release_via_web(client: &reqwest::Client) -> Result<GitHubRelease> {
+    let resp = client
+        .get(GITHUB_LATEST_RELEASE_WEB)
+        .send()
+        .await
+        .context("请求 GitHub Releases 页面失败")?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("GitHub Releases 页面返回 HTTP {}", resp.status()));
+    }
+
+    let final_url = resp.url().as_str().to_string();
+    let tag_name = extract_tag_from_release_url(&final_url)
+        .ok_or_else(|| anyhow!("无法从重定向地址解析最新版本号: {final_url}"))?;
+    let page_html = resp.text().await.unwrap_or_default();
+    let body = extract_release_notes_from_html(&page_html);
+
+    let assets_url = format!("{GITHUB_EXPANDED_ASSETS_PREFIX}/{tag_name}");
+    let assets_resp = client
+        .get(&assets_url)
+        .send()
+        .await
+        .context("获取 Release 附件列表失败")?;
+    if !assets_resp.status().is_success() {
+        return Err(anyhow!(
+            "Release 附件列表返回 HTTP {}",
+            assets_resp.status()
+        ));
+    }
+    let html = assets_resp.text().await.context("读取 Release 附件列表失败")?;
+    let assets = parse_expanded_assets_html(&html);
+
+    Ok(GitHubRelease {
+        tag_name,
+        html_url: final_url,
+        body,
+        assets,
+    })
+}
+
+async fn fetch_latest_release_via_api(client: &reqwest::Client) -> Result<GitHubRelease> {
+    let resp = client
+        .get(GITHUB_LATEST_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("请求 GitHub API 失败")?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("GitHub API 返回状态码 {}", resp.status()));
+    }
+    resp.json::<GitHubRelease>()
+        .await
+        .context("解析 GitHub API 版本信息失败")
+}
+
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("/releases/tag/")?;
+    let tag = after.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn extract_release_notes_from_html(html: &str) -> Option<String> {
+    let marker = "data-test-selector=\"body-content\"";
+    let marker_pos = html.find(marker)?;
+    let after_marker = &html[marker_pos..];
+    let content_start = after_marker.find('>')? + 1;
+    let body_slice = &after_marker[content_start..];
+
+    // Find matching closing </div> accounting for nested <div> tags
+    let mut depth: usize = 1;
+    let mut idx: usize = 0;
+    let bytes = body_slice.as_bytes();
+    let mut end_pos = body_slice.len();
+    while idx < bytes.len() {
+        if bytes[idx] == b'<' {
+            let rest = &body_slice[idx..];
+            if rest.starts_with("<div")
+                && rest
+                    .as_bytes()
+                    .get(4)
+                    .map_or(false, |&b| b == b'>' || b.is_ascii_whitespace())
+            {
+                depth += 1;
+                idx += 4;
+                continue;
+            } else if rest.starts_with("</div>") {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end_pos = idx;
+                    break;
+                }
+                idx += 6;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    let inner = &body_slice[..end_pos];
+    let plain = html_fragment_to_plain_text(inner);
+    if plain.is_empty() {
+        None
+    } else {
+        Some(plain)
+    }
+}
+
+fn html_fragment_to_plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+
+    for ch in html.chars() {
+        if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+            continue;
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let tag = tag_buf
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match tag.as_str() {
+                    "br" | "br/" | "/p" | "/h1" | "/h2" | "/h3" | "/h4" | "/li" | "/ul" | "/ol" => {
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    "h1" | "h2" | "h3" | "h4" => {
+                        if !out.is_empty() && !out.ends_with("\n\n") {
+                            if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push('\n');
+                        }
+                    }
+                    "li" => {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("• ");
+                    }
+                    _ => {}
+                }
+            } else {
+                tag_buf.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+
+    // Normalize line whitespace and collapse excessive blank lines
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+    for raw_line in decoded.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(trimmed.to_string());
+            prev_blank = false;
+        }
+    }
+    while lines.last().map_or(false, |l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn parse_expanded_assets_html(html: &str) -> Vec<GitHubAsset> {
+    let mut assets = Vec::new();
+    let needle = "/releases/download/";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let prefix_start = rest[..pos].rfind("href=\"").map(|i| i + 6);
+        let after_needle = &rest[pos..];
+        let end_quote = after_needle.find('"');
+        if let (Some(start), Some(rel_end)) = (prefix_start, end_quote) {
+            let href = &rest[start..pos + rel_end];
+            let full_url = if href.starts_with("http://") || href.starts_with("https://") {
+                href.to_string()
+            } else {
+                format!("https://github.com{href}")
+            };
+            if let Some(name) = href.rsplit('/').next().filter(|s| !s.is_empty()) {
+                if !assets
+                    .iter()
+                    .any(|a: &GitHubAsset| a.browser_download_url == full_url)
+                {
+                    assets.push(GitHubAsset {
+                        name: name.to_string(),
+                        browser_download_url: full_url,
+                        size: 0,
+                    });
+                }
+            }
+            rest = &rest[pos + rel_end..];
+        } else {
+            rest = &rest[pos + needle.len()..];
+        }
+    }
+    assets
 }
 
 fn build_updater_http_client() -> Result<reqwest::Client> {
@@ -986,5 +1192,48 @@ mod tests {
             Some("http://127.0.0.1:7890")
         );
         assert_eq!(parse_windows_proxy_server(""), None);
+    }
+
+    #[test]
+    fn web_release_url_and_expanded_assets_parser_work() {
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases/tag/1.0.1"
+            )
+            .as_deref(),
+            Some("1.0.1")
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases/tag/v1.2.3?foo=1"
+            )
+            .as_deref(),
+            Some("v1.2.3")
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases"
+            ),
+            None
+        );
+
+        let sample_html = r#"
+          <a href="/Remilia-Scarlet/VRCMuteHelper/releases/download/1.0.1/VRCMuteHelper-v1.0.1-win64.zip" rel="nofollow">
+        "#;
+        let assets = parse_expanded_assets_html(sample_html);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].name, "VRCMuteHelper-v1.0.1-win64.zip");
+        assert_eq!(
+            assets[0].browser_download_url,
+            "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases/download/1.0.1/VRCMuteHelper-v1.0.1-win64.zip"
+        );
+
+        let sample_page = r#"
+          <div data-test-selector="body-content" class="markdown-body"><h2>更新内容</h2>
+          <ul><li><strong>自动更新</strong>：支持代理 &amp; 一键覆盖</li></ul></div>
+        "#;
+        let notes = extract_release_notes_from_html(sample_page).expect("should extract notes");
+        assert!(notes.contains("更新内容"));
+        assert!(notes.contains("• 自动更新：支持代理 & 一键覆盖"));
     }
 }
