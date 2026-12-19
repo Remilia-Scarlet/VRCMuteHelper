@@ -7,16 +7,51 @@ $ProgressPreference = "SilentlyContinue"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
+$prevRustFlags = $env:RUSTFLAGS
+$prevEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
-    # Extract workspace version from Cargo.toml
-    $cargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-    $version = "0.1.0"
-    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-        $version = $Matches[1]
+    # Resolve version from git tag/describe (fallback to Cargo.toml)
+    $version = $null
+    try {
+        $gitVer = (git describe --tags --always 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitVer)) {
+            $version = $gitVer -replace '^v', ''
+        }
+    } catch {
+        $version = $null
     }
+    if ([string]::IsNullOrWhiteSpace($version)) {
+        $cargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
+        $version = "0.1.0"
+        if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $version = $Matches[1]
+        }
+    }
+    Write-Host "==> Target version: v$version" -ForegroundColor Cyan
 
     if (-not $SkipBuild) {
-        Write-Host "==> Building VRCMuteHelper (release)..." -ForegroundColor Cyan
+        # Strip local usernames and absolute paths from panic/debug strings
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+        $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+        $remapArgs = @(
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$RepoRoot=/src"
+        )
+        if ($env:USERPROFILE) {
+            $remapArgs += "--remap-path-prefix=$($env:USERPROFILE)=/user"
+        }
+
+        $sep = [char]0x1f
+        $existingFlags = @()
+        if (-not [string]::IsNullOrEmpty($prevEncodedRustFlags)) {
+            $existingFlags = $prevEncodedRustFlags -split $sep
+        } elseif (-not [string]::IsNullOrEmpty($prevRustFlags)) {
+            $existingFlags = $prevRustFlags -split '\s+' | Where-Object { $_ }
+        }
+        $env:CARGO_ENCODED_RUSTFLAGS = (@($existingFlags) + $remapArgs) -join $sep
+
+        Write-Host "==> Building VRCMuteHelper (release, path-remapped)..." -ForegroundColor Cyan
         cargo build --release -p vrc-app
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed with exit code $LASTEXITCODE"
@@ -70,5 +105,7 @@ try {
     $sizeMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
     Write-Host "==> Done! Packaged $zipPath ($sizeMb MB)" -ForegroundColor Green
 } finally {
+    $env:RUSTFLAGS = $prevRustFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedRustFlags
     Pop-Location
 }
