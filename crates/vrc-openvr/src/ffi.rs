@@ -123,6 +123,20 @@ pub struct InputDigitalActionData_t {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct InputAnalogActionData_t {
+    pub bActive: bool,
+    pub activeOrigin: VRInputValueHandle_t,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub deltaX: f32,
+    pub deltaY: f32,
+    pub deltaZ: f32,
+    pub fUpdateTime: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct InputPoseActionData_t {
     pub bActive: bool,
     pub activeOrigin: VRInputValueHandle_t,
@@ -248,7 +262,12 @@ pub struct VR_IVRInput_FnTable {
         u32,
         VRInputValueHandle_t,
     ) -> i32,
-    _slot6_analog: *const c_void,
+    pub GetAnalogActionData: extern "system" fn(
+        VRActionHandle_t,
+        *mut InputAnalogActionData_t,
+        u32,
+        VRInputValueHandle_t,
+    ) -> i32,
     _slot7_pose_rel: *const c_void,
     pub GetPoseActionDataForNextFrame: extern "system" fn(
         VRActionHandle_t,
@@ -300,7 +319,14 @@ pub struct OpenVrApi {
 
 impl OpenVrApi {
     /// Dynamically load `openvr_api.dll` and initialize an `VRApplication_Overlay` session.
+    ///
+    /// Pre-checks whether SteamVR (`vrserver.exe`) is already running so calling this in
+    /// VRChat Desktop Mode never causes `VR_InitInternal(VRApplication_Overlay)` to spawn SteamVR.
     pub fn init() -> Result<Self, OpenVrError> {
+        if !is_steamvr_running() {
+            return Err(OpenVrError::NotRunning);
+        }
+
         let lib = load_openvr_dll()?;
 
         unsafe {
@@ -419,4 +445,82 @@ fn load_openvr_dll() -> Result<Library, OpenVrError> {
 
 pub fn to_cstring(s: &str) -> Result<CString, OpenVrError> {
     CString::new(s).map_err(|e| OpenVrError::InitFailed(format!("invalid C string '{s}': {e}")))
+}
+
+/// Returns `true` if SteamVR's core server process (`vrserver.exe`) is currently running.
+///
+/// Checking this before invoking `VR_InitInternal(..., VRApplication_Overlay)` prevents OpenVR
+/// from automatically launching SteamVR when the user only wants VRChat Desktop Mode.
+pub fn is_steamvr_running() -> bool {
+    is_process_running("vrserver.exe")
+}
+
+#[cfg(windows)]
+fn is_process_running(target_exe: &str) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case(target_exe) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_running(_target_exe: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_precheck_detects_running_and_missing_processes() {
+        assert!(!is_process_running("__vrcmutehelper_nonexistent_vrserver__.exe"));
+        #[cfg(windows)]
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+                    assert!(
+                        is_process_running(name),
+                        "expected process snapshot to find running test binary {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn openvr_analog_struct_matches_c_abi_size() {
+        assert_eq!(std::mem::size_of::<InputAnalogActionData_t>(), 48);
+    }
 }

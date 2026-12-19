@@ -6,21 +6,22 @@
 
 - `ui/theme.slint`：全局暗色半透明主题变量（背景色、边框色、说话人色板、状态灯色板、字号与圆角）。
 - `ui/speak_hud.slint`：Speak 预览发送窗口：
-  - 顶栏：4 态状态灯（`0` 灰待命 / `1` 绿识别中 / `2` 琥珀字数已满 / `3` 红连接中或异常）、`状态 · 麦克风名`（过长省略）、14 柱实时音频波形（窗口宽 ≥ 540px 时显示）、`字数 / 144` 计数（触及上限变红）与锁定按钮；
+  - 顶栏：4 态状态灯（`0` 灰待命 / `1` 绿识别中 / `2` 琥珀字数已满 / `3` 红连接中或异常）、`状态 · 麦克风名`（过长省略）、14 柱实时音频波形（窗口宽 ≥ 540px 时显示）、`字数 / 144` 计数（触及上限变红）、「锁定」与「设置」按钮（VR 模式下在眼前弹出/收起 VR 设置面板，桌面模式下将控制台唤至前台）；
   - 中部：流式识别预览区；
   - 底栏：「发送到 Chatbox」（缩放至原宽 70%，`horizontal-stretch: 1.4`）、「自动发送」勾选开关（默认勾选）、`翻译：英语 / 日语 / 韩语` 多语种开关、「清空」与「关闭」。
 - `ui/chatbox_preview.slint`：`--preview` 桌面预览模式右下角的 VRChat Chatbox 实时模拟气泡（`ChatboxPreviewHost`），用于无头显时直接观察发往 OSC 的多语种聚合结果、字数计数与 `/chatbox/typing` 态。
 - `ui/translate_hud.slint`：Translate 实时翻译窗口：
-  - 顶栏：状态灯 + `Translate · 状态 · 捕获源`、「原文」显隐开关、「清空」、「锁定」与「关闭」按钮；
+  - 顶栏：状态灯 + `Translate · 状态 · 捕获源`、「原文」显隐开关、「清空」、「锁定」、「设置」与「关闭」按钮；
   - 字幕列表：底部锚定展示最近 5 条，左侧说话人彩色徽章 + 语种标签，右侧上方显示译文（级联模式待译时先在上方显示 `"译文中…"` 占位，流式到达后原地填充不跳动）与下方次级原文；纯普通话识别结果仅单行显示原文。
-- `ui/settings_window.slint`：三标签桌面控制设置窗口（`模型设置` / `音频与 VAD` / `通用设置`）：
+- `ui/settings_window.slint`：四标签桌面控制设置窗口（`模型设置` / `音频与 VAD` / `VR模式设置` / `桌面模式设置`）：
   - `模型设置` 页：顶部展示实时 Token 用量统计条（`本次 / 今日 / 本月` + 「清零统计」），下方包含三张卡片：
     - **阿里百炼配置**：统一 API Key 密文框与显示切换、「打开阿里云百炼官网」及 `?` 5 分钟申请教程弹窗；
     - **自身语音转文字**：切换「阿里百炼 / 本地模型或中转站（待实现）」，百炼下提供 ASR 模型（`qwen-audio-3.1-asr-flash-streaming` / `qwen-audio-3.1-asr-flash-message`）与出站文本翻译模型（`qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）下拉选择及 `?` 对比卡片；
     - **实时翻译他人语音**：切换「同传模式（`qwen3.8-livetranslate-flash-realtime`）」与「先转文字后翻译模式（`qwen-audio-3.1-asr-flash-streaming` + `qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）」，并附 `?` 模式区别说明弹窗。
   - `音频与 VAD` 页：麦克风设备枚举与刷新、Translate 音频捕获源（「进程环回(推荐)」自定义目标进程名 vs 「播放设备环回」）、本地 VAD 开关、灵敏度与尾音停顿时长（Hangover）滑块；
-  - `通用设置` 页：包含三张卡片——**「窗口设置」**（窗口固定方式下拉框：`相对VRC世界固定`（默认）/ `相对头显画面固定`、世界固定下的「重新锚定到眼前」按钮、以及「重置语音转文字窗口」「重置翻译窗口」）、**「绑定设置」**（实时展示当前 SteamVR 4 项动作绑定、「打开SteamVR绑定页面」按钮与 `?` 摇杆单双击绑定教程弹窗）与 **「随 SteamVR 自动启动」** 开关（未连接 SteamVR 时显示「未连接」，连接后与 SteamVR 自启列表实时同步）；
-  - 底部固定操作栏与自定义可拖拽滚动条（固定宽度槽位避免 Slint `word-wrap` 绑定循环）。
+  - `VR模式设置` 页：包含三张卡片——**「窗口设置」**（窗口固定方式下拉框：`相对VRC世界固定`（默认）/ `相对头显画面固定`、世界固定下的「重新锚定到眼前」按钮、以及「重置语音转文字窗口」「重置翻译窗口」）、**「绑定设置」**（实时展示当前 SteamVR 4 项动作绑定、「打开SteamVR绑定页面」按钮与 `?` 摇杆单双击绑定教程弹窗）与 **「随 SteamVR 自动启动」** 开关（未连接 SteamVR 时显示「未连接」，连接后与 SteamVR 自启列表实时同步）；
+  - `桌面模式设置` 页：包含三张卡片——**「桌面悬浮窗控制」**（当前运行模式徽章、Speak / Translate 一键开关与鼠标穿透锁定状态切换）、**「快捷按键设置（全局生效）」**（支持在线录制/清除/恢复默认全局热键，默认 `Alt+1` 开关 Speak、`Alt+2` 开关 Translate、`Alt+3` 切换鼠标穿透）与 **「悬浮窗显示与布局」**（「窗口始终置顶」开关、不透明度滑条 `30%~100%`、以及重置桌面 Speak / Translate 窗口位置）；
+  - 底部固定操作栏与加宽可拖拽滚动条（`12px` 宽，固定槽位避免 Slint `word-wrap` 绑定循环，同时支持鼠标滚轮与 VR 手柄摇杆平滑滚动）；在 VR 空间打开时顶栏自动显示独立的「关闭」按钮（仅隐藏 VR 面板，不退出程序）。
 
 Rust 侧不接触任何像素排版细节，只负责：
 - 写入 `in property`（文本、状态灯、麦克风名、14 柱波形 `ModelRc<VecModel<f32>>`、字数、`auto-send`、透明度、字幕 `ModelRc<VecModel<SubtitleItem>>`、用量统计字段等）；
@@ -46,7 +47,7 @@ Rust 侧不接触任何像素排版细节，只负责：
 
 - **半透明暗色卡片风格**：背景使用低饱和深灰蓝（默认 Alpha `0.72 ~ 0.78`）+ `1px` 微亮半透明描边与圆角，兼顾 VRChat 明亮户外世界与暗黑夜店世界的可读性。
 - **CJK 字体保障**：在 `assets/fonts/` 预留字体配置，优先绑定支持简中、繁中/粤语常用字与日文假名汉字的开源字体（如 Noto Sans CJK / 思源黑体子集）或加载 Windows 系统字体，避免日/粤混排出现豆腐块缺字。
-- **原生 Win32 桌面控制窗宿主（`crates/vrc-app/src/settings_desktop.rs`）**：放弃额外的 `winit`/`softbuffer` 依赖，直接使用原生 Win32 窗口（默认 `780×720`）+ GDI `SetDIBitsToDevice` 呈现 `SettingsWindowHost` 软渲染帧，完整桥接鼠标移动/点击/拖拽/滚轮与键盘输入（含 `Ctrl+A/C/V/X`、方向键、焦点切换），非阻塞嵌入主循环（VR 模式与 `--preview` 模式下均同步可用），配置变更实时热重载到 `SpeakSessionManager` 与 VR HUD，并与 VR HUD 共享 `ui/theme.slint`。
+- **原生 Win32 桌面控制窗宿主（`crates/vrc-app/src/settings_desktop.rs`）**：放弃额外的 `winit`/`softbuffer` 依赖，直接使用原生 Win32 窗口（默认 `840×720`）+ GDI `SetDIBitsToDevice` 呈现 `SettingsWindowHost` 软渲染帧，完整桥接鼠标移动/点击/拖拽/滚轮与键盘输入（含 `Ctrl+A/C/V/X`、方向键、焦点切换以及 `WM_SYSKEYDOWN` 全局热键录制捕获），非阻塞嵌入主循环（VR 模式、桌面悬浮窗模式与 `--preview` 模式下均同步可用），配置变更实时热重载到 `SpeakSessionManager`、`TranslateSessionManager` 与 HUD，并与 HUD 共享 `ui/theme.slint`。
 
 ## 5. 无头显桌面 3D 预览模式（`--preview` / `--desktop`）
 
@@ -54,3 +55,11 @@ Rust 侧不接触任何像素排版细节，只负责：
 
 - **完全复用核心管线**：直接渲染 `SpeakHudHost` / `TranslateHudHost` 的离屏预乘 `RGBA8` 缓冲，按真实 `WindowPose`（含 `pitch_deg`/`yaw_deg`/透明度）做双线性透视合成，并在视口右下角叠加 `ChatboxPreviewHost` 模拟展示 VRChat Chatbox 实际收到的消息与打字状态；共用 `intersect_hud_quad`、`InteractionController`、`SpeakController`（真实本机麦克风 + 百炼语音识别/翻译）与 `config.json` 防抖落盘，同时拉起桌面控制窗方便实时调参。
 - **键鼠映射**：鼠标左键对应 VR `UiClick`（悬停与点击按钮，包括「自动发送」开关与发送/清空/关闭），右键拖动对应 VR `UiDrag`（四边单向调形、四角等比缩放、主体拖移），滚轮调节悬停窗口前后距离（`offset_z`）；快捷键 `1`/`2` 开关窗口、`Space` 追加示例多语种字幕、`O` 切换原文显示、`R` 重置位姿、`Esc` 退出。
+
+## 6. VRChat 桌面模式透明悬浮窗与全局热键（`crates/vrc-app/src/desktop_overlay.rs`）
+
+当未检测到 SteamVR（或使用 `--desktop-overlay` 参数启动）时，程序直接进入 **VRChat 桌面模式**，复用同一套 `SpeakHudHost` / `TranslateHudHost` 软渲染管线与音频/OSC/翻译会话：
+
+- **透明置顶分层窗（`LayeredHudWindow`）**：基于 `WS_POPUP` + `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，通过 32 位 top-down `CreateDIBSection` 将 Slint 预乘 `RGBA8` 转为预乘 `BGRA8`，配合 `UpdateLayeredWindow`（`ULW_ALPHA` + `AC_SRC_ALPHA` + `SourceConstantAlpha`）呈现无锯齿圆角半透明悬浮窗；采用 `SW_SHOWNOACTIVATE` 与 `WM_MOUSEACTIVATE -> MA_NOACTIVATE` 确保唤出和点击按钮不抢 VRChat 游戏焦点。
+- **拖拽、缩放与鼠标穿透**：未锁定时支持拖动标题栏空白区（或右键拖动窗口任意处）移动位置、拖动四边/四角（`10px` 热区，50ms 节流实时重排）调整尺寸，其余区域直接注入 Slint 指针事件；点击 HUD 顶栏「锁定」按钮或触发穿透快捷键后叠加 `WS_EX_TRANSPARENT` 实现完全鼠标穿透，不影响桌面玩 VRChat 转视角。桌面布局独立持久化于 `config.json` 的 `desktop` 节。
+- **全局热键宿主（`GlobalHotkeyHost`）**：在主线程消息窗口（`HWND_MESSAGE`）上通过 `RegisterHotKey`（`MOD_NOREPEAT`）注册系统级快捷键（默认 `Alt+1` / `Alt+2` / `Alt+3`），焦点在 VRChat 画面内同样生效；用户在「桌面模式设置」点击「录制按键」时自动暂挂全局热键并捕获组合键，录制完成或取消后自动重新注册并上报冲突提醒。

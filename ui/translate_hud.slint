@@ -27,6 +27,7 @@ export component TranslateHud inherits Window {
     callback toggle-lock;
     callback toggle-show-original;
     callback clear-clicked;
+    callback settings-clicked;
 
     Rectangle {
         width: 100%;
@@ -134,6 +135,24 @@ export component TranslateHud inherits Window {
                             }
                             Text {
                                 text: root.locked ? "已锁" : "锁定";
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 48px;
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: cfg-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                            cfg-touch := TouchArea {
+                                clicked => { root.settings-clicked(); }
+                            }
+                            Text {
+                                text: "设置";
                                 color: Theme.text-primary;
                                 font-size: 13px;
                                 horizontal-alignment: center;

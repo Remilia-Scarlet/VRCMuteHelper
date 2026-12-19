@@ -374,5 +374,13 @@ mod tests {
                 && (s_resized[br_idx] != 0 || s_resized[br_idx + 1] != 0 || s_resized[br_idx + 2] != 0),
             "resized settings window must fill entire new viewport cleanly"
         );
+
+        // Switching to Tab 2 ("VR模式设置") and Tab 3 ("桌面模式设置") must redraw cleanly.
+        settings.ui.set_active_tab(3);
+        let tab3_frame = settings
+            .surface
+            .render_if_needed()
+            .expect("switching to Desktop Mode Settings tab should trigger redraw");
+        assert_eq!(tab3_frame.len(), 917 * 683 * 4);
     }
 }

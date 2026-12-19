@@ -6,20 +6,21 @@ use anyhow::Result;
 use tracing::{info, warn};
 use vrc_audio::{list_input_devices, list_output_devices};
 use vrc_core::{
-    format_cny, format_tokens_compact, AppConfig, AudioConfig, HudKind, SpeakProviderConfig,
-    TranslateCaptureMode, TranslateMode, TranslateProviderConfig, UsageSnapshot, UsageStats,
-    WindowAnchorMode,
+    format_cny, format_hotkey_display, format_tokens_compact, is_modifier_vk, AppConfig,
+    AudioConfig, DesktopModeConfig, HotkeySpec, HudKind, SpeakProviderConfig, TranslateCaptureMode,
+    TranslateMode, TranslateProviderConfig, UsageSnapshot, UsageStats, WindowAnchorMode,
 };
 use vrc_openvr::SteamVrBindingSnapshot;
 use vrc_render::{
-    ComponentHandle, Key, ModelRc, SettingsWindow, SettingsWindowHost, SharedString, VecModel,
+    ComponentHandle, Key, ModelRc, OffscreenSurface, SettingsWindow, SettingsWindowHost,
+    SharedString, VecModel,
 };
 
-const DEFAULT_SETTINGS_W: u32 = 780;
+const DEFAULT_SETTINGS_W: u32 = 840;
 const DEFAULT_SETTINGS_H: u32 = 720;
 const BAILIAN_API_KEY_URL: &str = "https://bailian.console.aliyun.com/cn-beijing/?tab=app#/api-key";
 
-/// Actions emitted by the desktop settings window for the main VR / preview loop to apply live.
+/// Actions emitted by the desktop settings window for the main VR / desktop / preview loop to apply live.
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
     AnchorModeChanged(WindowAnchorMode),
@@ -36,6 +37,14 @@ pub enum SettingsAction {
     },
     ResetUsage,
     SaveConfigNow,
+    ToggleDesktopHud(HudKind),
+    ToggleDesktopClickThrough,
+    DesktopHotkeyRecordingChanged(bool),
+    DesktopHotkeysChanged,
+    DesktopOpacityChanged(f32),
+    DesktopAlwaysOnTopChanged(bool),
+    ResetDesktopWindow(HudKind),
+    CloseVrOverlay,
 }
 
 #[cfg(windows)]
@@ -52,17 +61,18 @@ mod win32_settings {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-        VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-        VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+        VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_LEFT,
+        VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetWindowLongPtrW, LoadCursorW, PeekMessageW, RegisterClassExW,
-        SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-        GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE,
-        WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
-        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        GetClientRect, GetWindowLongPtrW, IsIconic, LoadCursorW, PeekMessageW, RegisterClassExW,
+        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
+        CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SW_RESTORE, SW_SHOW,
+        WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -75,7 +85,13 @@ mod win32_settings {
         MouseLeftUp(f32, f32),
         MouseLeave,
         MouseWheel(f32, f32, i32),
-        KeyDown { vk: u16, ctrl_down: bool },
+        KeyDown {
+            vk: u16,
+            ctrl_down: bool,
+            alt_down: bool,
+            shift_down: bool,
+            win_down: bool,
+        },
         KeyUp { vk: u16, ctrl_down: bool },
         CharInput { ch: char, ctrl_down: bool },
         FocusChanged(bool),
@@ -84,6 +100,7 @@ mod win32_settings {
     pub struct NativeState {
         pub closed: bool,
         pub needs_repaint: bool,
+        pub recording_hotkey: bool,
         pub events: Vec<InputEvent>,
         pub last_mouse: (f32, f32),
         tracking_leave: bool,
@@ -94,6 +111,7 @@ mod win32_settings {
             Self {
                 closed: false,
                 needs_repaint: true,
+                recording_hotkey: false,
                 events: Vec::with_capacity(32),
                 last_mouse: (0.0, 0.0),
                 tracking_leave: false,
@@ -111,8 +129,24 @@ mod win32_settings {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn is_vk_down(vk: i32) -> bool {
+        unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
     fn is_ctrl_down() -> bool {
-        unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
+        is_vk_down(VK_CONTROL.0 as i32)
+    }
+
+    fn is_alt_down() -> bool {
+        is_vk_down(VK_MENU.0 as i32)
+    }
+
+    fn is_shift_down() -> bool {
+        is_vk_down(VK_SHIFT.0 as i32)
+    }
+
+    fn is_win_down() -> bool {
+        is_vk_down(VK_LWIN.0 as i32) || is_vk_down(VK_RWIN.0 as i32)
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -215,15 +249,43 @@ mod win32_settings {
                 state.events.push(InputEvent::KeyDown {
                     vk,
                     ctrl_down: is_ctrl_down(),
+                    alt_down: is_alt_down(),
+                    shift_down: is_shift_down(),
+                    win_down: is_win_down(),
                 });
                 LRESULT(0)
             }
-            WM_KEYUP => {
+            WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u16;
+                let alt_down = is_alt_down() || ((lparam.0 & (1 << 29)) != 0);
+                // Always allow Alt+F4 to close the settings window normally.
+                if vk == VK_F4.0 && alt_down {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                if state.recording_hotkey {
+                    state.events.push(InputEvent::KeyDown {
+                        vk,
+                        ctrl_down: is_ctrl_down(),
+                        alt_down,
+                        shift_down: is_shift_down(),
+                        win_down: is_win_down(),
+                    });
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
                 let vk = wparam.0 as u16;
                 state.events.push(InputEvent::KeyUp {
                     vk,
                     ctrl_down: is_ctrl_down(),
                 });
+                if msg == WM_SYSKEYUP && state.recording_hotkey {
+                    return LRESULT(0);
+                }
+                if msg == WM_SYSKEYUP {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
                 LRESULT(0)
             }
             WM_CHAR => {
@@ -324,6 +386,24 @@ mod win32_settings {
 
         pub fn is_closed(&self) -> bool {
             self.state.closed
+        }
+
+        pub fn set_recording_hotkey(&mut self, recording: bool) {
+            self.state.recording_hotkey = recording;
+        }
+
+        pub fn bring_to_front(&self) {
+            if self.state.closed {
+                return;
+            }
+            unsafe {
+                if IsIconic(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(self.hwnd);
+            }
         }
 
         pub fn take_needs_repaint(&mut self) -> bool {
@@ -461,6 +541,76 @@ fn anchor_mode_to_index(mode: WindowAnchorMode) -> i32 {
 
 fn populate_general_ui(ui: &SettingsWindow, cfg: &AppConfig) {
     ui.set_anchor_mode(anchor_mode_to_index(cfg.windows.anchor_mode));
+}
+
+fn populate_desktop_ui(
+    ui: &SettingsWindow,
+    cfg: &AppConfig,
+    speak_visible: bool,
+    translate_visible: bool,
+) {
+    ui.set_desktop_speak_visible(speak_visible);
+    ui.set_desktop_translate_visible(translate_visible);
+
+    let s_lock = cfg.desktop.speak.locked;
+    let t_lock = cfg.desktop.translate.locked;
+    let any_locked = s_lock || t_lock;
+    ui.set_desktop_click_through_locked(any_locked);
+    let lock_text = match (s_lock, t_lock) {
+        (true, true) => "全部已锁定（鼠标完全穿透，不影响 VRChat 视角）",
+        (true, false) => "仅语音转文字窗口已锁定穿透 · 翻译窗口可拖拽",
+        (false, true) => "仅翻译窗口已锁定穿透 · 语音转文字窗口可拖拽",
+        (false, false) => "未锁定（可拖动标题栏/右键移动、拖边缘缩放及点击按钮）",
+    };
+    ui.set_desktop_lock_status_text(lock_text.into());
+
+    ui.set_desktop_hotkey_speak(format_hotkey_display(&cfg.desktop.hotkey_toggle_speak).into());
+    ui.set_desktop_hotkey_translate(
+        format_hotkey_display(&cfg.desktop.hotkey_toggle_translate).into(),
+    );
+    ui.set_desktop_hotkey_click_through(
+        format_hotkey_display(&cfg.desktop.hotkey_toggle_click_through).into(),
+    );
+
+    let opacity = cfg.desktop.opacity.clamp(0.30, 1.0);
+    ui.set_desktop_opacity(opacity);
+    ui.set_desktop_opacity_text(format!("{}%", (opacity * 100.0).round() as i32).into());
+    ui.set_desktop_always_on_top(cfg.desktop.always_on_top);
+}
+
+fn hotkey_slot_label(slot: i32) -> &'static str {
+    match slot {
+        0 => "开关语音转文字窗口",
+        1 => "开关翻译窗口",
+        2 => "切换鼠标穿透",
+        _ => "快捷键",
+    }
+}
+
+fn set_desktop_hotkey_slot(cfg: &mut DesktopModeConfig, slot: i32, value: String) -> Option<&'static str> {
+    // Clear duplicate binding on any other slot so two actions never fight over the same hotkey.
+    let mut cleared_other = None;
+    if !value.is_empty() {
+        if slot != 0 && cfg.hotkey_toggle_speak.eq_ignore_ascii_case(&value) {
+            cfg.hotkey_toggle_speak.clear();
+            cleared_other = Some(hotkey_slot_label(0));
+        }
+        if slot != 1 && cfg.hotkey_toggle_translate.eq_ignore_ascii_case(&value) {
+            cfg.hotkey_toggle_translate.clear();
+            cleared_other = Some(hotkey_slot_label(1));
+        }
+        if slot != 2 && cfg.hotkey_toggle_click_through.eq_ignore_ascii_case(&value) {
+            cfg.hotkey_toggle_click_through.clear();
+            cleared_other = Some(hotkey_slot_label(2));
+        }
+    }
+    match slot {
+        0 => cfg.hotkey_toggle_speak = value,
+        1 => cfg.hotkey_toggle_translate = value,
+        2 => cfg.hotkey_toggle_click_through = value,
+        _ => {}
+    }
+    cleared_other
 }
 
 fn populate_models_ui(ui: &SettingsWindow, cfg: &AppConfig) {
@@ -625,6 +775,11 @@ pub struct DesktopSettingsHost {
     window: win32_settings::NativeSettingsWindow,
     host: SettingsWindowHost,
     actions: Rc<RefCell<Vec<SettingsAction>>>,
+    config: Rc<RefCell<AppConfig>>,
+    speak_visible: Rc<RefCell<bool>>,
+    translate_visible: Rc<RefCell<bool>>,
+    recording_slot: Rc<RefCell<Option<i32>>>,
+    vr_frame_dirty: bool,
 }
 
 #[cfg(windows)]
@@ -632,8 +787,8 @@ impl DesktopSettingsHost {
     pub fn open(
         config: Rc<RefCell<AppConfig>>,
         config_path: &Path,
-        _speak_visible: Rc<RefCell<bool>>,
-        _translate_visible: Rc<RefCell<bool>>,
+        speak_visible: Rc<RefCell<bool>>,
+        translate_visible: Rc<RefCell<bool>>,
     ) -> Result<Self> {
         let window = win32_settings::NativeSettingsWindow::create(
             DEFAULT_SETTINGS_W,
@@ -643,6 +798,7 @@ impl DesktopSettingsHost {
         let (init_w, init_h) = window.client_size();
         let host = SettingsWindowHost::new(init_w, init_h)?;
         let actions: Rc<RefCell<Vec<SettingsAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let recording_slot: Rc<RefCell<Option<i32>>> = Rc::new(RefCell::new(None));
         let mic_device_values: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let output_device_values: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -657,6 +813,12 @@ impl DesktopSettingsHost {
             populate_models_ui(&host.ui, &cfg);
             populate_audio_ui(&host.ui, &cfg, &mic_device_values, &output_device_values);
             populate_general_ui(&host.ui, &cfg);
+            populate_desktop_ui(
+                &host.ui,
+                &cfg,
+                *speak_visible.borrow(),
+                *translate_visible.borrow(),
+            );
         }
 
         // Callback: Save model keys & provider settings (Speak + Translate Plan A/B)
@@ -956,11 +1118,186 @@ impl DesktopSettingsHost {
             });
         }
 
+        // Callback: Toggle desktop overlay HUD visibility (0=Speak, 1=Translate)
+        {
+            let acts = Rc::clone(&actions);
+            host.ui.on_toggle_desktop_hud(move |idx| {
+                acts.borrow_mut()
+                    .push(SettingsAction::ToggleDesktopHud(hud_from_index(idx)));
+            });
+        }
+
+        // Callback: Toggle desktop overlay click-through (lock/unlock)
+        {
+            let acts = Rc::clone(&actions);
+            host.ui.on_toggle_desktop_click_through(move || {
+                acts.borrow_mut()
+                    .push(SettingsAction::ToggleDesktopClickThrough);
+            });
+        }
+
+        // Callback: Start/cancel desktop global hotkey recording (0=speak, 1=translate, 2=lock, -1=cancel)
+        {
+            let ui_weak = host.ui.as_weak();
+            let rec_rc = Rc::clone(&recording_slot);
+            let acts = Rc::clone(&actions);
+            host.ui.on_start_hotkey_record(move |slot| {
+                let next = if (0..=2).contains(&slot) {
+                    Some(slot)
+                } else {
+                    None
+                };
+                let prev = *rec_rc.borrow();
+                *rec_rc.borrow_mut() = next;
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_desktop_recording_slot(next.unwrap_or(-1));
+                    if let Some(s) = next {
+                        ui.set_status_banner(
+                            format!(
+                                "正在录制「{}」快捷键，请按下组合键（按 Esc 取消）",
+                                hotkey_slot_label(s)
+                            )
+                            .into(),
+                        );
+                        ui.set_status_banner_level(0);
+                    } else if prev.is_some() {
+                        ui.set_status_banner("已取消录制快捷键".into());
+                        ui.set_status_banner_level(0);
+                    }
+                }
+                if prev.is_some() != next.is_some() {
+                    acts.borrow_mut()
+                        .push(SettingsAction::DesktopHotkeyRecordingChanged(next.is_some()));
+                }
+            });
+        }
+
+        // Callback: Clear a single desktop global hotkey
+        {
+            let ui_weak = host.ui.as_weak();
+            let cfg_rc = Rc::clone(&config);
+            let rec_rc = Rc::clone(&recording_slot);
+            let acts = Rc::clone(&actions);
+            let sv = Rc::clone(&speak_visible);
+            let tv = Rc::clone(&translate_visible);
+            host.ui.on_clear_desktop_hotkey(move |slot| {
+                let was_recording = rec_rc.borrow_mut().take().is_some();
+                {
+                    let mut cfg = cfg_rc.borrow_mut();
+                    set_desktop_hotkey_slot(&mut cfg.desktop, slot, String::new());
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_desktop_recording_slot(-1);
+                    populate_desktop_ui(&ui, &cfg_rc.borrow(), *sv.borrow(), *tv.borrow());
+                    ui.set_status_banner(
+                        format!("已清除「{}」快捷键", hotkey_slot_label(slot)).into(),
+                    );
+                    ui.set_status_banner_level(0);
+                }
+                if was_recording {
+                    acts.borrow_mut()
+                        .push(SettingsAction::DesktopHotkeyRecordingChanged(false));
+                }
+                acts.borrow_mut().push(SettingsAction::DesktopHotkeysChanged);
+            });
+        }
+
+        // Callback: Restore default desktop global hotkeys (Alt+1 / Alt+2 / Alt+3)
+        {
+            let ui_weak = host.ui.as_weak();
+            let cfg_rc = Rc::clone(&config);
+            let rec_rc = Rc::clone(&recording_slot);
+            let acts = Rc::clone(&actions);
+            let sv = Rc::clone(&speak_visible);
+            let tv = Rc::clone(&translate_visible);
+            host.ui.on_reset_desktop_hotkeys(move || {
+                let was_recording = rec_rc.borrow_mut().take().is_some();
+                let def = DesktopModeConfig::default();
+                {
+                    let mut cfg = cfg_rc.borrow_mut();
+                    cfg.desktop.hotkey_toggle_speak = def.hotkey_toggle_speak;
+                    cfg.desktop.hotkey_toggle_translate = def.hotkey_toggle_translate;
+                    cfg.desktop.hotkey_toggle_click_through = def.hotkey_toggle_click_through;
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_desktop_recording_slot(-1);
+                    populate_desktop_ui(&ui, &cfg_rc.borrow(), *sv.borrow(), *tv.borrow());
+                    ui.set_status_banner("已恢复默认桌面快捷键（Alt+1 / Alt+2 / Alt+3）".into());
+                    ui.set_status_banner_level(1);
+                }
+                if was_recording {
+                    acts.borrow_mut()
+                        .push(SettingsAction::DesktopHotkeyRecordingChanged(false));
+                }
+                acts.borrow_mut().push(SettingsAction::DesktopHotkeysChanged);
+            });
+        }
+
+        // Callback: Desktop overlay opacity slider
+        {
+            let ui_weak = host.ui.as_weak();
+            let cfg_rc = Rc::clone(&config);
+            let acts = Rc::clone(&actions);
+            host.ui.on_desktop_opacity_changed(move |val| {
+                let snapped = ((val * 20.0).round() / 20.0).clamp(0.30, 1.0);
+                cfg_rc.borrow_mut().desktop.opacity = snapped;
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_desktop_opacity(snapped);
+                    ui.set_desktop_opacity_text(
+                        format!("{}%", (snapped * 100.0).round() as i32).into(),
+                    );
+                }
+                acts.borrow_mut()
+                    .push(SettingsAction::DesktopOpacityChanged(snapped));
+            });
+        }
+
+        // Callback: Toggle desktop overlay always-on-top
+        {
+            let ui_weak = host.ui.as_weak();
+            let cfg_rc = Rc::clone(&config);
+            let acts = Rc::clone(&actions);
+            host.ui.on_toggle_desktop_always_on_top(move || {
+                let next = {
+                    let mut cfg = cfg_rc.borrow_mut();
+                    cfg.desktop.always_on_top = !cfg.desktop.always_on_top;
+                    cfg.desktop.always_on_top
+                };
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_desktop_always_on_top(next);
+                }
+                acts.borrow_mut()
+                    .push(SettingsAction::DesktopAlwaysOnTopChanged(next));
+            });
+        }
+
+        // Callback: Reset desktop overlay window position & size
+        {
+            let acts = Rc::clone(&actions);
+            host.ui.on_reset_desktop_window(move |idx| {
+                acts.borrow_mut()
+                    .push(SettingsAction::ResetDesktopWindow(hud_from_index(idx)));
+            });
+        }
+
+        // Callback: Close (hide) the in-VR Settings overlay without exiting the app
+        {
+            let acts = Rc::clone(&actions);
+            host.ui.on_close_vr_overlay(move || {
+                acts.borrow_mut().push(SettingsAction::CloseVrOverlay);
+            });
+        }
+
         // Initial render and present immediately so the desktop window appears crisp on startup.
         let mut me = Self {
             window,
             host,
             actions,
+            config,
+            speak_visible,
+            translate_visible,
+            recording_slot,
+            vr_frame_dirty: true,
         };
         let (w, h) = (me.host.surface.width(), me.host.surface.height());
         if let Some(rgba) = me.host.surface.render_if_needed() {
@@ -979,6 +1316,10 @@ impl DesktopSettingsHost {
         self.host.ui.set_status_banner_level(level);
     }
 
+    pub fn set_desktop_mode_active(&self, active: bool) {
+        self.host.ui.set_desktop_mode_active(active);
+    }
+
     pub fn update_usage(&self, snap: &UsageSnapshot) {
         populate_usage_ui(
             &self.host.ui,
@@ -995,6 +1336,51 @@ impl DesktopSettingsHost {
             .set_binding_translate(bindings.toggle_translate.as_str().into());
         self.host.ui.set_binding_click(bindings.ui_click.as_str().into());
         self.host.ui.set_binding_drag(bindings.ui_drag.as_str().into());
+        self.host.ui.set_binding_scroll(bindings.ui_scroll.as_str().into());
+    }
+
+    pub fn bring_to_front(&self) {
+        self.window.bring_to_front();
+    }
+
+    pub fn set_vr_overlay_visible(&mut self, visible: bool) {
+        self.host.ui.set_vr_overlay_visible(visible);
+        if visible {
+            self.vr_frame_dirty = true;
+        }
+    }
+
+    pub fn set_vr_resize_highlight(&self, highlight: bool) {
+        self.host.ui.set_vr_resize_highlight(highlight);
+    }
+
+    pub fn surface(&self) -> &OffscreenSurface {
+        &self.host.surface
+    }
+
+    pub fn aspect_ratio(&self) -> f32 {
+        (self.host.surface.width() as f32 / self.host.surface.height().max(1) as f32)
+            .clamp(0.8, 2.5)
+    }
+
+    /// Render any pending Slint dirty regions (syncing the desktop window too) and return
+    /// the RGBA8 buffer when the VR Settings overlay needs a texture upload.
+    pub fn render_and_take_vr_rgba(&mut self) -> Option<(u32, u32, &[u8])> {
+        let (w, h) = (self.host.surface.width(), self.host.surface.height());
+        if let Some(rgba) = self.host.surface.render_if_needed() {
+            self.window.present_rgba(w, h, rgba);
+            self.vr_frame_dirty = false;
+            return Some((w, h, self.host.surface.rgba_bytes()));
+        }
+        if self.vr_frame_dirty {
+            self.vr_frame_dirty = false;
+            return Some((w, h, self.host.surface.rgba_bytes()));
+        }
+        None
+    }
+
+    pub fn mark_vr_upload_failed(&mut self) {
+        self.vr_frame_dirty = true;
     }
 
     pub fn update_auto_launch(&self, connected: bool, enabled: bool) {
@@ -1002,14 +1388,15 @@ impl DesktopSettingsHost {
         self.host.ui.set_steamvr_auto_launch(enabled);
     }
 
-    /// Refresh general settings UI when config changes externally.
+    /// Refresh VR & desktop settings UI when config or HUD visibility changes externally.
     pub fn sync_pose_view(
         &self,
         cfg: &AppConfig,
-        _speak_visible: bool,
-        _translate_visible: bool,
+        speak_visible: bool,
+        translate_visible: bool,
     ) {
         populate_general_ui(&self.host.ui, cfg);
+        populate_desktop_ui(&self.host.ui, cfg, speak_visible, translate_visible);
     }
 
     /// Pump Win32 messages (optional when another window on the same thread already pumped),
@@ -1018,6 +1405,8 @@ impl DesktopSettingsHost {
         if self.window.is_closed() {
             return Vec::new();
         }
+        self.window
+            .set_recording_hotkey(self.recording_slot.borrow().is_some());
         if pump_os_messages {
             self.window.pump_events();
         }
@@ -1047,17 +1436,93 @@ impl DesktopSettingsHost {
                         .surface
                         .inject_pointer_scrolled(x, y, 0.0, steps as f32 * 40.0);
                 }
-                win32_settings::InputEvent::KeyDown { vk, ctrl_down } => {
+                win32_settings::InputEvent::KeyDown {
+                    vk,
+                    ctrl_down,
+                    alt_down,
+                    shift_down,
+                    win_down,
+                } => {
+                    let active_slot = *self.recording_slot.borrow();
+                    if let Some(slot) = active_slot {
+                        // Escape cancels hotkey recording.
+                        if vk == 0x1B {
+                            *self.recording_slot.borrow_mut() = None;
+                            self.window.set_recording_hotkey(false);
+                            self.host.ui.set_desktop_recording_slot(-1);
+                            self.set_banner("已取消录制快捷键", 0);
+                            self.actions
+                                .borrow_mut()
+                                .push(SettingsAction::DesktopHotkeyRecordingChanged(false));
+                            continue;
+                        }
+                        // Ignore lone modifier key presses while user holds Ctrl/Alt/Shift.
+                        if is_modifier_vk(vk as u32) {
+                            continue;
+                        }
+                        if let Some(spec) = HotkeySpec::from_capture(
+                            ctrl_down,
+                            alt_down,
+                            shift_down,
+                            win_down,
+                            vk as u32,
+                        ) {
+                            let canonical = spec.to_config_string();
+                            let display = spec.to_display_string();
+                            let cleared_other = {
+                                let mut cfg = self.config.borrow_mut();
+                                set_desktop_hotkey_slot(&mut cfg.desktop, slot, canonical)
+                            };
+                            *self.recording_slot.borrow_mut() = None;
+                            self.window.set_recording_hotkey(false);
+                            self.host.ui.set_desktop_recording_slot(-1);
+                            populate_desktop_ui(
+                                &self.host.ui,
+                                &self.config.borrow(),
+                                *self.speak_visible.borrow(),
+                                *self.translate_visible.borrow(),
+                            );
+                            let msg = if let Some(other) = cleared_other {
+                                format!(
+                                    "已将「{}」设为 {}（原「{}」的重复绑定已清除）",
+                                    hotkey_slot_label(slot),
+                                    display,
+                                    other
+                                )
+                            } else {
+                                format!("已将「{}」设为 {}", hotkey_slot_label(slot), display)
+                            };
+                            self.set_banner(msg, 1);
+                            self.actions
+                                .borrow_mut()
+                                .push(SettingsAction::DesktopHotkeyRecordingChanged(false));
+                            self.actions
+                                .borrow_mut()
+                                .push(SettingsAction::DesktopHotkeysChanged);
+                        } else {
+                            self.set_banner(
+                                "普通按键请搭配 Ctrl / Alt / Shift 使用（或单独按 F1~F12）",
+                                3,
+                            );
+                        }
+                        continue;
+                    }
                     if let Some(key) = win32_settings::map_vk_to_slint_key(vk, ctrl_down) {
                         self.host.surface.inject_key_pressed(key);
                     }
                 }
                 win32_settings::InputEvent::KeyUp { vk, ctrl_down } => {
+                    if self.recording_slot.borrow().is_some() {
+                        continue;
+                    }
                     if let Some(key) = win32_settings::map_vk_to_slint_key(vk, ctrl_down) {
                         self.host.surface.inject_key_released(key);
                     }
                 }
                 win32_settings::InputEvent::CharInput { ch, ctrl_down } => {
+                    if self.recording_slot.borrow().is_some() {
+                        continue;
+                    }
                     if !ctrl_down && !ch.is_control() {
                         let s = SharedString::from(ch.to_string());
                         self.host.surface.inject_key_pressed(s.clone());
@@ -1067,6 +1532,13 @@ impl DesktopSettingsHost {
                 win32_settings::InputEvent::FocusChanged(active) => {
                     self.host.surface.inject_window_active(active);
                     if !active {
+                        if self.recording_slot.borrow_mut().take().is_some() {
+                            self.window.set_recording_hotkey(false);
+                            self.host.ui.set_desktop_recording_slot(-1);
+                            self.actions
+                                .borrow_mut()
+                                .push(SettingsAction::DesktopHotkeyRecordingChanged(false));
+                        }
                         self.host
                             .surface
                             .inject_key_released(SharedString::from(Key::Control));
@@ -1077,11 +1549,14 @@ impl DesktopSettingsHost {
                 }
             }
         }
+        self.window
+            .set_recording_hotkey(self.recording_slot.borrow().is_some());
 
         let needs_repaint = self.window.take_needs_repaint();
         let (w, h) = (self.host.surface.width(), self.host.surface.height());
         if let Some(rgba) = self.host.surface.render_if_needed() {
             self.window.present_rgba(w, h, rgba);
+            self.vr_frame_dirty = true;
         } else if needs_repaint {
             let rgba = self.host.surface.rgba_bytes();
             self.window.present_rgba(w, h, rgba);
@@ -1093,6 +1568,7 @@ impl DesktopSettingsHost {
             let (w, h) = (self.host.surface.width(), self.host.surface.height());
             if let Some(rgba) = self.host.surface.render_if_needed() {
                 self.window.present_rgba(w, h, rgba);
+                self.vr_frame_dirty = true;
             }
         }
         drained

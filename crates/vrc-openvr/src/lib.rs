@@ -15,9 +15,11 @@ use vrc_core::{HudKind, WindowAnchorMode};
 pub const OVERLAY_APP_KEY: &str = "vrcmutehelper.overlay";
 pub const OVERLAY_KEY_SPEAK: &str = "vrcmutehelper.speak";
 pub const OVERLAY_KEY_TRANSLATE: &str = "vrcmutehelper.translate";
+pub const OVERLAY_KEY_SETTINGS: &str = "vrcmutehelper.settings";
 pub const OVERLAY_KEY_CURSOR: &str = "vrcmutehelper.cursor";
 
 pub const SORT_ORDER_HUD: u32 = 100;
+pub const SORT_ORDER_SETTINGS: u32 = 105;
 pub const SORT_ORDER_CURSOR: u32 = 110;
 
 pub const ACTION_SET_MAIN: &str = "/actions/main";
@@ -25,6 +27,7 @@ pub const ACTION_TOGGLE_SPEAK: &str = "/actions/main/in/ToggleSpeakWindow";
 pub const ACTION_TOGGLE_TRANSLATE: &str = "/actions/main/in/ToggleTranslateWindow";
 pub const ACTION_UI_CLICK: &str = "/actions/main/in/UiClick";
 pub const ACTION_UI_DRAG: &str = "/actions/main/in/UiDrag";
+pub const ACTION_UI_SCROLL: &str = "/actions/main/in/UiScroll";
 pub const ACTION_POINTER_POSE: &str = "/actions/main/in/PointerPose";
 
 pub const INPUT_SOURCE_LEFT_HAND: &str = "/user/hand/left";
@@ -56,6 +59,9 @@ pub struct HandInputState {
     pub ui_drag_active: bool,
     pub ui_drag: bool,
     pub ui_drag_changed: bool,
+    pub ui_scroll_active: bool,
+    pub ui_scroll_x: f32,
+    pub ui_scroll_y: f32,
     pub pose_valid: bool,
     pub origin: glam::Vec3,
     pub forward: glam::Vec3,
@@ -87,6 +93,7 @@ pub struct SteamVrBindingSnapshot {
     pub toggle_translate: String,
     pub ui_click: String,
     pub ui_drag: String,
+    pub ui_scroll: String,
 }
 
 impl SteamVrBindingSnapshot {
@@ -96,7 +103,8 @@ impl SteamVrBindingSnapshot {
             toggle_speak: msg.clone(),
             toggle_translate: msg.clone(),
             ui_click: msg.clone(),
-            ui_drag: msg,
+            ui_drag: msg.clone(),
+            ui_scroll: msg,
         }
     }
 

@@ -14,6 +14,7 @@
     { "name": "/actions/main/in/ToggleTranslateWindow", "type": "boolean" },
     { "name": "/actions/main/in/UiClick", "type": "boolean" },
     { "name": "/actions/main/in/UiDrag", "type": "boolean" },
+    { "name": "/actions/main/in/UiScroll", "type": "vector2" },
     { "name": "/actions/main/in/PointerPose", "type": "pose" }
   ],
   "action_sets": [
@@ -27,6 +28,7 @@
       "/actions/main/in/ToggleTranslateWindow": "开关 Translate 窗口",
       "/actions/main/in/UiClick": "HUD 点击按钮",
       "/actions/main/in/UiDrag": "HUD 拖拽移动/缩放",
+      "/actions/main/in/UiScroll": "HUD 页面滚动",
       "/actions/main/in/PointerPose": "手柄射线位姿"
     },
     {
@@ -36,6 +38,7 @@
       "/actions/main/in/ToggleTranslateWindow": "Toggle Translate HUD",
       "/actions/main/in/UiClick": "HUD Click",
       "/actions/main/in/UiDrag": "HUD Move / Resize",
+      "/actions/main/in/UiScroll": "HUD Scroll",
       "/actions/main/in/PointerPose": "Controller Pointer Pose"
     }
   ]

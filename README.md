@@ -1,92 +1,78 @@
 # VRCMuteHelper
 
-基于 **Rust + [Slint](https://docs.rs/slint) + OpenVR** 的 VRChat 轻量级语音辅助 Overlay 工具。采用“UI 归 UI（`.slint` 声明式界面）、逻辑归逻辑（Rust Cargo Workspace）”的分层架构，并通过 Slint 的纯 CPU 离屏渲染（[SoftwareRenderer](https://docs.rs/i-slint-renderer-software)）向 SteamVR 提交纹理，最大程度避免与 VRChat 争抢显卡资源。
+一款专为 **VRChat** 打造的轻量级语音转文字与实时多语翻译悬浮窗助手——同时支持 **SteamVR（VR 模式）** 与 **VRChat Desktop（桌面模式）**，无言势与跨语种社交的省心伴侣。
+
+- **极致轻量、零显存争抢**：单文件绿色运行，纯 CPU 按需脏区渲染，空闲几乎零占用，绝不和 VRChat 抢显卡。
+- **开窗才采音、本地静音过滤**：窗口关闭即停麦停流；内置本地人声检测，不说话不上传，大幅省流省费用。
+- **VR / 桌面双模式无缝适配**：开 SteamVR 自动进入 VR 悬浮面板，不开 SteamVR 直接进入桌面透明置顶悬浮窗。
+
+---
+
+## 界面预览
+
+<!--
+放上你的两张截图或演示视频即可展示，例如：
+| 游戏内悬浮窗效果 | 控制台设置界面 |
+| :---: | :---: |
+| ![HUD 悬浮窗预览](assets/screenshots/hud_preview.png) | ![控制台预览](assets/screenshots/settings_console.png) |
+-->
+
+> 💡 *截图 / 演示视频待补充（可直接替换上方占位，或在 GitHub 编辑器中拖入截图 / MP4 视频）。*
+
+---
 
 ## 核心功能
 
-- **Speak 窗口（我说 → 字幕发往 VRC）**：平时常关、零采集；通过独立 SteamVR 按键唤出后才启动麦克风采集与中/英文语音转文字。默认开启**自动发送**（本地 VAD 静音结束立即触发云端 `finish-task` 结句并上屏），也可取消勾选改为手动点击「发送到 Chatbox」；自动与手动发送共享 **10 秒两句防覆盖拼接**（`prev\ncurr`，超 144 字则单发新句）及 144 字硬截断保护，通过 [VRChat OSC](https://docs.vrchat.com/docs/osc-overview) 直发上屏，不做翻译。
-- **Translate 窗口（别人说 → 说话人分离 + 实时翻译）**：通过另一套独立 SteamVR 按键开关；捕获 `VRChat.exe` 进程音频（支持回退播放设备环回）并前置本地静音检测（VAD），支持**同传模式**（`qwen3.8-livetranslate-flash-realtime`，原生 `S1/S2/S3` 说话人分离）与**先转文字后翻译模式**（`qwen-audio-3.1-asr-flash-streaming` 原文秒出 + `qwen-mt-flash` / `deepseek-v4.1-flash` 等流式补齐译文），普通话自动单行直显原文、粤语及外语实时翻译。
-- **双 HUD 自由布局与桌面控制台**：支持 **相对 VRC 世界固定（默认）** 与 **相对头显画面固定** 两种锚定方式（世界模式下剔除头显翻滚角 Roll、保留水平与俯仰，每次打开或重置自动锚定到眼前），支持手柄射线点击按钮、直接拖拽移动与拉边缩放；配套原生 Win32 + Slint 软渲染桌面控制窗（`模型设置` / `音频与 VAD` / `通用设置` 三标签），统一「阿里百炼配置」API Key、实时 Token 费用统计、实时读取 SteamVR 按键绑定/一键打开绑定页与教程，以及「随 SteamVR 自动启动」开关。
-- **云端优先、本地可无缝切换**：AI 语音与翻译后端以 Rust Trait 彻底解耦；当前 Speak 通道内置阿里云百炼 `qwen-audio-3.1-asr-flash-streaming / message`，并在「自身语音转文字」卡片预留「本地模型或中转站（待实现）」切换入口。
+### 1. 语音转文字 & 多语翻译发往 Chatbox（Speak）
+- **无言势友好**：动嘴说话即可实时转成带标点的字幕，通过 VRChat OSC 自动发送到头顶聊天框（Chatbox），也可取消「自动发送」改为预览确认后手动发送。
+- **一键并发多语翻译**：在悬浮窗上直接勾选 **英语 / 日语 / 韩语**，说话后自动并发翻译并附带原文一起上屏。
+- **10 秒两句防覆盖**：短时间连续说两句时自动保留上一句并按语种分组排版（译文置顶、中文置底），避免新话瞬间冲掉前一句；自动处理 VRChat 144 字长度上限。
+- **实时状态与波形**：顶栏展示麦克风名称、实时音量波形条与字数计数，随时掌控收音状态。
 
-## 项目目录结构
+### 2. 听别人说话 → 实时字幕翻译（Translate）
+- **只抓 VRChat 游戏声音**：直接捕获 `VRChat.exe` 进程音频（也支持切换为播放设备环回），浏览器音乐、Discord 语音不会串进翻译里。
+- **双翻译模式自由切换**：
+  - **同传模式（推荐多人房）**：自带 `S1 / S2 / S3` 彩色说话人区分标签，多人同时聊天也能一眼分清谁在说话，边听边出译文。
+  - **先转文字后翻译模式（极省钱）**：原文下方秒出、译文上方流式补齐，支持选用 `qwen-mt-flash`、`deepseek-v4.1-flash` 等文本模型优化口语与二次元意译。
+- **普通话免翻译直显**：识别到普通话时自动单行直接显示原文（不走多余翻译、零翻译费），粤语及外语正常实时翻译，可一键隐藏或显示原文。
 
-```text
-VRCMuteHelper/
-├── README.md                         # 项目总览与文档导航
-├── doc/                              # 分模块设计文档
-│   ├── 01-architecture.md            # 总体架构、Rust + Slint 技术选型与 Workspace 分层
-│   ├── 02-openvr-and-input.md        # OpenVR FFI 桥接、actions.json 双键位与手柄拖拽缩放算法
-│   ├── 03-slint-ui-and-render.md     # Slint UI/逻辑分离、离屏软渲染管线与 VR 射线事件注入
-│   ├── 04-audio-and-vad.md           # 麦克风采集、WASAPI VRChat.exe 进程环回与前置 VAD
-│   ├── 05-speech-and-translation.md  # Provider Trait 抽象、百炼实时接口与本地 BaseUrl 迁移
-│   └── 06-osc-and-config.md          # VRChat OSC 协议、config.json 规范与异常边界
-├── ui/                               # 纯 Slint 声明式界面目录（speak_hud / translate_hud / settings）
-├── crates/                           # Rust Cargo Workspace 各业务模块（逻辑归逻辑）
-│   ├── vrc-app/                      # 程序入口、tokio 运行时、Speak / Translate 会话编排、3D 预览与原生 Win32 桌面设置宿主
-│   ├── vrc-core/                     # 配置模型、共享 Token 计费统计（usage.json）、事件通道、OSC 客户端与日志
-│   ├── vrc-openvr/                   # OpenVR 动态加载、Overlay/Input 封装、射线求交与拖拽缩放状态机
-│   ├── vrc-render/                   # Slint MinimalSoftwareWindow 离屏渲染器、Win32 剪贴板与纹理缓冲
-│   ├── vrc-audio/                    # 麦克风采集（cpal）、WASAPI 进程/播放设备环回（loopback）、重采样与本地神经网 VAD
-│   └── vrc-speech/                   # STT / 翻译 Trait、百炼 Qwen-Audio 3.1 / LiveTranslate 3.8 / 文本 SSE 翻译客户端
-├── assets/
-│   ├── openvr/                       # SteamVR vrcmutehelper.vrmanifest、actions.json 与默认手柄绑定
-│   └── fonts/                        # 中/日/英回退字体
-└── scripts/
-    └── package-release.ps1           # Windows --release 编译与绿色 zip 打包脚本
-```
+### 3. VR 模式 & 桌面模式双支持
 
-## 分模块设计文档导航
+#### 🥽 SteamVR 模式
+- **两种空间固定方式**：支持 **相对 VRC 世界固定（默认，转头面板不动）** 与 **相对头显画面固定** 随时切换。
+- **自由交互排版**：手柄射线直接点击按钮，按住握持键拖移位置、拉四边单向调宽调高、拉四角等比缩放，支持一键锁定防误触。
+- **VR 空间内便捷绑键**：支持在控制台实时查看 SteamVR 按键绑定、一键在 **VR 仪表盘** 中打开绑定页面，以及「随 SteamVR 自动启动」。
 
-| 文档 | 内容范围 |
-| :--- | :--- |
-| [01-architecture.md](doc/01-architecture.md) | 总体架构分层、Rust + Slint 选型依据、Cargo Workspace 依赖与核心数据流 |
-| [02-openvr-and-input.md](doc/02-openvr-and-input.md) | OpenVR 初始化、HMD 相对变换、`actions.json` 双键位与手柄射线拖移/缩放状态机 |
-| [03-slint-ui-and-render.md](doc/03-slint-ui-and-render.md) | `.slint` 声明式界面规范、`MinimalSoftwareWindow` + `SoftwareRenderer` 离屏渲染与射线事件注入 |
-| [04-audio-and-vad.md](doc/04-audio-and-vad.md) | 麦克风与 `VRChat.exe` WASAPI 进程级环回捕获、16kHz PCM 重采样与本地 VAD 省流策略 |
-| [05-speech-and-translation.md](doc/05-speech-and-translation.md) | `SpeechToTextProvider` / `LiveTranslateProvider` Trait 抽象、阿里云百炼接入与本地 `base_url` 迁移 |
-| [06-osc-and-config.md](doc/06-osc-and-config.md) | VRChat Chatbox OSC 协议规范、发送限流、`config.json` Schema 与异常兜底 |
+#### 🖥️ VRChat Desktop 桌面模式
+- **透明置顶不抢焦点**：不开 SteamVR 启动时自动进入桌面模式，Speak / Translate 以圆角半透明悬浮窗置顶显示，唤出与操作不打断 VRChat 键鼠控制（单屏建议 VRChat 设为无边框窗口化 / 窗口化，双屏可直接拖到副屏）。
+- **锁定即鼠标穿透**：点悬浮窗「锁定」或按快捷键后，鼠标完全穿透悬浮窗，完全不影响游戏中转动视角与点击。
+- **全局快捷键在线录制**：在 VRChat 画面内全局生效，默认 `Alt + 1` 开关 Speak、`Alt + 2` 开关 Translate、`Alt + 3` 切换鼠标穿透，可在「桌面模式设置」中自由录制修改与调节透明度。
 
-## 实施路线（Roadmap）
+### 4. 清晰可控的用量统计与配置
+- 控制台四标签分区管理（**模型设置** / **音频与 VAD** / **VR模式设置** / **桌面模式设置**）。
+- 统一配置阿里云百炼 API Key，内置 **5 分钟申请教程** 与官网直达按钮。
+- 顶部常驻 **本次 / 今日 / 本月** 真实 Token 消耗与精确人民币费用统计，花多少钱一目了然。
 
-1. **Phase 1 — Rust Workspace 与双 HUD 骨架** ✅：搭建 Cargo Workspace、Slint 离屏 `SoftwareRenderer`（系统字体支持中日粤动态渲染）、OpenVR 双窗口显隐、SteamVR `.vrmanifest` + 双独立按键与 `config.json` 原子读写。
-2. **Phase 2 — 手柄射线交互与 OSC 联调** ✅：打通解析射线-平面求交（`intersect_hud_quad`）→ 独立 `32×32` 准星 Overlay → Slint 虚拟指针注入、Speak/Translate 按钮点击、双窗口拖移与四边单向调宽/调高 + 四角等比实时缩放、D3D11 `ID3D11Texture2D` + `SetOverlayTexture` 稳定上传、VRChat OSC 发送及 `--debug` 文件日志（`logs/debug.log`）。
-3. **Phase 3 — Speak 语音识别闭环与桌面控制窗** ✅：
-   - 接入 Windows 麦克风（`cpal` WASAPI）、`rubato` 16kHz 重采样、纯 Rust 神经网本地 VAD（`earshot` + 300ms Pre-roll / 800ms Hangover + 静音门限）与阿里云百炼 `qwen-audio-3.1-asr-flash-streaming / message` 全双工流式识别。
-   - 实现 `SpeechEnd` 立即 `finish-task` 零停顿结句 + 多会话 `session_id` 隔离、`generation` 代次 0 延迟打断取消、默认开启「自动发送」与 10 秒 2 句防覆盖拼接（`prev\ncurr`）、144 字硬截断停识、Speak 顶栏实时状态灯 / 麦克风名 / 14 柱波形图。
-   - 落地原生 Win32 + Slint 软渲染桌面控制窗（`模型设置` / `音频与 VAD` / `通用设置` 三标签、统一「阿里百炼配置」与引导申请 API Key 弹窗），以及基于百炼服务端实返 Token 的精准费用统计（`usage.json`，跨日/跨月自动归零），VR 与 `--preview` 双模式共享闭环。
-4. **Phase 4 — Translate 监听翻译双模式闭环** ✅：
-   - 接入 `VRChat.exe` WASAPI 进程级环回捕获（`ActivateAudioInterfaceAsync`，每 2 秒探测重连，失败可切换播放设备环回）与 50ms 静音泵驱动本地 VAD 结句。
-   - 落地双模式热切换：**同传模式**（`qwen3.8-livetranslate-flash-realtime` 强制纯文本输出、原生 `S1/S2/S3` 多人分离、会话累计 Token 差值精准计费）与**先转文字后翻译模式**（`qwen-audio-3.1-asr-flash-streaming` 原文下方秒出 + `"译文中…"` 上方占位流式补齐，支持 `qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）。
-   - 支持普通话单行直显原文（排除粤语）、VR 字幕窗顶栏「原文 / 清空 / 锁定 / 关闭」控制，以及 Speak + Translate 共享 `SharedUsageStore` 统计。
-5. **Phase 5 — 系统托盘与体验打磨** 🔜：补齐 Windows 系统托盘最小化常驻与右键菜单，并将字号配置接入 `config.json`。
+---
 
-## 调试运行方式
+## 快速上手
 
-```powershell
-# 桌面 3D 预览模式（无需 SteamVR / 头显，同时打开桌面设置窗；Speak 窗默认开启本机首选麦克风 + 波形 + 百炼识别；快捷键 1/2/Space/O/R/Esc）
-# 也可直接在桌面设置窗的「模型设置」页粘贴保存 API Key（写入 %AppData%\VRCMuteHelper\config.json）
-$env:DASHSCOPE_API_KEY="sk-你的百炼Key"
-cargo run --bin VRCMuteHelper -- --preview
+1. **下载并运行**：前往 Releases 下载压缩包解压，双击运行 `VRCMuteHelper.exe`。
+2. **在 VRChat 中开启 OSC**：打开游戏内轮盘菜单 → `Options` → `OSC` → 开启 `Enabled`（用于接收 Speak 发出的 Chatbox 字幕）。
+3. **填写 API Key**：在控制台 **「模型设置」** 页粘贴阿里云百炼 API Key（新用户可点 `?` 查看内置 5 分钟申请教程），点击 **「保存并热生效」**。
+4. **开始使用**：
+   - **VR 玩家**：先启动 SteamVR，再到控制台 **「VR模式设置」** 绑定开关按键（支持一键在 VR 内打开 SteamVR 绑定页）。
+   - **桌面玩家**：直接运行程序即可进入桌面模式，按 `Alt + 1` 开关语音转文字、`Alt + 2` 开关实时翻译、`Alt + 3` 切换鼠标穿透（可在 **「桌面模式设置」** 自定义）。
 
-# 正常 VR 模式（连接 SteamVR + 同步打开桌面设置窗，按手柄绑定键唤出 HUD 后启动麦克风采集）
-cargo run --bin VRCMuteHelper
+---
 
-# 开启详细调试日志（终端仅输出 INFO/WARN/ERROR，全量 DEBUG 写入 logs/debug.log）
-cargo run --bin VRCMuteHelper -- --preview --debug
+## 架构设计、编译与开发文档
 
-# 打包 Windows Release 绿色发布包（输出 dist/VRCMuteHelper-v0.1.0-win64.zip，Release 下自动隐藏命令行黑窗）
-powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
+如果你对项目架构、模块划分、源码编译与测试感兴趣，请查阅设计文档：
 
-# 日常离线全量测试（100% 离线 Mock，不调用百炼 API，零费用）
-cargo test --workspace
-
-# 仅在怀疑语音或翻译模块异常时手动触发的百炼真机诊断单测
-cargo test -p vrc-speech -- --ignored --nocapture live_paraformer_smoke
-cargo test -p vrc-speech -- --ignored --nocapture live_translate_smoke
-cargo test -p vrc-speech -- --ignored --nocapture cascade_translate_smoke
-```
-
-## 后续打磨待办（UI / 体验）
-
-- **字号配置联动**：[ui/translate_hud.slint](ui/translate_hud.slint) 已改为说话人左置分栏并放大译文（`30px`）/ 原文（`22px`）字号；后续结合真实语音/字幕测试微调 [ui/speak_hud.slint](ui/speak_hud.slint) 并将两窗口字号接入 `config.json` 中的 `font_size`。
+- **[01. 总体架构、目录结构、Roadmap 与开发调试指南](doc/01-architecture.md)**
+- [02. OpenVR 桥接、双独立键位与手柄交互设计](doc/02-openvr-and-input.md)
+- [03. Slint UI 分离设计、离屏软渲染与桌面悬浮窗](doc/03-slint-ui-and-render.md)
+- [04. 音频捕获与前置 VAD 管线设计](doc/04-audio-and-vad.md)
+- [05. AI 语音识别、说话人分离与翻译抽象层](doc/05-speech-and-translation.md)
+- [06. VRChat OSC 协议、持久化配置与异常边界](doc/06-osc-and-config.md)

@@ -39,6 +39,7 @@ pub struct AppConfig {
     pub speak_provider: SpeakProviderConfig,
     pub translate_provider: TranslateProviderConfig,
     pub windows: WindowsConfig,
+    pub desktop: DesktopModeConfig,
 }
 
 impl Default for AppConfig {
@@ -49,6 +50,7 @@ impl Default for AppConfig {
             speak_provider: SpeakProviderConfig::default(),
             translate_provider: TranslateProviderConfig::default(),
             windows: WindowsConfig::default(),
+            desktop: DesktopModeConfig::default(),
         }
     }
 }
@@ -264,6 +266,7 @@ pub struct WindowsConfig {
     pub anchor_mode: WindowAnchorMode,
     pub speak: SpeakWindowConfig,
     pub translate: TranslateWindowConfig,
+    pub settings: SettingsVrWindowConfig,
 }
 
 impl Default for WindowsConfig {
@@ -272,6 +275,34 @@ impl Default for WindowsConfig {
             anchor_mode: WindowAnchorMode::World,
             speak: SpeakWindowConfig::default(),
             translate: TranslateWindowConfig::default(),
+            settings: SettingsVrWindowConfig::default(),
+        }
+    }
+}
+
+/// Persisted VR pose for the in-VR Settings overlay panel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SettingsVrWindowConfig {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub offset_z: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
+    pub width_meters: f32,
+    pub opacity: f32,
+}
+
+impl Default for SettingsVrWindowConfig {
+    fn default() -> Self {
+        Self {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            offset_z: -0.92,
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            width_meters: 0.58,
+            opacity: 0.94,
         }
     }
 }
@@ -338,6 +369,80 @@ impl Default for TranslateWindowConfig {
             font_size: 20.0,
             max_visible_lines: 5,
             locked: false,
+        }
+    }
+}
+
+/// Persisted geometry and lock state for a floating desktop overlay window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DesktopWindowRect {
+    /// Saved screen X coordinate (`None` = auto-place on primary monitor work area).
+    pub x: Option<i32>,
+    /// Saved screen Y coordinate (`None` = auto-place on primary monitor work area).
+    pub y: Option<i32>,
+    pub width: u32,
+    pub height: u32,
+    /// When `true` in Desktop Mode, the overlay becomes click-through (`WS_EX_TRANSPARENT`).
+    pub locked: bool,
+}
+
+impl Default for DesktopWindowRect {
+    fn default() -> Self {
+        Self::speak_default()
+    }
+}
+
+impl DesktopWindowRect {
+    pub fn speak_default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: 700,
+            height: 290,
+            locked: false,
+        }
+    }
+
+    pub fn translate_default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: 760,
+            height: 360,
+            locked: false,
+        }
+    }
+}
+
+/// Configuration for VRChat Desktop Mode (non-VR floating layered overlays + global hotkeys).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DesktopModeConfig {
+    /// Global hotkey to toggle the desktop Speak overlay (empty string disables).
+    pub hotkey_toggle_speak: String,
+    /// Global hotkey to toggle the desktop Translate overlay (empty string disables).
+    pub hotkey_toggle_translate: String,
+    /// Global hotkey to toggle mouse click-through / lock on desktop overlays (empty string disables).
+    pub hotkey_toggle_click_through: String,
+    /// Master opacity (0.30..=1.0) applied to desktop layered overlays.
+    pub opacity: f32,
+    /// Keep desktop overlays always-on-top (`HWND_TOPMOST`).
+    pub always_on_top: bool,
+    pub speak: DesktopWindowRect,
+    pub translate: DesktopWindowRect,
+}
+
+impl Default for DesktopModeConfig {
+    fn default() -> Self {
+        Self {
+            hotkey_toggle_speak: "Alt+1".to_string(),
+            hotkey_toggle_translate: "Alt+2".to_string(),
+            hotkey_toggle_click_through: "Alt+3".to_string(),
+            opacity: 0.90,
+            always_on_top: true,
+            speak: DesktopWindowRect::speak_default(),
+            translate: DesktopWindowRect::translate_default(),
         }
     }
 }
@@ -473,5 +578,12 @@ mod tests {
                 .as_deref(),
             Some("sk-test-123")
         );
+        assert_eq!(cfg.desktop.hotkey_toggle_speak, "Alt+1");
+        assert_eq!(cfg.desktop.hotkey_toggle_translate, "Alt+2");
+        assert_eq!(cfg.desktop.hotkey_toggle_click_through, "Alt+3");
+        assert!(cfg.desktop.always_on_top);
+        assert!((cfg.desktop.opacity - 0.90).abs() < 1e-6);
+        assert!(!cfg.desktop.speak.locked);
+        assert!(!cfg.desktop.translate.locked);
     }
 }

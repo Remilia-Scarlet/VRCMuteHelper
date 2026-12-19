@@ -208,21 +208,21 @@ component ScrollbarTrack inherits Rectangle {
     in property <length> view-height;
     in-out property <length> viewport-y;
 
-    width: 8px;
-    border-radius: 4px;
+    width: 12px;
+    border-radius: 6px;
     background: #1b2436;
     visible: root.content-height > root.view-height + 1px;
 
     property <float> max-scroll: Math.max(1.0, (root.content-height - root.view-height) / 1px);
-    property <length> thumb-h: Math.max(28px, root.height * (root.view-height / Math.max(1px, root.content-height)));
+    property <length> thumb-h: Math.max(32px, root.height * (root.view-height / Math.max(1px, root.content-height)));
     property <float> scroll-ratio: Math.max(0.0, Math.min(1.0, (-root.viewport-y / 1px) / root.max-scroll));
 
     Rectangle {
-        x: 1px;
+        x: 2px;
         y: (root.height - root.thumb-h) * root.scroll-ratio;
-        width: parent.width - 2px;
+        width: parent.width - 4px;
         height: root.thumb-h;
-        border-radius: 3px;
+        border-radius: 4px;
         background: sb-touch.has-hover || sb-touch.pressed ? Theme.accent-primary : #5a6d8e;
     }
 
@@ -239,9 +239,9 @@ component ScrollbarTrack inherits Rectangle {
 
 export component SettingsWindow inherits Window {
     title: "VRCMuteHelper 控制台";
-    preferred-width: 780px;
+    preferred-width: 840px;
     preferred-height: 720px;
-    min-width: 640px;
+    min-width: 720px;
     min-height: 440px;
     background: #101520;
     default-font-family: "Microsoft YaHei UI";
@@ -249,7 +249,7 @@ export component SettingsWindow inherits Window {
     in property <string> config-path: "";
     in-out property <string> status-banner: "";
     in-out property <int> status-banner-level: 0; // 0=neutral, 1=ok, 3=err
-    in-out property <int> active-tab: 0; // 0=models, 1=audio-vad, 2=vr-pose
+    in-out property <int> active-tab: 0; // 0=models, 1=audio-vad, 2=vr-mode, 3=desktop-mode
 
     // Live speech token usage & exact CNY cost stats bar
     in property <string> usage-session-text: "0 tok (¥0.000)";
@@ -291,7 +291,7 @@ export component SettingsWindow inherits Window {
     in property <string> vad-hangover-text: "800 ms";
     in property <string> vad-preroll-text: "300 ms";
 
-    // General settings controls
+    // VR mode settings controls
     in-out property <int> anchor-mode: 0; // 0=相对VRC世界固定, 1=相对头显画面固定
     in-out property <bool> anchor-mode-dropdown-open: false;
     in-out property <bool> steamvr-auto-launch: false;
@@ -301,6 +301,23 @@ export component SettingsWindow inherits Window {
     in property <string> binding-translate: "未连接 SteamVR";
     in property <string> binding-click: "未连接 SteamVR";
     in property <string> binding-drag: "未连接 SteamVR";
+    in property <string> binding-scroll: "未连接 SteamVR";
+    in property <bool> vr-overlay-visible: false;
+    in property <bool> vr-resize-highlight: false;
+
+    // Desktop mode settings controls
+    in property <bool> desktop-mode-active: false;
+    in property <bool> desktop-speak-visible: false;
+    in property <bool> desktop-translate-visible: false;
+    in property <bool> desktop-click-through-locked: false;
+    in property <string> desktop-lock-status-text: "可拖拽 / 可点击";
+    in property <string> desktop-hotkey-speak: "Alt + 1";
+    in property <string> desktop-hotkey-translate: "Alt + 2";
+    in property <string> desktop-hotkey-click-through: "Alt + 3";
+    in-out property <int> desktop-recording-slot: -1; // -1=idle, 0=speak, 1=translate, 2=click-through
+    in-out property <float> desktop-opacity: 0.90;
+    in property <string> desktop-opacity-text: "90%";
+    in-out property <bool> desktop-always-on-top: true;
 
     callback save-models-clicked;
     callback open-bailian-console;
@@ -318,6 +335,15 @@ export component SettingsWindow inherits Window {
     callback open-steamvr-bindings;
     callback toggle-steamvr-auto-launch;
     callback save-config-clicked;
+    callback toggle-desktop-hud(int);
+    callback toggle-desktop-click-through;
+    callback start-hotkey-record(int);
+    callback clear-desktop-hotkey(int);
+    callback reset-desktop-hotkeys;
+    callback desktop-opacity-changed(float);
+    callback toggle-desktop-always-on-top;
+    callback reset-desktop-window(int);
+    callback close-vr-overlay;
 
     VerticalLayout {
         padding: 18px;
@@ -362,41 +388,71 @@ export component SettingsWindow inherits Window {
                 }
 
                 HorizontalLayout {
-                    spacing: 8px;
+                    spacing: 6px;
                     alignment: end;
 
                     TabButton {
-                        width: 102px;
+                        width: 86px;
                         y: (parent.height - self.height) / 2;
                         label: "模型设置";
                         active: root.active-tab == 0;
                         clicked => {
+                            if (root.desktop-recording-slot != -1) {
+                                root.start-hotkey-record(-1);
+                            }
                             root.active-tab = 0;
                             body-flick.content-y = 0px;
                         }
                     }
 
                     TabButton {
-                        width: 102px;
+                        width: 96px;
                         y: (parent.height - self.height) / 2;
                         label: "音频与 VAD";
                         active: root.active-tab == 1;
                         clicked => {
+                            if (root.desktop-recording-slot != -1) {
+                                root.start-hotkey-record(-1);
+                            }
                             root.active-tab = 1;
                             body-flick.content-y = 0px;
                         }
                     }
 
                     TabButton {
-                        width: 102px;
+                        width: 108px;
                         y: (parent.height - self.height) / 2;
-                        label: "通用设置";
+                        label: "VR模式设置";
                         active: root.active-tab == 2;
                         clicked => {
+                            if (root.desktop-recording-slot != -1) {
+                                root.start-hotkey-record(-1);
+                            }
                             root.active-tab = 2;
                             root.anchor-mode-dropdown-open = false;
                             body-flick.content-y = 0px;
                         }
+                    }
+
+                    TabButton {
+                        width: 118px;
+                        y: (parent.height - self.height) / 2;
+                        label: "桌面模式设置";
+                        active: root.active-tab == 3;
+                        clicked => {
+                            root.active-tab = 3;
+                            body-flick.content-y = 0px;
+                        }
+                    }
+
+                    if root.vr-overlay-visible : ActionButton {
+                        width: 58px;
+                        height: 36px;
+                        y: (parent.height - self.height) / 2;
+                        label: "关闭";
+                        base-color: Theme.accent-danger;
+                        hover-color: Theme.accent-danger-hover;
+                        clicked => { root.close-vr-overlay(); }
                     }
                 }
             }
@@ -410,12 +466,13 @@ export component SettingsWindow inherits Window {
             body-flick := Flickable {
                 x: 0px;
                 y: 0px;
-                width: parent.width - 14px;
+                width: parent.width - 18px;
                 height: parent.height;
                 content-width: self.width;
                 content-height: root.active-tab == 0 ? tab0-content.preferred-height
                     : root.active-tab == 1 ? tab1-content.preferred-height
-                    : tab2-content.preferred-height;
+                    : root.active-tab == 2 ? tab2-content.preferred-height
+                    : tab3-content.preferred-height;
 
                 // Tab 0: Model settings (Usage bar + Bailian API Key + Speak + Translate)
                 tab0-content := VerticalLayout {
@@ -1916,6 +1973,29 @@ export component SettingsWindow inherits Window {
                                             overflow: elide;
                                         }
                                     }
+
+                                    Rectangle { height: 1px; background: #1c2638; }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: space-between;
+                                        Text {
+                                            text: "HUD 页面滚动（摇杆）";
+                                            color: Theme.text-secondary;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.binding-scroll;
+                                            color: root.binding-scroll == "未绑定" ? Theme.text-muted : Theme.text-primary;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
                                 }
                             }
 
@@ -1996,10 +2076,451 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+
+                // Tab 3: Desktop mode settings (overlay toggles + global hotkeys + display & layout)
+                tab3-content := VerticalLayout {
+                    visible: root.active-tab == 3;
+                    width: body-flick.width;
+                    spacing: 12px;
+
+                    // Desktop Overlay Quick Controls Card
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                Text {
+                                    text: "桌面悬浮窗控制";
+                                    color: Theme.text-primary;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    height: 24px;
+                                    border-radius: 6px;
+                                    background: root.desktop-mode-active ? #163a2a : #1c2638;
+                                    border-width: 1px;
+                                    border-color: root.desktop-mode-active ? #22c55e66 : Theme.border-color;
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        Text {
+                                            text: root.desktop-mode-active ? "桌面模式运行中" : "当前处于 VR 模式";
+                                            color: root.desktop-mode-active ? Theme.status-ok : Theme.text-secondary;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    height: 40px;
+                                    label: root.desktop-speak-visible ? "语音转文字 (Speak)：已开启" : "语音转文字 (Speak)：已关闭";
+                                    base-color: root.desktop-speak-visible ? #1e4635 : Theme.accent-neutral;
+                                    hover-color: root.desktop-speak-visible ? #275e47 : Theme.accent-neutral-hover;
+                                    label-color: root.desktop-speak-visible ? #86efac : Theme.text-primary;
+                                    clicked => { root.toggle-desktop-hud(0); }
+                                }
+
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    height: 40px;
+                                    label: root.desktop-translate-visible ? "实时翻译 (Translate)：已开启" : "实时翻译 (Translate)：已关闭";
+                                    base-color: root.desktop-translate-visible ? #1e4635 : Theme.accent-neutral;
+                                    hover-color: root.desktop-translate-visible ? #275e47 : Theme.accent-neutral-hover;
+                                    label-color: root.desktop-translate-visible ? #86efac : Theme.text-primary;
+                                    clicked => { root.toggle-desktop-hud(1); }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 8px;
+                                background: #0d1320;
+                                border-width: 1px;
+                                border-color: Theme.border-color;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 10px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
+                                    spacing: 12px;
+                                    alignment: space-between;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: "悬浮窗鼠标穿透（锁定状态）";
+                                            color: Theme.text-primary;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.desktop-lock-status-text;
+                                            color: root.desktop-click-through-locked ? Theme.accent-primary : Theme.text-muted;
+                                            font-size: 12px;
+                                        }
+                                    }
+
+                                    ActionButton {
+                                        width: 138px;
+                                        height: 32px;
+                                        y: (parent.height - self.height) / 2;
+                                        label: root.desktop-click-through-locked ? "解锁（可拖拽）" : "锁定（鼠标穿透）";
+                                        base-color: root.desktop-click-through-locked ? #1c324a : Theme.accent-neutral;
+                                        hover-color: root.desktop-click-through-locked ? #254466 : Theme.accent-neutral-hover;
+                                        label-color: root.desktop-click-through-locked ? #7dd3fc : Theme.text-primary;
+                                        clicked => { root.toggle-desktop-click-through(); }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: "提示：单屏以桌面模式玩 VRChat 时请使用「无边框窗口化 / 窗口化」，悬浮窗即可置顶叠在游戏画面上方且不抢焦点；双屏可直接拖到副屏。点悬浮窗上的「锁定」或按穿透快捷键后，鼠标将完全穿透悬浮窗不影响转视角。";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Global Hotkeys Card
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                Text {
+                                    text: "快捷按键设置（全局生效）";
+                                    color: Theme.text-primary;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+
+                                ActionButton {
+                                    width: 88px;
+                                    height: 28px;
+                                    label: "恢复默认";
+                                    clicked => { root.reset-desktop-hotkeys(); }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 8px;
+                                background: #0d1320;
+                                border-width: 1px;
+                                border-color: Theme.border-color;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 10px;
+
+                                    // Hotkey 0: Toggle Speak
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: space-between;
+
+                                        Text {
+                                            width: 170px;
+                                            text: "开关语音转文字窗口";
+                                            color: Theme.text-secondary;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: 7px;
+                                            background: root.desktop-recording-slot == 0 ? #1c324a : #141c2c;
+                                            border-width: 1px;
+                                            border-color: root.desktop-recording-slot == 0 ? Theme.accent-primary : Theme.border-color;
+
+                                            Text {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text: root.desktop-recording-slot == 0 ? "请按下快捷键... (Esc 取消)" : root.desktop-hotkey-speak;
+                                                color: root.desktop-recording-slot == 0 ? #7dd3fc
+                                                    : (root.desktop-hotkey-speak == "未设置" ? Theme.text-muted : Theme.accent-primary);
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 82px;
+                                            height: 32px;
+                                            label: root.desktop-recording-slot == 0 ? "取消录制" : "录制按键";
+                                            base-color: root.desktop-recording-slot == 0 ? Theme.accent-primary : #1c324a;
+                                            hover-color: root.desktop-recording-slot == 0 ? Theme.accent-primary-hover : #254466;
+                                            label-color: root.desktop-recording-slot == 0 ? #09101a : #7dd3fc;
+                                            clicked => {
+                                                root.start-hotkey-record(root.desktop-recording-slot == 0 ? -1 : 0);
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 54px;
+                                            height: 32px;
+                                            label: "清除";
+                                            clicked => { root.clear-desktop-hotkey(0); }
+                                        }
+                                    }
+
+                                    Rectangle { height: 1px; background: #1c2638; }
+
+                                    // Hotkey 1: Toggle Translate
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: space-between;
+
+                                        Text {
+                                            width: 170px;
+                                            text: "开关翻译窗口";
+                                            color: Theme.text-secondary;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: 7px;
+                                            background: root.desktop-recording-slot == 1 ? #1c324a : #141c2c;
+                                            border-width: 1px;
+                                            border-color: root.desktop-recording-slot == 1 ? Theme.accent-primary : Theme.border-color;
+
+                                            Text {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text: root.desktop-recording-slot == 1 ? "请按下快捷键... (Esc 取消)" : root.desktop-hotkey-translate;
+                                                color: root.desktop-recording-slot == 1 ? #7dd3fc
+                                                    : (root.desktop-hotkey-translate == "未设置" ? Theme.text-muted : Theme.accent-primary);
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 82px;
+                                            height: 32px;
+                                            label: root.desktop-recording-slot == 1 ? "取消录制" : "录制按键";
+                                            base-color: root.desktop-recording-slot == 1 ? Theme.accent-primary : #1c324a;
+                                            hover-color: root.desktop-recording-slot == 1 ? Theme.accent-primary-hover : #254466;
+                                            label-color: root.desktop-recording-slot == 1 ? #09101a : #7dd3fc;
+                                            clicked => {
+                                                root.start-hotkey-record(root.desktop-recording-slot == 1 ? -1 : 1);
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 54px;
+                                            height: 32px;
+                                            label: "清除";
+                                            clicked => { root.clear-desktop-hotkey(1); }
+                                        }
+                                    }
+
+                                    Rectangle { height: 1px; background: #1c2638; }
+
+                                    // Hotkey 2: Toggle Click-Through / Lock
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: space-between;
+
+                                        Text {
+                                            width: 170px;
+                                            text: "切换鼠标穿透（锁定/解锁）";
+                                            color: Theme.text-secondary;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: 7px;
+                                            background: root.desktop-recording-slot == 2 ? #1c324a : #141c2c;
+                                            border-width: 1px;
+                                            border-color: root.desktop-recording-slot == 2 ? Theme.accent-primary : Theme.border-color;
+
+                                            Text {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text: root.desktop-recording-slot == 2 ? "请按下快捷键... (Esc 取消)" : root.desktop-hotkey-click-through;
+                                                color: root.desktop-recording-slot == 2 ? #7dd3fc
+                                                    : (root.desktop-hotkey-click-through == "未设置" ? Theme.text-muted : Theme.accent-primary);
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 82px;
+                                            height: 32px;
+                                            label: root.desktop-recording-slot == 2 ? "取消录制" : "录制按键";
+                                            base-color: root.desktop-recording-slot == 2 ? Theme.accent-primary : #1c324a;
+                                            hover-color: root.desktop-recording-slot == 2 ? Theme.accent-primary-hover : #254466;
+                                            label-color: root.desktop-recording-slot == 2 ? #09101a : #7dd3fc;
+                                            clicked => {
+                                                root.start-hotkey-record(root.desktop-recording-slot == 2 ? -1 : 2);
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 54px;
+                                            height: 32px;
+                                            label: "清除";
+                                            clicked => { root.clear-desktop-hotkey(2); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: "点击「录制按键」后按下想要的组合键（普通按键需搭配 Ctrl / Alt / Shift，F1~F12 可单键绑定），按 Esc 取消；在 VRChat 画面内同样全局生效。";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Desktop Overlay Display & Layout Card
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "悬浮窗显示与布局";
+                                color: Theme.text-primary;
+                                font-size: 16px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: "窗口始终置顶";
+                                        color: Theme.text-primary;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "保持 Speak 与 Translate 悬浮窗显示在 VRChat 等窗口最前方";
+                                        color: Theme.text-muted;
+                                        font-size: 12px;
+                                    }
+                                }
+
+                                ActionButton {
+                                    width: 96px;
+                                    height: 34px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.desktop-always-on-top ? "已开启" : "已关闭";
+                                    base-color: root.desktop-always-on-top ? #1e4635 : Theme.accent-neutral;
+                                    hover-color: root.desktop-always-on-top ? #275e47 : Theme.accent-neutral-hover;
+                                    clicked => { root.toggle-desktop-always-on-top(); }
+                                }
+                            }
+
+                            PoseSliderRow {
+                                label: "悬浮窗不透明度";
+                                value-text: root.desktop-opacity-text;
+                                value: root.desktop-opacity;
+                                minimum: 0.30;
+                                maximum: 1.00;
+                                step: 0.05;
+                                value-changed(v) => { root.desktop-opacity-changed(v); }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #253044;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    height: 36px;
+                                    label: "重置桌面 Speak 窗口位置";
+                                    clicked => { root.reset-desktop-window(0); }
+                                }
+
+                                ActionButton {
+                                    horizontal-stretch: 1;
+                                    height: 36px;
+                                    label: "重置桌面 Translate 窗口位置";
+                                    clicked => { root.reset-desktop-window(1); }
+                                }
+                            }
+
+                            Text {
+                                text: "未锁定时，可拖动悬浮窗标题栏（或按住右键）移动位置，拖动四边或四角可自由调整尺寸；桌面布局与 VR 3D 坐标独立保存。";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
             }
 
             body-sb := ScrollbarTrack {
-                x: parent.width - 8px;
+                x: parent.width - 12px;
                 y: 0px;
                 height: parent.height;
                 content-height: body-flick.content-height;
@@ -2024,7 +2545,7 @@ export component SettingsWindow inherits Window {
                 overflow: elide;
             }
 
-            if root.active-tab == 2 : ActionButton {
+            if root.active-tab == 2 || root.active-tab == 3 : ActionButton {
                 width: 96px;
                 label: "保存配置";
                 base-color: Theme.accent-primary;
@@ -2194,7 +2715,7 @@ export component SettingsWindow inherits Window {
                     }
 
                     tut-sb := ScrollbarTrack {
-                        x: parent.width - 10px;
+                        x: parent.width - 14px;
                         y: 4px;
                         height: parent.height - 8px;
                         content-height: tut-flick.content-height;
@@ -2345,7 +2866,7 @@ export component SettingsWindow inherits Window {
                     }
 
                     mode-help-sb := ScrollbarTrack {
-                        x: parent.width - 10px;
+                        x: parent.width - 14px;
                         y: 4px;
                         height: parent.height - 8px;
                         content-height: mode-help-flick.content-height;
@@ -2486,7 +3007,7 @@ export component SettingsWindow inherits Window {
                     }
 
                     bind-help-sb := ScrollbarTrack {
-                        x: parent.width - 10px;
+                        x: parent.width - 14px;
                         y: 4px;
                         height: parent.height - 8px;
                         content-height: bind-help-flick.content-height;
@@ -2526,5 +3047,16 @@ export component SettingsWindow inherits Window {
                 }
             }
         }
+    }
+
+    // Visual highlight frame while hovering/dragging edges of the VR Settings overlay
+    if root.vr-resize-highlight : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        border-width: 3px;
+        border-color: Theme.border-active;
     }
 }

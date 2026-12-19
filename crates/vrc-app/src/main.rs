@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod desktop_overlay;
 mod preview;
 #[cfg(windows)]
 mod settings_desktop;
@@ -16,7 +18,8 @@ use anyhow::Result;
 use glam::Mat4;
 use tracing::{debug, info, warn};
 use vrc_core::{
-    logging, AppConfig, HudKind, SharedUsageStore, UsageStats, WindowAnchorMode, WindowPose,
+    format_hotkey_display, logging, AppConfig, DesktopWindowRect, HudKind, SharedUsageStore,
+    UsageStats, WindowAnchorMode, WindowPose,
 };
 use vrc_openvr::math::{
     clamp_pose, level_world_anchor, pose_to_hmd_matrix34, pose_to_world_matrix34,
@@ -30,6 +33,10 @@ use vrc_render::{
     VecModel, VrcSlintPlatform,
 };
 
+#[cfg(windows)]
+use crate::desktop_overlay::{
+    resolve_desktop_rect, DesktopHotkeyEvent, GlobalHotkeyHost, LayeredHudWindow,
+};
 #[cfg(windows)]
 use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
 use crate::speak_session::{SpeakCommand, SpeakController, SpeakTranslateTargets};
@@ -118,6 +125,18 @@ pub(crate) fn translate_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
     })
 }
 
+fn settings_pose_from_cfg(cfg: &AppConfig, aspect_ratio: f32) -> WindowPose {
+    clamp_pose(WindowPose {
+        offset_x: cfg.windows.settings.offset_x,
+        offset_y: cfg.windows.settings.offset_y,
+        offset_z: cfg.windows.settings.offset_z,
+        pitch_deg: cfg.windows.settings.pitch_deg,
+        yaw_deg: cfg.windows.settings.yaw_deg,
+        width_meters: cfg.windows.settings.width_meters,
+        aspect_ratio: aspect_ratio.clamp(1.0, 2.5),
+    })
+}
+
 pub(crate) fn apply_pose_to_cfg(cfg: &mut AppConfig, hud: HudKind, pose: WindowPose) {
     match hud {
         HudKind::Speak => {
@@ -138,7 +157,28 @@ pub(crate) fn apply_pose_to_cfg(cfg: &mut AppConfig, hud: HudKind, pose: WindowP
             cfg.windows.translate.width_meters = pose.width_meters;
             cfg.windows.translate.aspect_ratio = pose.aspect_ratio;
         }
+        HudKind::Settings => {
+            cfg.windows.settings.offset_x = pose.offset_x;
+            cfg.windows.settings.offset_y = pose.offset_y;
+            cfg.windows.settings.offset_z = pose.offset_z;
+            cfg.windows.settings.pitch_deg = pose.pitch_deg;
+            cfg.windows.settings.yaw_deg = pose.yaw_deg;
+            cfg.windows.settings.width_meters = pose.width_meters;
+        }
     }
+}
+
+/// Convert VR thumbstick Y axis (`-1.0..=1.0`) to smooth Slint scroll delta (px per ~60Hz frame).
+fn thumbstick_scroll_delta(raw_y: f32) -> f32 {
+    const DEADZONE: f32 = 0.18;
+    const MAX_PX_PER_FRAME: f32 = 22.0;
+    let abs = raw_y.abs();
+    if abs <= DEADZONE {
+        return 0.0;
+    }
+    let norm = ((abs - DEADZONE) / (1.0 - DEADZONE)).clamp(0.0, 1.0);
+    let curved = norm * (0.35 + 0.65 * norm);
+    raw_y.signum() * curved * MAX_PX_PER_FRAME
 }
 
 pub(crate) fn maybe_resize_surface_for_pose(
@@ -259,10 +299,61 @@ fn upload_if_dirty(
     }
 }
 
+#[cfg(windows)]
+fn upload_settings_if_dirty(
+    vr: &mut SteamVrRuntime,
+    desktop_settings: &mut DesktopSettingsHost,
+    state: &mut HudUploadState,
+) {
+    if let Some(retry_at) = state.next_retry_at {
+        if Instant::now() < retry_at {
+            return;
+        }
+    }
+    let Some((w, h, rgba)) = desktop_settings.render_and_take_vr_rgba() else {
+        return;
+    };
+    let byte_len = rgba.len();
+    let upload_res = vr.upload_hud_rgba(HudKind::Settings, w, h, rgba);
+    match upload_res {
+        Ok(()) => {
+            if state.consecutive_failures > 0 {
+                info!(
+                    width = w,
+                    height = h,
+                    recovered_after = state.consecutive_failures,
+                    "Settings VR overlay texture upload recovered"
+                );
+                state.consecutive_failures = 0;
+            }
+            state.next_retry_at = None;
+        }
+        Err(err) => {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            desktop_settings.mark_vr_upload_failed();
+            let shift = (state.consecutive_failures - 1).min(4);
+            let backoff_ms = (50u64 << shift).min(500);
+            state.next_retry_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
+            if state.consecutive_failures <= 3 || state.consecutive_failures % 20 == 0 {
+                warn!(
+                    width = w,
+                    height = h,
+                    bytes = byte_len,
+                    failures = state.consecutive_failures,
+                    backoff_ms,
+                    %err,
+                    "Settings VR overlay upload failed; queued for retry"
+                );
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let debug_mode = args.iter().any(|a| a == "--debug");
     let preview_mode = args.iter().any(|a| a == "--preview" || a == "--desktop");
+    let force_desktop_overlay = args.iter().any(|a| a == "--desktop-overlay");
 
     if let Some(log_path) = logging::init_logging(debug_mode) {
         info!(path = %log_path.display(), "Debug file logging enabled");
@@ -313,6 +404,8 @@ fn main() -> Result<()> {
     // Shared UI action flags driven by Slint button callbacks
     let speak_visible = Rc::new(RefCell::new(preview_mode));
     let translate_visible = Rc::new(RefCell::new(preview_mode));
+    let settings_btn_clicked = Rc::new(RefCell::new(false));
+    let is_desktop_mode = Rc::new(RefCell::new(false));
     let translate_items: Rc<VecModel<SubtitleItem>> = Rc::new(VecModel::default());
     translate_hud
         .ui
@@ -450,12 +543,17 @@ fn main() -> Result<()> {
         let ui_weak = speak_hud.ui.as_weak();
         let cfg = Rc::clone(&config);
         let dirty = Rc::clone(&config_dirty_since);
+        let desktop_flag = Rc::clone(&is_desktop_mode);
         speak_hud.ui.on_toggle_lock(move || {
             info!("Slint callback fired: SpeakHud::toggle_lock");
             if let Some(ui) = ui_weak.upgrade() {
                 let next = !ui.get_locked();
                 ui.set_locked(next);
-                cfg.borrow_mut().windows.speak.locked = next;
+                if *desktop_flag.borrow() {
+                    cfg.borrow_mut().desktop.speak.locked = next;
+                } else {
+                    cfg.borrow_mut().windows.speak.locked = next;
+                }
                 *dirty.borrow_mut() = Some(Instant::now());
             }
         });
@@ -471,12 +569,17 @@ fn main() -> Result<()> {
         let ui_weak = translate_hud.ui.as_weak();
         let cfg = Rc::clone(&config);
         let dirty = Rc::clone(&config_dirty_since);
+        let desktop_flag = Rc::clone(&is_desktop_mode);
         translate_hud.ui.on_toggle_lock(move || {
             info!("Slint callback fired: TranslateHud::toggle_lock");
             if let Some(ui) = ui_weak.upgrade() {
                 let next = !ui.get_locked();
                 ui.set_locked(next);
-                cfg.borrow_mut().windows.translate.locked = next;
+                if *desktop_flag.borrow() {
+                    cfg.borrow_mut().desktop.translate.locked = next;
+                } else {
+                    cfg.borrow_mut().windows.translate.locked = next;
+                }
                 *dirty.borrow_mut() = Some(Instant::now());
             }
         });
@@ -502,6 +605,20 @@ fn main() -> Result<()> {
             let _ = tr_cmd_tx.send(TranslateCommand::Clear);
         });
     }
+    {
+        let flag = Rc::clone(&settings_btn_clicked);
+        speak_hud.ui.on_settings_clicked(move || {
+            info!("Slint callback fired: SpeakHud::settings_clicked");
+            *flag.borrow_mut() = true;
+        });
+    }
+    {
+        let flag = Rc::clone(&settings_btn_clicked);
+        translate_hud.ui.on_settings_clicked(move || {
+            info!("Slint callback fired: TranslateHud::settings_clicked");
+            *flag.borrow_mut() = true;
+        });
+    }
 
     #[cfg(windows)]
     let mut desktop_settings = DesktopSettingsHost::open(
@@ -523,6 +640,7 @@ fn main() -> Result<()> {
                 &mut translate_hud,
                 speak_visible,
                 translate_visible,
+                settings_btn_clicked,
                 &mut cur_speak_pose,
                 &mut cur_translate_pose,
                 &mut speak_ctrl,
@@ -540,31 +658,97 @@ fn main() -> Result<()> {
     }
 
     let assets_dir = resolve_openvr_assets_dir();
-    let vr_opt = match SteamVrRuntime::connect(&assets_dir) {
-        Ok(rt) => Some(rt),
-        Err(OpenVrError::NotRunning) => {
-            warn!("SteamVR is not currently running; keeping desktop settings console open");
-            #[cfg(windows)]
-            desktop_settings.set_banner(
-                "未检测到 SteamVR：当前可先配置 Key / Base URL 与 VR 坐标（启动 SteamVR 后重启生效）",
-                0,
-            );
-            None
-        }
-        Err(err) => {
-            warn!(%err, "Could not attach to SteamVR; keeping desktop settings console open");
-            #[cfg(windows)]
-            desktop_settings.set_banner(format!("SteamVR 未连接: {err}"), 3);
-            None
+    let vr_opt = if force_desktop_overlay {
+        info!("--desktop-overlay flag set; skipping SteamVR and starting Desktop Mode");
+        None
+    } else {
+        match SteamVrRuntime::connect(&assets_dir) {
+            Ok(rt) => Some(rt),
+            Err(OpenVrError::NotRunning) => {
+                info!("SteamVR is not running; entering VRChat Desktop Mode with floating overlays");
+                None
+            }
+            Err(err) => {
+                warn!(%err, "Could not attach to SteamVR; falling back to Desktop Mode");
+                None
+            }
         }
     };
 
-    // If SteamVR is not running, still run the non-VR desktop console loop cleanly.
+    // If SteamVR is not running (VRChat Desktop Mode), run the full floating overlay + hotkey loop.
     let Some(mut vr) = vr_opt else {
         #[cfg(windows)]
         {
+            *is_desktop_mode.borrow_mut() = true;
+            desktop_settings.set_desktop_mode_active(true);
+
+            let (speak_rect_cfg, translate_rect_cfg, desktop_opacity, desktop_topmost) = {
+                let cfg = config.borrow();
+                (
+                    cfg.desktop.speak.clone(),
+                    cfg.desktop.translate.clone(),
+                    cfg.desktop.opacity,
+                    cfg.desktop.always_on_top,
+                )
+            };
+
+            let mut speak_overlay = LayeredHudWindow::create(
+                HudKind::Speak,
+                &speak_rect_cfg,
+                desktop_opacity,
+                desktop_topmost,
+            )?;
+            let mut translate_overlay = LayeredHudWindow::create(
+                HudKind::Translate,
+                &translate_rect_cfg,
+                desktop_opacity,
+                desktop_topmost,
+            )?;
+
+            let (sw, sh) = speak_overlay.size();
+            speak_hud.surface.resize(sw, sh);
+            speak_hud.ui.set_locked(speak_rect_cfg.locked);
+            let _ = speak_hud.surface.render_if_needed();
+
+            let (tw, th) = translate_overlay.size();
+            translate_hud.surface.resize(tw, th);
+            translate_hud.ui.set_locked(translate_rect_cfg.locked);
+            let _ = translate_hud.surface.render_if_needed();
+
+            let mut hotkeys = GlobalHotkeyHost::create()?;
+            let hk_warnings = hotkeys.apply_config(&config.borrow().desktop);
+            if hk_warnings.is_empty() {
+                let cfg = config.borrow();
+                let sk = format_hotkey_display(&cfg.desktop.hotkey_toggle_speak);
+                let tk = format_hotkey_display(&cfg.desktop.hotkey_toggle_translate);
+                desktop_settings.set_banner(
+                    format!(
+                        "桌面模式已就绪：按 {} 开关语音转文字、{} 开关翻译（可在「桌面模式设置」修改）",
+                        sk, tk
+                    ),
+                    1,
+                );
+            } else {
+                desktop_settings.set_banner(
+                    format!("桌面模式已就绪（部分热键冲突：{}）", hk_warnings.join("；")),
+                    3,
+                );
+            }
+            desktop_settings.sync_pose_view(
+                &config.borrow(),
+                *speak_visible.borrow(),
+                *translate_visible.borrow(),
+            );
+
             let cmd_tx = speak_ctrl.command_sender();
             let tr_cmd_tx = translate_ctrl.command_sender();
+            let mut applied_speak_vis = false;
+            let mut applied_translate_vis = false;
+            let mut applied_speak_lock = speak_rect_cfg.locked;
+            let mut applied_translate_lock = translate_rect_cfg.locked;
+            let mut speak_resize_hl = false;
+            let mut translate_resize_hl = false;
+
             while !desktop_settings.is_closed() {
                 let actions = desktop_settings.tick(true);
                 for act in actions {
@@ -582,7 +766,7 @@ fn main() -> Result<()> {
                             desktop_settings.set_banner(msg, 0);
                         }
                         SettingsAction::RecenterWorldAnchor => {
-                            desktop_settings.set_banner("当前未连接 SteamVR，无需重新锚定", 0);
+                            desktop_settings.set_banner("当前为桌面模式，VR 世界锚定仅在 SteamVR 中生效", 0);
                         }
                         SettingsAction::ResetPose(hud) => {
                             let def = AppConfig::default();
@@ -592,6 +776,9 @@ fn main() -> Result<()> {
                                     HudKind::Speak => cfg.windows.speak = def.windows.speak,
                                     HudKind::Translate => {
                                         cfg.windows.translate = def.windows.translate
+                                    }
+                                    HudKind::Settings => {
+                                        cfg.windows.settings = def.windows.settings
                                     }
                                 }
                             }
@@ -603,7 +790,7 @@ fn main() -> Result<()> {
                             desktop_settings.persist_and_report(
                                 &config.borrow(),
                                 &config_path,
-                                "已重置所选窗口坐标并保存",
+                                "已重置所选 VR 窗口坐标并保存",
                             );
                         }
                         SettingsAction::OpenSteamVrBindings => {
@@ -625,7 +812,7 @@ fn main() -> Result<()> {
                             desktop_settings.persist_and_report(
                                 &config.borrow(),
                                 &config_path,
-                                "模型配置已保存到 config.json",
+                                "模型与翻译配置已保存并热生效",
                             );
                         }
                         SettingsAction::AudioSaved { audio } => {
@@ -634,7 +821,7 @@ fn main() -> Result<()> {
                             desktop_settings.persist_and_report(
                                 &config.borrow(),
                                 &config_path,
-                                "音频与 VAD 设置已保存",
+                                "音频与 VAD 设置已保存并热切换",
                             );
                         }
                         SettingsAction::ResetUsage => {
@@ -649,16 +836,252 @@ fn main() -> Result<()> {
                                 "配置已保存到 config.json",
                             );
                         }
+                        SettingsAction::ToggleDesktopHud(hud) => {
+                            match hud {
+                                HudKind::Speak => {
+                                    let mut v = speak_visible.borrow_mut();
+                                    *v = !*v;
+                                    info!(visible = *v, "Desktop console toggled Speak overlay");
+                                }
+                                HudKind::Translate => {
+                                    let mut v = translate_visible.borrow_mut();
+                                    *v = !*v;
+                                    info!(visible = *v, "Desktop console toggled Translate overlay");
+                                }
+                                HudKind::Settings => {
+                                    desktop_settings.bring_to_front();
+                                }
+                            }
+                        }
+                        SettingsAction::ToggleDesktopClickThrough => {
+                            let next_locked =
+                                !(speak_hud.ui.get_locked() || translate_hud.ui.get_locked());
+                            speak_hud.ui.set_locked(next_locked);
+                            translate_hud.ui.set_locked(next_locked);
+                            {
+                                let mut cfg = config.borrow_mut();
+                                cfg.desktop.speak.locked = next_locked;
+                                cfg.desktop.translate.locked = next_locked;
+                            }
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                            desktop_settings.set_banner(
+                                if next_locked {
+                                    "悬浮窗已锁定（鼠标穿透，不影响 VRChat 视角）"
+                                } else {
+                                    "悬浮窗已解锁（可拖拽移动、拉边缩放和点击按钮）"
+                                },
+                                1,
+                            );
+                        }
+                        SettingsAction::DesktopHotkeyRecordingChanged(recording) => {
+                            let warnings = hotkeys.set_suspended(recording);
+                            if !recording && !warnings.is_empty() {
+                                desktop_settings.set_banner(warnings.join("；"), 3);
+                            }
+                        }
+                        SettingsAction::DesktopHotkeysChanged => {
+                            let warnings = hotkeys.apply_config(&config.borrow().desktop);
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                            if !warnings.is_empty() {
+                                desktop_settings.set_banner(warnings.join("；"), 3);
+                            }
+                        }
+                        SettingsAction::DesktopOpacityChanged(opacity) => {
+                            speak_overlay.set_opacity(opacity);
+                            translate_overlay.set_opacity(opacity);
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                        }
+                        SettingsAction::DesktopAlwaysOnTopChanged(topmost) => {
+                            speak_overlay.set_always_on_top(topmost);
+                            translate_overlay.set_always_on_top(topmost);
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                            desktop_settings.set_banner(
+                                if topmost {
+                                    "已开启桌面悬浮窗始终置顶"
+                                } else {
+                                    "已关闭桌面悬浮窗始终置顶"
+                                },
+                                1,
+                            );
+                        }
+                        SettingsAction::ResetDesktopWindow(hud) => {
+                            let def_rect = match hud {
+                                HudKind::Speak => DesktopWindowRect::speak_default(),
+                                HudKind::Translate | HudKind::Settings => {
+                                    DesktopWindowRect::translate_default()
+                                }
+                            };
+                            let (rx, ry, rw, rh) = resolve_desktop_rect(hud, &def_rect);
+                            {
+                                let mut cfg = config.borrow_mut();
+                                match hud {
+                                    HudKind::Speak => {
+                                        cfg.desktop.speak = def_rect;
+                                        speak_hud.ui.set_locked(false);
+                                        speak_overlay.set_rect(rx, ry, rw, rh, &mut speak_hud.surface);
+                                    }
+                                    HudKind::Translate => {
+                                        cfg.desktop.translate = def_rect;
+                                        translate_hud.ui.set_locked(false);
+                                        translate_overlay.set_rect(
+                                            rx,
+                                            ry,
+                                            rw,
+                                            rh,
+                                            &mut translate_hud.surface,
+                                        );
+                                    }
+                                    HudKind::Settings => {}
+                                }
+                            }
+                            *config_dirty_since.borrow_mut() = None;
+                            desktop_settings.sync_pose_view(
+                                &config.borrow(),
+                                *speak_visible.borrow(),
+                                *translate_visible.borrow(),
+                            );
+                            desktop_settings.persist_and_report(
+                                &config.borrow(),
+                                &config_path,
+                                "已重置所选桌面悬浮窗位置与尺寸",
+                            );
+                        }
+                        SettingsAction::CloseVrOverlay => {}
                     }
                 }
 
+                if *settings_btn_clicked.borrow() {
+                    *settings_btn_clicked.borrow_mut() = false;
+                    desktop_settings.bring_to_front();
+                }
+
+                // Process system-wide global hotkeys (work even while VRChat has focus)
+                for hk in hotkeys.drain_events() {
+                    match hk {
+                        DesktopHotkeyEvent::ToggleSpeak => {
+                            let mut v = speak_visible.borrow_mut();
+                            *v = !*v;
+                            info!(visible = *v, "Global hotkey toggled desktop Speak overlay");
+                        }
+                        DesktopHotkeyEvent::ToggleTranslate => {
+                            let mut v = translate_visible.borrow_mut();
+                            *v = !*v;
+                            info!(visible = *v, "Global hotkey toggled desktop Translate overlay");
+                        }
+                        DesktopHotkeyEvent::ToggleClickThrough => {
+                            let next_locked =
+                                !(speak_hud.ui.get_locked() || translate_hud.ui.get_locked());
+                            speak_hud.ui.set_locked(next_locked);
+                            translate_hud.ui.set_locked(next_locked);
+                            {
+                                let mut cfg = config.borrow_mut();
+                                cfg.desktop.speak.locked = next_locked;
+                                cfg.desktop.translate.locked = next_locked;
+                            }
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                            info!(locked = next_locked, "Global hotkey toggled desktop click-through");
+                            desktop_settings.set_banner(
+                                if next_locked {
+                                    "快捷键：悬浮窗已锁定（鼠标穿透）"
+                                } else {
+                                    "快捷键：悬浮窗已解锁（可拖拽与点击）"
+                                },
+                                1,
+                            );
+                        }
+                    }
+                }
+
+                let cur_speak = *speak_visible.borrow();
+                let cur_translate = *translate_visible.borrow();
+                let mut status_dirty = false;
+
+                if cur_speak != applied_speak_vis {
+                    speak_overlay.set_visible(cur_speak);
+                    applied_speak_vis = cur_speak;
+                    status_dirty = true;
+                }
+                if cur_translate != applied_translate_vis {
+                    translate_overlay.set_visible(cur_translate);
+                    applied_translate_vis = cur_translate;
+                    status_dirty = true;
+                }
+
+                let cur_speak_lock = speak_hud.ui.get_locked();
+                if cur_speak_lock != applied_speak_lock {
+                    applied_speak_lock = cur_speak_lock;
+                    speak_overlay.set_click_through(cur_speak_lock, &speak_hud.surface);
+                    status_dirty = true;
+                    if cur_speak_lock {
+                        let hk = format_hotkey_display(
+                            &config.borrow().desktop.hotkey_toggle_click_through,
+                        );
+                        desktop_settings.set_banner(
+                            format!("Speak 悬浮窗已锁定穿透（按 {} 或在控制台解锁）", hk),
+                            0,
+                        );
+                    }
+                }
+                let cur_translate_lock = translate_hud.ui.get_locked();
+                if cur_translate_lock != applied_translate_lock {
+                    applied_translate_lock = cur_translate_lock;
+                    translate_overlay.set_click_through(cur_translate_lock, &translate_hud.surface);
+                    status_dirty = true;
+                    if cur_translate_lock {
+                        let hk = format_hotkey_display(
+                            &config.borrow().desktop.hotkey_toggle_click_through,
+                        );
+                        desktop_settings.set_banner(
+                            format!("Translate 悬浮窗已锁定穿透（按 {} 或在控制台解锁）", hk),
+                            0,
+                        );
+                    }
+                }
+
+                if status_dirty {
+                    desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
+                }
+
+                // Drive live audio capture + Bailian STT / LiveTranslate sessions
+                speak_ctrl.set_listening(cur_speak, &speak_hud);
                 let _ = speak_ctrl.poll_ui(&speak_hud);
                 if let Some(snap) = speak_ctrl.take_usage_update() {
                     desktop_settings.update_usage(&snap);
                 }
+
+                translate_ctrl.set_listening(cur_translate);
                 let _ = translate_ctrl.poll_ui(&translate_hud);
                 if let Some(snap) = translate_ctrl.take_usage_update() {
                     desktop_settings.update_usage(&snap);
+                }
+
+                // Tick & render floating layered desktop overlays
+                let s_res = speak_overlay.tick(&mut speak_hud.surface);
+                if s_res.resize_highlight != speak_resize_hl {
+                    speak_resize_hl = s_res.resize_highlight;
+                    speak_hud.ui.set_resize_highlight(speak_resize_hl);
+                }
+                if let Some((x, y, w, h)) = s_res.committed_rect {
+                    let mut cfg = config.borrow_mut();
+                    cfg.desktop.speak.x = Some(x);
+                    cfg.desktop.speak.y = Some(y);
+                    cfg.desktop.speak.width = w;
+                    cfg.desktop.speak.height = h;
+                    *config_dirty_since.borrow_mut() = Some(Instant::now());
+                }
+
+                let t_res = translate_overlay.tick(&mut translate_hud.surface);
+                if t_res.resize_highlight != translate_resize_hl {
+                    translate_resize_hl = t_res.resize_highlight;
+                    translate_hud.ui.set_resize_highlight(translate_resize_hl);
+                }
+                if let Some((x, y, w, h)) = t_res.committed_rect {
+                    let mut cfg = config.borrow_mut();
+                    cfg.desktop.translate.x = Some(x);
+                    cfg.desktop.translate.y = Some(y);
+                    cfg.desktop.translate.width = w;
+                    cfg.desktop.translate.height = h;
+                    *config_dirty_since.borrow_mut() = Some(Instant::now());
                 }
 
                 let should_save = config_dirty_since
@@ -687,11 +1110,19 @@ fn main() -> Result<()> {
 
     let mut speak_upload_state = HudUploadState::default();
     let mut translate_upload_state = HudUploadState::default();
+    #[cfg(windows)]
+    let mut settings_upload_state = HudUploadState::default();
 
     let mut cur_anchor_mode = config.borrow().windows.anchor_mode;
     let initial_hmd = vr.get_hmd_world_pose().map(level_world_anchor);
     let mut speak_world_anchor: Option<Mat4> = initial_hmd;
     let mut translate_world_anchor: Option<Mat4> = initial_hmd;
+    let mut settings_world_anchor: Option<Mat4> = initial_hmd;
+    #[cfg(windows)]
+    let mut cur_settings_pose =
+        settings_pose_from_cfg(&config.borrow(), desktop_settings.aspect_ratio());
+    #[cfg(not(windows))]
+    let mut cur_settings_pose = settings_pose_from_cfg(&config.borrow(), 840.0 / 720.0);
 
     // Apply initial HUD transforms (HMD-relative or World-fixed) and upload initial frames
     apply_hud_transform(
@@ -727,6 +1158,8 @@ fn main() -> Result<()> {
     let mut interaction = InteractionController::new();
     let mut applied_speak_vis = false;
     let mut applied_translate_vis = false;
+    let mut settings_vr_visible = false;
+    let mut applied_settings_vis = false;
     let mut hovered_hud: Option<HudKind> = None;
     let mut active_resize_highlight: Option<HudKind> = None;
     let mut last_live_resize = Instant::now() - LIVE_RESIZE_INTERVAL;
@@ -761,11 +1194,16 @@ fn main() -> Result<()> {
                             if let Some(hmd) = vr.get_hmd_world_pose().map(level_world_anchor) {
                                 speak_world_anchor = Some(hmd);
                                 translate_world_anchor = Some(hmd);
+                                settings_world_anchor = Some(hmd);
                             }
                         }
-                        let (s_op, t_op) = {
+                        let (s_op, t_op, cfg_op) = {
                             let cfg = config.borrow();
-                            (cfg.windows.speak.opacity, cfg.windows.translate.opacity)
+                            (
+                                cfg.windows.speak.opacity,
+                                cfg.windows.translate.opacity,
+                                cfg.windows.settings.opacity,
+                            )
                         };
                         if let Err(err) = apply_hud_transform(
                             &mut vr,
@@ -787,6 +1225,16 @@ fn main() -> Result<()> {
                         ) {
                             warn!(?mode, %err, "Failed to switch Translate HUD anchor mode");
                         }
+                        if settings_vr_visible {
+                            let _ = apply_hud_transform(
+                                &mut vr,
+                                HudKind::Settings,
+                                cur_anchor_mode,
+                                settings_world_anchor,
+                                &cur_settings_pose,
+                                cfg_op,
+                            );
+                        }
                         *config_dirty_since.borrow_mut() = Some(Instant::now());
                         let msg = match mode {
                             WindowAnchorMode::World => {
@@ -803,9 +1251,14 @@ fn main() -> Result<()> {
                             if let Some(hmd) = vr.get_hmd_world_pose().map(level_world_anchor) {
                                 speak_world_anchor = Some(hmd);
                                 translate_world_anchor = Some(hmd);
-                                let (s_op, t_op) = {
+                                settings_world_anchor = Some(hmd);
+                                let (s_op, t_op, cfg_op) = {
                                     let cfg = config.borrow();
-                                    (cfg.windows.speak.opacity, cfg.windows.translate.opacity)
+                                    (
+                                        cfg.windows.speak.opacity,
+                                        cfg.windows.translate.opacity,
+                                        cfg.windows.settings.opacity,
+                                    )
                                 };
                                 let _ = apply_hud_transform(
                                     &mut vr,
@@ -823,6 +1276,16 @@ fn main() -> Result<()> {
                                     &cur_translate_pose,
                                     t_op,
                                 );
+                                if settings_vr_visible {
+                                    let _ = apply_hud_transform(
+                                        &mut vr,
+                                        HudKind::Settings,
+                                        cur_anchor_mode,
+                                        settings_world_anchor,
+                                        &cur_settings_pose,
+                                        cfg_op,
+                                    );
+                                }
                                 desktop_settings.set_banner("已将世界固定窗口重新锚定到当前视野前方", 1);
                             } else {
                                 desktop_settings.set_banner("未获取到头显姿态，暂无法重新锚定", 3);
@@ -836,6 +1299,7 @@ fn main() -> Result<()> {
                             match hud {
                                 HudKind::Speak => speak_world_anchor = fresh_hmd,
                                 HudKind::Translate => translate_world_anchor = fresh_hmd,
+                                HudKind::Settings => settings_world_anchor = fresh_hmd,
                             }
                         }
                         let (pose, opacity, world_anchor) = {
@@ -865,6 +1329,18 @@ fn main() -> Result<()> {
                                         translate_world_anchor,
                                     )
                                 }
+                                HudKind::Settings => {
+                                    cfg.windows.settings = def.windows.settings;
+                                    cur_settings_pose = settings_pose_from_cfg(
+                                        &cfg,
+                                        desktop_settings.aspect_ratio(),
+                                    );
+                                    (
+                                        cur_settings_pose,
+                                        cfg.windows.settings.opacity,
+                                        settings_world_anchor,
+                                    )
+                                }
                             }
                         };
                         let _ = apply_hud_transform(
@@ -891,8 +1367,11 @@ fn main() -> Result<()> {
                     SettingsAction::OpenSteamVrBindings => {
                         match vr.open_binding_ui() {
                             Ok(()) => {
-                                info!("Opened SteamVR controller binding UI via OpenBindingUI");
-                                desktop_settings.set_banner("已打开 SteamVR 绑定设置页面", 1);
+                                info!("Opened SteamVR controller binding UI in VR Dashboard via OpenBindingUI");
+                                desktop_settings.set_banner(
+                                    "已在 VR 空间（SteamVR 仪表盘）中打开绑定设置页面",
+                                    1,
+                                );
                             }
                             Err(err) => {
                                 warn!(%err, "OpenBindingUI failed");
@@ -963,6 +1442,47 @@ fn main() -> Result<()> {
                             &config_path,
                             "配置已保存到 config.json",
                         );
+                    }
+                    SettingsAction::ToggleDesktopHud(_) | SettingsAction::ToggleDesktopClickThrough => {
+                        desktop_settings.set_banner(
+                            "当前处于 VR 模式（未启动 SteamVR 时自动启用桌面悬浮窗）",
+                            0,
+                        );
+                    }
+                    SettingsAction::DesktopHotkeyRecordingChanged(_) => {}
+                    SettingsAction::DesktopHotkeysChanged
+                    | SettingsAction::DesktopOpacityChanged(_)
+                    | SettingsAction::DesktopAlwaysOnTopChanged(_) => {
+                        *config_dirty_since.borrow_mut() = Some(Instant::now());
+                    }
+                    SettingsAction::ResetDesktopWindow(hud) => {
+                        {
+                            let mut cfg = config.borrow_mut();
+                            match hud {
+                                HudKind::Speak => {
+                                    cfg.desktop.speak = DesktopWindowRect::speak_default();
+                                }
+                                HudKind::Translate => {
+                                    cfg.desktop.translate = DesktopWindowRect::translate_default();
+                                }
+                                HudKind::Settings => {}
+                            }
+                        }
+                        *config_dirty_since.borrow_mut() = None;
+                        desktop_settings.sync_pose_view(
+                            &config.borrow(),
+                            *speak_visible.borrow(),
+                            *translate_visible.borrow(),
+                        );
+                        desktop_settings.persist_and_report(
+                            &config.borrow(),
+                            &config_path,
+                            "已重置所选桌面悬浮窗位置（下次进入桌面模式生效）",
+                        );
+                    }
+                    SettingsAction::CloseVrOverlay => {
+                        settings_vr_visible = false;
+                        info!("Closed in-VR Settings overlay via Close button");
                     }
                 }
             }
@@ -1089,7 +1609,41 @@ fn main() -> Result<()> {
             desktop_settings.update_usage(&snap);
         }
 
-        let any_visible = cur_speak || cur_translate;
+        if *settings_btn_clicked.borrow() {
+            *settings_btn_clicked.borrow_mut() = false;
+            settings_vr_visible = !settings_vr_visible;
+            info!(visible = settings_vr_visible, "Toggled in-VR Settings overlay");
+        }
+
+        if settings_vr_visible != applied_settings_vis {
+            #[cfg(windows)]
+            {
+                desktop_settings.set_vr_overlay_visible(settings_vr_visible);
+                cur_settings_pose.aspect_ratio = desktop_settings.aspect_ratio();
+            }
+            if settings_vr_visible {
+                if cur_anchor_mode == WindowAnchorMode::World {
+                    settings_world_anchor = vr.get_hmd_world_pose().map(level_world_anchor);
+                }
+                let opacity = config.borrow().windows.settings.opacity;
+                let _ = apply_hud_transform(
+                    &mut vr,
+                    HudKind::Settings,
+                    cur_anchor_mode,
+                    settings_world_anchor,
+                    &cur_settings_pose,
+                    opacity,
+                );
+                #[cfg(windows)]
+                upload_settings_if_dirty(&mut vr, &mut desktop_settings, &mut settings_upload_state);
+            } else if cur_anchor_mode == WindowAnchorMode::World {
+                settings_world_anchor = None;
+            }
+            vr.set_hud_visible(HudKind::Settings, settings_vr_visible)?;
+            applied_settings_vis = settings_vr_visible;
+        }
+
+        let any_visible = cur_speak || cur_translate || settings_vr_visible;
         if any_visible {
             let hmd_world = vr.get_hmd_world_pose();
             if cur_anchor_mode == WindowAnchorMode::World {
@@ -1121,31 +1675,65 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+                if settings_vr_visible && settings_world_anchor.is_none() {
+                    if let Some(hmd) = hmd_world.map(level_world_anchor) {
+                        settings_world_anchor = Some(hmd);
+                        let opacity = config.borrow().windows.settings.opacity;
+                        let _ = apply_hud_transform(
+                            &mut vr,
+                            HudKind::Settings,
+                            cur_anchor_mode,
+                            settings_world_anchor,
+                            &cur_settings_pose,
+                            opacity,
+                        );
+                    }
+                }
             }
-            let (speak_anchor, translate_anchor) = match cur_anchor_mode {
-                WindowAnchorMode::Hmd => (hmd_world, hmd_world),
-                WindowAnchorMode::World => (speak_world_anchor, translate_world_anchor),
+            #[cfg(windows)]
+            if settings_vr_visible {
+                cur_settings_pose.aspect_ratio = desktop_settings.aspect_ratio();
+            }
+            let (speak_anchor, translate_anchor, settings_anchor) = match cur_anchor_mode {
+                WindowAnchorMode::Hmd => (hmd_world, hmd_world, hmd_world),
+                WindowAnchorMode::World => (
+                    speak_world_anchor,
+                    translate_world_anchor,
+                    settings_world_anchor,
+                ),
             };
             let hit = vr.compute_closest_intersection(
                 &input,
                 speak_anchor,
                 translate_anchor,
+                settings_anchor,
                 cur_speak,
                 cur_translate,
+                settings_vr_visible,
                 &cur_speak_pose,
                 &cur_translate_pose,
+                &cur_settings_pose,
             );
 
             let periodic_log = last_debug_log.elapsed() >= Duration::from_millis(250);
             if periodic_log {
                 last_debug_log = Instant::now();
                 if let Some(h) = hit {
-                    let surface = match h.hud {
-                        HudKind::Speak => &speak_hud.surface,
-                        HudKind::Translate => &translate_hud.surface,
+                    let (sw, sh) = match h.hud {
+                        HudKind::Speak => (speak_hud.surface.width(), speak_hud.surface.height()),
+                        HudKind::Translate => {
+                            (translate_hud.surface.width(), translate_hud.surface.height())
+                        }
+                        #[cfg(windows)]
+                        HudKind::Settings => (
+                            desktop_settings.surface().width(),
+                            desktop_settings.surface().height(),
+                        ),
+                        #[cfg(not(windows))]
+                        HudKind::Settings => (840, 720),
                     };
-                    let sx = h.u * surface.width() as f32;
-                    let sy = (1.0 - h.v) * surface.height() as f32;
+                    let sx = h.u * sw as f32;
+                    let sy = (1.0 - h.v) * sh as f32;
                     let zone = classify_hit_zone(h.u, h.v);
                     debug!(
                         hud = ?h.hud,
@@ -1156,8 +1744,8 @@ fn main() -> Result<()> {
                         ?zone,
                         slint_x = format_args!("{:.1}", sx),
                         slint_y = format_args!("{:.1}", sy),
-                        surface_w = surface.width(),
-                        surface_h = surface.height(),
+                        surface_w = sw,
+                        surface_h = sh,
                         l_click = format_args!("{}/{}", input.left.ui_click_active, input.left.ui_click),
                         r_click = format_args!("{}/{}", input.right.ui_click_active, input.right.ui_click),
                         l_drag = format_args!("{}/{}", input.left.ui_drag_active, input.left.ui_drag),
@@ -1180,14 +1768,16 @@ fn main() -> Result<()> {
             let speak_locked = speak_hud.ui.get_locked();
             let translate_locked = translate_hud.ui.get_locked();
 
-            let inter = interaction.update(
+            let inter = interaction.update_with_settings(
                 &input,
                 hit.as_ref(),
                 hmd_world,
                 speak_anchor,
                 translate_anchor,
+                settings_anchor,
                 cur_speak_pose,
                 cur_translate_pose,
+                Some(cur_settings_pose),
                 speak_locked,
                 translate_locked,
             );
@@ -1204,6 +1794,13 @@ fn main() -> Result<()> {
                         (
                             config.borrow().windows.translate.opacity,
                             translate_world_anchor,
+                        )
+                    }
+                    HudKind::Settings => {
+                        cur_settings_pose = new_pose;
+                        (
+                            config.borrow().windows.settings.opacity,
+                            settings_world_anchor,
                         )
                     }
                 };
@@ -1231,6 +1828,7 @@ fn main() -> Result<()> {
                             &new_pose,
                             LIVE_RESIZE_MIN_DELTA_PX,
                         ),
+                        HudKind::Settings => false,
                     };
                     if resized {
                         last_live_resize = Instant::now();
@@ -1247,6 +1845,9 @@ fn main() -> Result<()> {
                 translate_hud
                     .ui
                     .set_resize_highlight(active_resize_highlight == Some(HudKind::Translate));
+                #[cfg(windows)]
+                desktop_settings
+                    .set_vr_resize_highlight(active_resize_highlight == Some(HudKind::Settings));
             }
 
             // Commit final pose on drag release (snap offscreen buffer to final size + debounce save)
@@ -1263,6 +1864,20 @@ fn main() -> Result<()> {
                         maybe_resize_surface_for_pose(&mut translate_hud.surface, &committed, 1);
                         (translate_hud.surface.width(), translate_hud.surface.height())
                     }
+                    HudKind::Settings => {
+                        cur_settings_pose = committed;
+                        #[cfg(windows)]
+                        {
+                            (
+                                desktop_settings.surface().width(),
+                                desktop_settings.surface().height(),
+                            )
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            (840, 720)
+                        }
+                    }
                 };
                 *config_dirty_since.borrow_mut() = Some(Instant::now());
                 #[cfg(windows)]
@@ -1277,7 +1892,7 @@ fn main() -> Result<()> {
                 );
             }
 
-            // Update cursor overlay and forward pointer events only when not dragging
+            // Update cursor overlay and forward pointer + thumbstick scroll events when not dragging
             if inter.forward_to_slint {
                 vr.update_cursor(hit.as_ref())?;
 
@@ -1287,36 +1902,60 @@ fn main() -> Result<()> {
                             match prev {
                                 HudKind::Speak => speak_hud.surface.inject_pointer_exited(),
                                 HudKind::Translate => translate_hud.surface.inject_pointer_exited(),
+                                #[cfg(windows)]
+                                HudKind::Settings => {
+                                    desktop_settings.surface().inject_pointer_exited()
+                                }
+                                #[cfg(not(windows))]
+                                HudKind::Settings => {}
                             }
                         }
                         hovered_hud = Some(h.hud);
                     }
 
-                    let hand_state = match h.hand {
-                        Hand::Left => input.left,
-                        Hand::Right => input.right,
+                    let (hand_state, other_hand) = match h.hand {
+                        Hand::Left => (input.left, input.right),
+                        Hand::Right => (input.right, input.left),
                     };
 
-                    let surface = match h.hud {
-                        HudKind::Speak => &speak_hud.surface,
-                        HudKind::Translate => &translate_hud.surface,
+                    let surface_opt: Option<&OffscreenSurface> = match h.hud {
+                        HudKind::Speak => Some(&speak_hud.surface),
+                        HudKind::Translate => Some(&translate_hud.surface),
+                        #[cfg(windows)]
+                        HudKind::Settings => Some(desktop_settings.surface()),
+                        #[cfg(not(windows))]
+                        HudKind::Settings => None,
                     };
-                    let x = h.u * surface.width() as f32;
-                    let y = (1.0 - h.v) * surface.height() as f32;
-                    surface.inject_pointer_moved(x, y);
-                    if hand_state.ui_click_changed {
-                        if hand_state.ui_click {
-                            debug!(hud = ?h.hud, hand = ?h.hand, x, y, "Inject Slint PointerPressed");
-                            surface.inject_pointer_pressed(x, y);
-                        } else {
-                            debug!(hud = ?h.hud, hand = ?h.hand, x, y, "Inject Slint PointerReleased");
-                            surface.inject_pointer_released(x, y);
+                    if let Some(surface) = surface_opt {
+                        let x = h.u * surface.width() as f32;
+                        let y = (1.0 - h.v) * surface.height() as f32;
+                        surface.inject_pointer_moved(x, y);
+                        if hand_state.ui_click_changed {
+                            if hand_state.ui_click {
+                                debug!(hud = ?h.hud, hand = ?h.hand, x, y, "Inject Slint PointerPressed");
+                                surface.inject_pointer_pressed(x, y);
+                            } else {
+                                debug!(hud = ?h.hud, hand = ?h.hand, x, y, "Inject Slint PointerReleased");
+                                surface.inject_pointer_released(x, y);
+                            }
+                        }
+                        // Thumbstick smooth scrolling (prefer pointing hand's stick; fallback to other hand)
+                        let mut scroll_dy = thumbstick_scroll_delta(hand_state.ui_scroll_y);
+                        if scroll_dy == 0.0 {
+                            scroll_dy = thumbstick_scroll_delta(other_hand.ui_scroll_y);
+                        }
+                        if scroll_dy != 0.0 {
+                            surface.inject_pointer_scrolled(x, y, 0.0, scroll_dy);
                         }
                     }
                 } else if let Some(prev) = hovered_hud.take() {
                     match prev {
                         HudKind::Speak => speak_hud.surface.inject_pointer_exited(),
                         HudKind::Translate => translate_hud.surface.inject_pointer_exited(),
+                        #[cfg(windows)]
+                        HudKind::Settings => desktop_settings.surface().inject_pointer_exited(),
+                        #[cfg(not(windows))]
+                        HudKind::Settings => {}
                     }
                 }
             } else {
@@ -1325,6 +1964,10 @@ fn main() -> Result<()> {
                     match prev {
                         HudKind::Speak => speak_hud.surface.inject_pointer_exited(),
                         HudKind::Translate => translate_hud.surface.inject_pointer_exited(),
+                        #[cfg(windows)]
+                        HudKind::Settings => desktop_settings.surface().inject_pointer_exited(),
+                        #[cfg(not(windows))]
+                        HudKind::Settings => {}
                     }
                 }
             }
@@ -1344,6 +1987,10 @@ fn main() -> Result<()> {
                     &mut translate_hud.surface,
                     &mut translate_upload_state,
                 );
+            }
+            #[cfg(windows)]
+            if settings_vr_visible {
+                upload_settings_if_dirty(&mut vr, &mut desktop_settings, &mut settings_upload_state);
             }
 
             // Debounced atomic config persistence
@@ -1424,5 +2071,16 @@ mod tests {
         assert!(w >= MIN_HUD_WIDTH_PX as u32);
         assert!(h >= MIN_HUD_HEIGHT_PX as u32);
         assert!(w >= h);
+    }
+
+    #[test]
+    fn thumbstick_scroll_applies_deadzone_and_smooth_curve() {
+        assert_eq!(thumbstick_scroll_delta(0.0), 0.0);
+        assert_eq!(thumbstick_scroll_delta(0.15), 0.0);
+        assert_eq!(thumbstick_scroll_delta(-0.18), 0.0);
+        let gentle = thumbstick_scroll_delta(0.5);
+        let full = thumbstick_scroll_delta(1.0);
+        assert!(gentle > 0.0 && full > gentle);
+        assert!((thumbstick_scroll_delta(-1.0) + full).abs() < 1e-5);
     }
 }

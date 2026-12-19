@@ -1,0 +1,1138 @@
+//! Native Win32 transparent layered floating overlays and global hotkeys for VRChat Desktop Mode.
+//!
+//! Renders Slint `OffscreenSurface` premultiplied RGBA8 frames directly onto `WS_EX_LAYERED`
+//! borderless topmost windows via `UpdateLayeredWindow` (`ULW_ALPHA` + `AC_SRC_ALPHA`), with:
+//! - `WS_EX_NOACTIVATE` + `SW_SHOWNOACTIVATE` so toggling or clicking never steals VRChat focus;
+//! - `WS_EX_TRANSPARENT` when locked for full mouse click-through during gameplay;
+//! - Smooth header/right-button drag-move and 8-direction edge/corner live resize when unlocked;
+//! - System-wide `RegisterHotKey` support (with temporary suspend while recording new bindings).
+
+#![cfg(windows)]
+
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Result};
+use tracing::{debug, info, warn};
+use vrc_core::{DesktopModeConfig, DesktopWindowRect, HotkeySpec, HudKind};
+use vrc_render::OffscreenSurface;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    HDC, HGDIOBJ,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, TME_LEAVE,
+    TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
+    GetWindowLongW, LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowLongW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE,
+    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WINDOW_EX_STYLE,
+    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const RESIZE_BORDER_PX: f32 = 10.0;
+const MIN_SPEAK_W: u32 = 460;
+const MIN_SPEAK_H: u32 = 230;
+const MIN_TRANSLATE_W: u32 = 420;
+const MIN_TRANSLATE_H: u32 = 220;
+const MAX_OVERLAY_W: u32 = 1600;
+const MAX_OVERLAY_H: u32 = 1000;
+const OVERLAY_LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(50);
+
+const HOTKEY_ID_SPEAK: i32 = 0x4101;
+const HOTKEY_ID_TRANSLATE: i32 = 0x4102;
+const HOTKEY_ID_CLICK_THROUGH: i32 = 0x4103;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Primary monitor usable work area (excluding Windows taskbar).
+pub fn primary_work_area() -> (i32, i32, i32, i32) {
+    unsafe {
+        let mut rc = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut rc as *mut RECT).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            return (rc.left, rc.top, rc.right, rc.bottom);
+        }
+    }
+    (0, 0, 1920, 1040)
+}
+
+/// Compute default auto-placement rectangle for Speak or Translate on the primary monitor.
+pub fn resolve_desktop_rect(hud: HudKind, saved: &DesktopWindowRect) -> (i32, i32, u32, u32) {
+    let (wl, wt, wr, wb) = primary_work_area();
+    let work_w = (wr - wl).max(640) as u32;
+    let work_h = (wb - wt).max(480) as u32;
+    let (min_w, min_h) = min_size_for_hud(hud);
+    let max_w = work_w.min(MAX_OVERLAY_W).max(min_w);
+    let max_h = work_h.min(MAX_OVERLAY_H).max(min_h);
+
+    let w = saved.width.clamp(min_w, max_w);
+    let h = saved.height.clamp(min_h, max_h);
+
+    let (default_x, default_y) = match hud {
+        HudKind::Speak => (
+            wl + ((work_w.saturating_sub(w)) / 2) as i32,
+            wb - h as i32 - 36,
+        ),
+        HudKind::Translate | HudKind::Settings => (wl + 28, wt + 44),
+    };
+
+    let x = saved.x.unwrap_or(default_x);
+    let y = saved.y.unwrap_or(default_y);
+
+    // Keep at least a grab-able margin inside a reasonable multi-monitor virtual desktop range.
+    let clamped_x = x.clamp(wl - 3840, wr + 3840 - 80);
+    let clamped_y = y.clamp(wt - 2160, wb + 2160 - 60);
+    (clamped_x, clamped_y, w, h)
+}
+
+fn min_size_for_hud(hud: HudKind) -> (u32, u32) {
+    match hud {
+        HudKind::Speak => (MIN_SPEAK_W, MIN_SPEAK_H),
+        HudKind::Translate => (MIN_TRANSLATE_W, MIN_TRANSLATE_H),
+        HudKind::Settings => (720, 440),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct EdgeFlags {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl EdgeFlags {
+    fn any(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorKind {
+    Arrow,
+    SizeAll,
+    SizeWE,
+    SizeNS,
+    SizeNWSE,
+    SizeNESW,
+}
+
+fn classify_edges(lx: f32, ly: f32, w: f32, h: f32) -> EdgeFlags {
+    EdgeFlags {
+        left: lx < RESIZE_BORDER_PX,
+        right: lx >= (w - RESIZE_BORDER_PX).max(0.0),
+        top: ly < RESIZE_BORDER_PX,
+        bottom: ly >= (h - RESIZE_BORDER_PX).max(0.0),
+    }
+}
+
+fn cursor_for_edges(e: EdgeFlags) -> CursorKind {
+    match (e.left, e.right, e.top, e.bottom) {
+        (true, false, true, false) | (false, true, false, true) => CursorKind::SizeNWSE,
+        (false, true, true, false) | (true, false, false, true) => CursorKind::SizeNESW,
+        (true, _, false, false) | (_, true, false, false) => CursorKind::SizeWE,
+        (false, false, true, _) | (false, false, _, true) => CursorKind::SizeNS,
+        _ => CursorKind::Arrow,
+    }
+}
+
+/// Returns `true` when `(lx, ly)` lies on the non-button title/status portion of the HUD header bar,
+/// allowing intuitive left-button drag-move without blocking any header button clicks.
+fn is_in_header_drag_zone(hud: HudKind, lx: f32, ly: f32, w: f32) -> bool {
+    match hud {
+        HudKind::Speak => {
+            // SpeakHud header: y in [16..60], right-side controls end ~172px from right edge (`锁定` + `设置`)
+            (14.0..=62.0).contains(&ly) && lx >= 12.0 && lx < (w - 172.0).max(80.0)
+        }
+        HudKind::Translate => {
+            // TranslateHud header: y in [10..46], 5 right-side buttons occupy ~318px
+            (8.0..=48.0).contains(&ly) && lx >= 10.0 && lx < (w - 322.0).max(80.0)
+        }
+        HudKind::Settings => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OverlayEvent {
+    MouseMoved(f32, f32),
+    MouseLeftDown(f32, f32),
+    MouseLeftUp(f32, f32),
+    MouseRightDown,
+    MouseRightUp,
+    MouseLeave,
+    MouseWheel(f32, f32, i32),
+}
+
+struct OverlayWndState {
+    events: Vec<OverlayEvent>,
+    last_mouse: (f32, f32),
+    tracking_leave: bool,
+    cursor: CursorKind,
+}
+
+impl OverlayWndState {
+    fn new() -> Self {
+        Self {
+            events: Vec::with_capacity(32),
+            last_mouse: (0.0, 0.0),
+            tracking_leave: false,
+            cursor: CursorKind::Arrow,
+        }
+    }
+}
+
+unsafe fn set_win32_cursor(kind: CursorKind) {
+    let id = match kind {
+        CursorKind::Arrow => IDC_ARROW,
+        CursorKind::SizeAll => IDC_SIZEALL,
+        CursorKind::SizeWE => IDC_SIZEWE,
+        CursorKind::SizeNS => IDC_SIZENS,
+        CursorKind::SizeNWSE => IDC_SIZENWSE,
+        CursorKind::SizeNESW => IDC_SIZENESW,
+    };
+    if let Ok(hcursor) = LoadCursorW(None, id) {
+        let _ = SetCursor(Some(HCURSOR(hcursor.0)));
+    }
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWndState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_CLOSE => LRESULT(0),
+        WM_DESTROY => LRESULT(0),
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                set_win32_cursor(state.cursor);
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            state.last_mouse = (x, y);
+            state.events.push(OverlayEvent::MouseMoved(x, y));
+            if !state.tracking_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    state.tracking_leave = true;
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            state.tracking_leave = false;
+            state.events.push(OverlayEvent::MouseLeave);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            state.last_mouse = (x, y);
+            let _ = SetCapture(hwnd);
+            state.events.push(OverlayEvent::MouseLeftDown(x, y));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            state.last_mouse = (x, y);
+            let _ = ReleaseCapture();
+            state.events.push(OverlayEvent::MouseLeftUp(x, y));
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let _ = SetCapture(hwnd);
+            state.events.push(OverlayEvent::MouseRightDown);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let _ = ReleaseCapture();
+            state.events.push(OverlayEvent::MouseRightUp);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let steps = (delta / 120) as i32;
+            if steps != 0 {
+                let (mx, my) = state.last_mouse;
+                state.events.push(OverlayEvent::MouseWheel(mx, my, steps));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ActiveDrag {
+    Move {
+        start_cursor: (i32, i32),
+        start_pos: (i32, i32),
+    },
+    Resize {
+        edges: EdgeFlags,
+        start_cursor: (i32, i32),
+        start_x: i32,
+        start_y: i32,
+        start_w: u32,
+        start_h: u32,
+    },
+}
+
+/// Outcome of a single desktop overlay tick so the caller can sync UI / persist config.
+#[derive(Debug, Default)]
+pub struct OverlayTickResult {
+    /// Set when a move/resize drag finishes and the updated rectangle should be saved.
+    pub committed_rect: Option<(i32, i32, u32, u32)>,
+    /// Current resize-border highlight state (`true` when hovering or dragging a resize edge).
+    pub resize_highlight: bool,
+}
+
+/// A borderless, per-pixel alpha transparent floating Win32 window hosting a Slint HUD.
+pub struct LayeredHudWindow {
+    hud: HudKind,
+    hwnd: HWND,
+    state: Box<OverlayWndState>,
+    mem_dc: HDC,
+    dib_bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    dib_bits: *mut u8,
+    dib_size: (u32, u32),
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    visible: bool,
+    always_on_top: bool,
+    click_through: bool,
+    opacity: f32,
+    drag: Option<ActiveDrag>,
+    resize_highlight: bool,
+    last_live_resize: Instant,
+    force_present: bool,
+}
+
+impl LayeredHudWindow {
+    pub fn create(
+        hud: HudKind,
+        rect: &DesktopWindowRect,
+        opacity: f32,
+        always_on_top: bool,
+    ) -> Result<Self> {
+        let (x, y, width, height) = resolve_desktop_rect(hud, rect);
+        unsafe {
+            let hmodule = GetModuleHandleW(None)?;
+            let hinstance: HINSTANCE = hmodule.into();
+            let class_name = to_wide("VRCMuteHelperDesktopOverlayClass");
+            let title = to_wide(match hud {
+                HudKind::Speak => "VRCMuteHelper Speak Overlay",
+                HudKind::Translate => "VRCMuteHelper Translate Overlay",
+                HudKind::Settings => "VRCMuteHelper Settings Overlay",
+            });
+
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(overlay_wnd_proc),
+                hInstance: hinstance,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if always_on_top {
+                ex_style |= WS_EX_TOPMOST;
+            }
+            if rect.locked {
+                ex_style |= WS_EX_TRANSPARENT;
+            }
+
+            let hwnd = CreateWindowExW(
+                ex_style,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )?;
+            if hwnd.0.is_null() {
+                return Err(anyhow!("CreateWindowExW returned null HWND for desktop overlay"));
+            }
+
+            let mut state = Box::new(OverlayWndState::new());
+            let state_ptr = (&mut *state) as *mut OverlayWndState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+
+            let mem_dc = CreateCompatibleDC(None);
+            if mem_dc.0.is_null() {
+                let _ = DestroyWindow(hwnd);
+                return Err(anyhow!("CreateCompatibleDC failed for desktop overlay"));
+            }
+
+            let mut me = Self {
+                hud,
+                hwnd,
+                state,
+                mem_dc,
+                dib_bitmap: HBITMAP::default(),
+                old_bitmap: HGDIOBJ::default(),
+                dib_bits: std::ptr::null_mut(),
+                dib_size: (0, 0),
+                x,
+                y,
+                width,
+                height,
+                visible: false,
+                always_on_top,
+                click_through: rect.locked,
+                opacity: opacity.clamp(0.25, 1.0),
+                drag: None,
+                resize_highlight: false,
+                last_live_resize: Instant::now() - OVERLAY_LIVE_RESIZE_INTERVAL,
+                force_present: true,
+            };
+            me.ensure_dib(width, height)?;
+            Ok(me)
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        unsafe {
+            if visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.apply_z_order();
+                self.force_present = true;
+            } else {
+                self.drag = None;
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn set_always_on_top(&mut self, topmost: bool) {
+        if self.always_on_top == topmost {
+            return;
+        }
+        self.always_on_top = topmost;
+        unsafe {
+            self.apply_z_order();
+        }
+    }
+
+    unsafe fn apply_z_order(&self) {
+        let insert_after = if self.always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            self.hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+
+    pub fn set_click_through(&mut self, click_through: bool, surface: &OffscreenSurface) {
+        if self.click_through == click_through {
+            return;
+        }
+        self.click_through = click_through;
+        if click_through {
+            self.drag = None;
+            self.resize_highlight = false;
+            self.state.cursor = CursorKind::Arrow;
+            surface.inject_pointer_exited();
+        }
+        unsafe {
+            let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
+            let next = if click_through {
+                cur | (WS_EX_TRANSPARENT.0 as i32)
+            } else {
+                cur & !(WS_EX_TRANSPARENT.0 as i32)
+            };
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) {
+        let clamped = opacity.clamp(0.25, 1.0);
+        if (self.opacity - clamped).abs() > 0.001 {
+            self.opacity = clamped;
+            self.force_present = true;
+        }
+    }
+
+    pub fn set_rect(&mut self, x: i32, y: i32, width: u32, height: u32, surface: &mut OffscreenSurface) {
+        let (min_w, min_h) = min_size_for_hud(self.hud);
+        self.x = x;
+        self.y = y;
+        self.width = width.clamp(min_w, MAX_OVERLAY_W);
+        self.height = height.clamp(min_h, MAX_OVERLAY_H);
+        surface.resize(self.width, self.height);
+        self.force_present = true;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                self.x,
+                self.y,
+                self.width as i32,
+                self.height as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Process Win32 input events, handle drag-move / edge-resize / Slint pointer forwarding,
+    /// and upload dirty Slint frames via `UpdateLayeredWindow`.
+    pub fn tick(&mut self, surface: &mut OffscreenSurface) -> OverlayTickResult {
+        let mut out = OverlayTickResult {
+            committed_rect: None,
+            resize_highlight: self.resize_highlight,
+        };
+
+        let events = std::mem::take(&mut self.state.events);
+        if !self.visible {
+            return out;
+        }
+
+        if !self.click_through {
+            for ev in events {
+                match ev {
+                    OverlayEvent::MouseMoved(lx, ly) => {
+                        if let Some(drag) = self.drag {
+                            self.update_drag(drag, surface);
+                        } else {
+                            let edges =
+                                classify_edges(lx, ly, self.width as f32, self.height as f32);
+                            if edges.any() {
+                                self.state.cursor = cursor_for_edges(edges);
+                                self.resize_highlight = true;
+                            } else if is_in_header_drag_zone(self.hud, lx, ly, self.width as f32) {
+                                self.state.cursor = CursorKind::SizeAll;
+                                self.resize_highlight = false;
+                            } else {
+                                self.state.cursor = CursorKind::Arrow;
+                                self.resize_highlight = false;
+                            }
+                            surface.inject_pointer_moved(lx, ly);
+                        }
+                    }
+                    OverlayEvent::MouseLeftDown(lx, ly) => {
+                        let edges = classify_edges(lx, ly, self.width as f32, self.height as f32);
+                        if edges.any() {
+                            if let Some(cur) = cursor_screen_pos() {
+                                self.drag = Some(ActiveDrag::Resize {
+                                    edges,
+                                    start_cursor: cur,
+                                    start_x: self.x,
+                                    start_y: self.y,
+                                    start_w: self.width,
+                                    start_h: self.height,
+                                });
+                                self.resize_highlight = true;
+                                surface.inject_pointer_exited();
+                            }
+                        } else if is_in_header_drag_zone(self.hud, lx, ly, self.width as f32) {
+                            if let Some(cur) = cursor_screen_pos() {
+                                self.drag = Some(ActiveDrag::Move {
+                                    start_cursor: cur,
+                                    start_pos: (self.x, self.y),
+                                });
+                                self.state.cursor = CursorKind::SizeAll;
+                                surface.inject_pointer_exited();
+                            }
+                        } else {
+                            surface.inject_pointer_moved(lx, ly);
+                            surface.inject_pointer_pressed(lx, ly);
+                        }
+                    }
+                    OverlayEvent::MouseLeftUp(lx, ly) => {
+                        if let Some(drag) = self.drag.take() {
+                            self.finish_drag(drag, surface, &mut out);
+                        } else {
+                            surface.inject_pointer_moved(lx, ly);
+                            surface.inject_pointer_released(lx, ly);
+                        }
+                    }
+                    OverlayEvent::MouseRightDown => {
+                        if self.drag.is_none() {
+                            if let Some(cur) = cursor_screen_pos() {
+                                self.drag = Some(ActiveDrag::Move {
+                                    start_cursor: cur,
+                                    start_pos: (self.x, self.y),
+                                });
+                                self.state.cursor = CursorKind::SizeAll;
+                                surface.inject_pointer_exited();
+                            }
+                        }
+                    }
+                    OverlayEvent::MouseRightUp => {
+                        if let Some(drag) = self.drag.take() {
+                            self.finish_drag(drag, surface, &mut out);
+                        }
+                    }
+                    OverlayEvent::MouseLeave => {
+                        if self.drag.is_none() {
+                            self.resize_highlight = false;
+                            self.state.cursor = CursorKind::Arrow;
+                            surface.inject_pointer_exited();
+                        }
+                    }
+                    OverlayEvent::MouseWheel(lx, ly, steps) => {
+                        if self.drag.is_none() {
+                            surface.inject_pointer_scrolled(lx, ly, 0.0, steps as f32 * 40.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Present whenever Slint redrew or opacity/visibility/rect forced a layered upload.
+        let (sw, sh) = (surface.width(), surface.height());
+        if let Some(rgba) = surface.render_if_needed() {
+            self.present_rgba(sw, sh, rgba);
+            self.force_present = false;
+        } else if self.force_present {
+            let rgba = surface.rgba_bytes();
+            self.present_rgba(sw, sh, rgba);
+            self.force_present = false;
+        }
+
+        out.resize_highlight = self.resize_highlight;
+        out
+    }
+
+    fn update_drag(&mut self, drag: ActiveDrag, surface: &mut OffscreenSurface) {
+        let Some((cx, cy)) = cursor_screen_pos() else {
+            return;
+        };
+        match drag {
+            ActiveDrag::Move {
+                start_cursor: (sx, sy),
+                start_pos: (ox, oy),
+            } => {
+                let nx = ox + (cx - sx);
+                let ny = oy + (cy - sy);
+                if nx != self.x || ny != self.y {
+                    self.x = nx;
+                    self.y = ny;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            None,
+                            self.x,
+                            self.y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            ActiveDrag::Resize {
+                edges,
+                start_cursor: (sx, sy),
+                start_x,
+                start_y,
+                start_w,
+                start_h,
+            } => {
+                let (min_w, min_h) = min_size_for_hud(self.hud);
+                let dx = cx - sx;
+                let dy = cy - sy;
+
+                let mut nx = start_x;
+                let mut ny = start_y;
+                let mut nw = start_w as i32;
+                let mut nh = start_h as i32;
+
+                if edges.right {
+                    nw = (start_w as i32 + dx).clamp(min_w as i32, MAX_OVERLAY_W as i32);
+                }
+                if edges.left {
+                    let max_shift = start_w as i32 - min_w as i32;
+                    let min_shift = start_w as i32 - MAX_OVERLAY_W as i32;
+                    let shift = dx.clamp(min_shift, max_shift);
+                    nx = start_x + shift;
+                    nw = start_w as i32 - shift;
+                }
+                if edges.bottom {
+                    nh = (start_h as i32 + dy).clamp(min_h as i32, MAX_OVERLAY_H as i32);
+                }
+                if edges.top {
+                    let max_shift = start_h as i32 - min_h as i32;
+                    let min_shift = start_h as i32 - MAX_OVERLAY_H as i32;
+                    let shift = dy.clamp(min_shift, max_shift);
+                    ny = start_y + shift;
+                    nh = start_h as i32 - shift;
+                }
+
+                let nw = nw.max(min_w as i32) as u32;
+                let nh = nh.max(min_h as i32) as u32;
+                self.x = nx;
+                self.y = ny;
+                self.width = nw;
+                self.height = nh;
+
+                if self.last_live_resize.elapsed() >= OVERLAY_LIVE_RESIZE_INTERVAL {
+                    surface.resize(nw, nh);
+                    self.force_present = true;
+                    self.last_live_resize = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn finish_drag(
+        &mut self,
+        drag: ActiveDrag,
+        surface: &mut OffscreenSurface,
+        out: &mut OverlayTickResult,
+    ) {
+        self.update_drag(drag, surface);
+        if matches!(drag, ActiveDrag::Resize { .. }) {
+            surface.resize(self.width, self.height);
+            self.force_present = true;
+        }
+        self.resize_highlight = false;
+        self.state.cursor = CursorKind::Arrow;
+        out.committed_rect = Some((self.x, self.y, self.width, self.height));
+        debug!(
+            hud = ?self.hud,
+            x = self.x,
+            y = self.y,
+            w = self.width,
+            h = self.height,
+            "Committed desktop overlay rect"
+        );
+    }
+
+    unsafe fn ensure_dib(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.dib_size == (width, height) && !self.dib_bits.is_null() {
+            return Ok(());
+        }
+        self.release_dib();
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        if hbm.0.is_null() || bits.is_null() {
+            return Err(anyhow!("CreateDIBSection returned null for desktop overlay"));
+        }
+        let old = SelectObject(self.mem_dc, HGDIOBJ(hbm.0));
+        self.dib_bitmap = hbm;
+        self.old_bitmap = old;
+        self.dib_bits = bits as *mut u8;
+        self.dib_size = (width, height);
+        Ok(())
+    }
+
+    unsafe fn release_dib(&mut self) {
+        if !self.dib_bitmap.0.is_null() {
+            if !self.old_bitmap.0.is_null() {
+                let _ = SelectObject(self.mem_dc, self.old_bitmap);
+                self.old_bitmap = HGDIOBJ::default();
+            }
+            let _ = DeleteObject(HGDIOBJ(self.dib_bitmap.0));
+            self.dib_bitmap = HBITMAP::default();
+            self.dib_bits = std::ptr::null_mut();
+            self.dib_size = (0, 0);
+        }
+    }
+
+    fn present_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        let expected = (width as usize) * (height as usize) * 4;
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return;
+        }
+        unsafe {
+            if let Err(err) = self.ensure_dib(width, height) {
+                warn!(?self.hud, %err, "Failed to allocate layered DIB");
+                return;
+            }
+            let dst = std::slice::from_raw_parts_mut(self.dib_bits, expected);
+            // Slint outputs premultiplied RGBA8; UpdateLayeredWindow expects premultiplied BGRA8.
+            for (src, px) in rgba[..expected].chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                px[0] = src[2];
+                px[1] = src[1];
+                px[2] = src[0];
+                px[3] = src[3];
+            }
+
+            let pt_dst = POINT {
+                x: self.x,
+                y: self.y,
+            };
+            let size = SIZE {
+                cx: width as i32,
+                cy: height as i32,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let alpha = (self.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&pt_dst),
+                Some(&size),
+                Some(self.mem_dc),
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for LayeredHudWindow {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            self.release_dib();
+            if !self.mem_dc.0.is_null() {
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn cursor_screen_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+/// Global hotkey triggers emitted by `GlobalHotkeyHost`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopHotkeyEvent {
+    ToggleSpeak,
+    ToggleTranslate,
+    ToggleClickThrough,
+}
+
+struct HotkeyWndState {
+    events: Vec<DesktopHotkeyEvent>,
+}
+
+unsafe extern "system" fn hotkey_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HotkeyWndState;
+    if !ptr.is_null() && msg == WM_HOTKEY {
+        let state = &mut *ptr;
+        match wparam.0 as i32 {
+            HOTKEY_ID_SPEAK => state.events.push(DesktopHotkeyEvent::ToggleSpeak),
+            HOTKEY_ID_TRANSLATE => state.events.push(DesktopHotkeyEvent::ToggleTranslate),
+            HOTKEY_ID_CLICK_THROUGH => state.events.push(DesktopHotkeyEvent::ToggleClickThrough),
+            _ => {}
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn spec_to_win32_mods(spec: HotkeySpec) -> HOT_KEY_MODIFIERS {
+    let mut mods = MOD_NOREPEAT;
+    if spec.alt {
+        mods |= MOD_ALT;
+    }
+    if spec.ctrl {
+        mods |= MOD_CONTROL;
+    }
+    if spec.shift {
+        mods |= MOD_SHIFT;
+    }
+    if spec.win {
+        mods |= MOD_WIN;
+    }
+    mods
+}
+
+/// Message-only Win32 window owning system-wide `RegisterHotKey` registrations.
+pub struct GlobalHotkeyHost {
+    hwnd: HWND,
+    state: Box<HotkeyWndState>,
+    registered_ids: Vec<i32>,
+    suspended: bool,
+    last_specs: [Option<HotkeySpec>; 3],
+}
+
+impl GlobalHotkeyHost {
+    pub fn create() -> Result<Self> {
+        unsafe {
+            let hmodule = GetModuleHandleW(None)?;
+            let hinstance: HINSTANCE = hmodule.into();
+            let class_name = to_wide("VRCMuteHelperHotkeyHostClass");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(hotkey_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinstance),
+                None,
+            )?;
+            if hwnd.0.is_null() {
+                return Err(anyhow!("Failed to create message-only window for global hotkeys"));
+            }
+
+            let mut state = Box::new(HotkeyWndState { events: Vec::new() });
+            let ptr = (&mut *state) as *mut HotkeyWndState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+
+            Ok(Self {
+                hwnd,
+                state,
+                registered_ids: Vec::new(),
+                suspended: false,
+                last_specs: [None, None, None],
+            })
+        }
+    }
+
+    /// Apply hotkey strings from `DesktopModeConfig`. Returns warning descriptions for any
+    /// hotkeys that could not be parsed or were already claimed by another application.
+    pub fn apply_config(&mut self, cfg: &DesktopModeConfig) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let entries = [
+            ("开关语音转文字", &cfg.hotkey_toggle_speak),
+            ("开关翻译窗口", &cfg.hotkey_toggle_translate),
+            ("切换鼠标穿透", &cfg.hotkey_toggle_click_through),
+        ];
+
+        let mut parsed = [None, None, None];
+        for (i, (label, raw)) in entries.iter().enumerate() {
+            match HotkeySpec::parse(raw) {
+                Ok(spec) => parsed[i] = spec,
+                Err(err) => warnings.push(format!("{label}: {err}")),
+            }
+        }
+        self.last_specs = parsed;
+
+        if self.suspended {
+            return warnings;
+        }
+        warnings.extend(self.reregister_all());
+        warnings
+    }
+
+    /// Temporarily unregister all global hotkeys while recording a new binding in the Settings UI.
+    pub fn set_suspended(&mut self, suspended: bool) -> Vec<String> {
+        if self.suspended == suspended {
+            return Vec::new();
+        }
+        self.suspended = suspended;
+        if suspended {
+            self.unregister_all();
+            self.state.events.clear();
+            Vec::new()
+        } else {
+            self.reregister_all()
+        }
+    }
+
+    pub fn drain_events(&mut self) -> Vec<DesktopHotkeyEvent> {
+        if self.suspended {
+            self.state.events.clear();
+            return Vec::new();
+        }
+        std::mem::take(&mut self.state.events)
+    }
+
+    fn unregister_all(&mut self) {
+        unsafe {
+            for id in self.registered_ids.drain(..) {
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
+            }
+        }
+    }
+
+    fn reregister_all(&mut self) -> Vec<String> {
+        self.unregister_all();
+        let mut warnings = Vec::new();
+        let slots = [
+            (HOTKEY_ID_SPEAK, "开关语音转文字", self.last_specs[0]),
+            (HOTKEY_ID_TRANSLATE, "开关翻译窗口", self.last_specs[1]),
+            (HOTKEY_ID_CLICK_THROUGH, "切换鼠标穿透", self.last_specs[2]),
+        ];
+        for (id, label, spec_opt) in slots {
+            let Some(spec) = spec_opt else {
+                continue;
+            };
+            unsafe {
+                match RegisterHotKey(Some(self.hwnd), id, spec_to_win32_mods(spec), spec.vk) {
+                    Ok(()) => {
+                        self.registered_ids.push(id);
+                        info!(action = label, hotkey = %spec, "Registered global desktop hotkey");
+                    }
+                    Err(err) => {
+                        warn!(action = label, hotkey = %spec, %err, "Failed to register global hotkey");
+                        warnings.push(format!("{} ({}) 注册失败，可能与其他软件冲突", label, spec));
+                    }
+                }
+            }
+        }
+        warnings
+    }
+}
+
+impl Drop for GlobalHotkeyHost {
+    fn drop(&mut self) {
+        self.unregister_all();
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_classification_and_cursors_cover_all_8_directions() {
+        let tl = classify_edges(2.0, 3.0, 700.0, 300.0);
+        assert!(tl.left && tl.top && !tl.right && !tl.bottom);
+        assert_eq!(cursor_for_edges(tl), CursorKind::SizeNWSE);
+
+        let tr = classify_edges(695.0, 2.0, 700.0, 300.0);
+        assert!(tr.right && tr.top);
+        assert_eq!(cursor_for_edges(tr), CursorKind::SizeNESW);
+
+        let right = classify_edges(698.0, 150.0, 700.0, 300.0);
+        assert!(right.right && !right.top && !right.bottom);
+        assert_eq!(cursor_for_edges(right), CursorKind::SizeWE);
+
+        let bottom = classify_edges(350.0, 295.0, 700.0, 300.0);
+        assert!(bottom.bottom && !bottom.left && !bottom.right);
+        assert_eq!(cursor_for_edges(bottom), CursorKind::SizeNS);
+
+        let interior = classify_edges(350.0, 150.0, 700.0, 300.0);
+        assert!(!interior.any());
+        assert_eq!(cursor_for_edges(interior), CursorKind::Arrow);
+    }
+
+    #[test]
+    fn header_drag_zone_leaves_right_buttons_clickable() {
+        // Speak HUD: left title is draggable, right lock button is clickable
+        assert!(is_in_header_drag_zone(HudKind::Speak, 120.0, 36.0, 700.0));
+        assert!(!is_in_header_drag_zone(HudKind::Speak, 640.0, 36.0, 700.0));
+        assert!(!is_in_header_drag_zone(HudKind::Speak, 120.0, 180.0, 700.0));
+
+        // Translate HUD: left title is draggable, 4 right buttons are clickable
+        assert!(is_in_header_drag_zone(HudKind::Translate, 100.0, 26.0, 760.0));
+        assert!(!is_in_header_drag_zone(HudKind::Translate, 560.0, 26.0, 760.0));
+    }
+}

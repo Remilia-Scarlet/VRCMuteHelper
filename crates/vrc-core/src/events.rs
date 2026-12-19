@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum HudKind {
     Speak,
     Translate,
+    Settings,
 }
 
 /// Relative HMD pose and physical dimensions for a VR HUD overlay.

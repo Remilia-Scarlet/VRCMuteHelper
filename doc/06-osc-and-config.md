@@ -99,6 +99,36 @@
       "font_size": 20.0,
       "max_visible_lines": 5,
       "locked": false
+    },
+    "settings": {
+      "offset_x": 0.0,
+      "offset_y": 0.0,
+      "offset_z": -0.92,
+      "pitch_deg": 0.0,
+      "yaw_deg": 0.0,
+      "width_meters": 0.58,
+      "opacity": 0.94
+    }
+  },
+  "desktop": {
+    "hotkey_toggle_speak": "Alt+1",
+    "hotkey_toggle_translate": "Alt+2",
+    "hotkey_toggle_click_through": "Alt+3",
+    "opacity": 0.9,
+    "always_on_top": true,
+    "speak": {
+      "x": null,
+      "y": null,
+      "width": 700,
+      "height": 290,
+      "locked": false
+    },
+    "translate": {
+      "x": null,
+      "y": null,
+      "width": 760,
+      "height": 360,
+      "locked": false
     }
   }
 }
@@ -108,9 +138,10 @@
 
 | 异常场景 | 处理策略 |
 | :--- | :--- |
-| SteamVR 未启动或中途关闭 | 监听 `VREvent_Quit` 优雅释放 Overlay；启动时未检测到 SteamVR 则驻留托盘并定时重试连接 |
-| VRChat 未开启 OSC | 桌面设置页首次启动提示用户在 VRChat 轮盘 `Options -> OSC -> Enabled` 中开启 |
-| HUD 被意外拖出视野或过小 | 拖拽与缩放算法硬钳制范围；桌面设置页与托盘右键菜单均提供**“一键重置窗口位置”** |
+| SteamVR 未启动或中途关闭 | 启动前先检测 `vrserver.exe` 进程，未检测到 SteamVR 时不拉起 SteamVR、直接进入 **VRChat 桌面模式**（透明置顶悬浮窗 + 全局快捷键）；VR 模式下监听 `VREvent_Quit` 优雅释放 Overlay 并退出 |
+| VRChat 未开启 OSC | 桌面模式与 VR 模式均需在 VRChat 轮盘 `Options -> OSC -> Enabled` 中开启 OSC；单屏桌面模式需将 VRChat 设为无边框窗口化 / 窗口化以便悬浮窗置顶显示 |
+| HUD 被意外拖出视野或过小 | VR 与桌面拖拽/缩放算法均硬钳制范围；控制台「VR模式设置」与「桌面模式设置」均提供**“一键重置窗口位置”** |
+| 桌面全局快捷键冲突 | 注册失败（被其他软件占用）时在控制台底栏明确提示冲突键位，可在「桌面模式设置」中重新录制或清除 |
 | API Key 缺失或鉴权失败 | HUD 顶栏直接给出中文提示（`缺少密钥` / `鉴权失败`），锁存致命错误不崩溃、不无限重连；设置页提供官网直达与 5 分钟申请教程弹窗 |
 | 历史旧模型配置兼容 | 若旧版 `config.json` 仍存有已移除模型（如 `paraformer-realtime-v2`、`qwen3.5-livetranslate-flash-realtime`），加载时自动迁移回 `qwen-audio-3.1-asr-flash-streaming` / `qwen3.8-livetranslate-flash-realtime` |
 | 音频设备变更或异常 | 麦克风流异常时 HUD 提示 `麦克风异常`；设置页「音频与 VAD」支持刷新设备列表并热重载切换 |

@@ -951,6 +951,7 @@ pub fn run_desktop_preview(
     translate_hud: &mut TranslateHudHost,
     speak_visible: Rc<RefCell<bool>>,
     translate_visible: Rc<RefCell<bool>>,
+    settings_btn_clicked: Rc<RefCell<bool>>,
     cur_speak_pose: &mut WindowPose,
     cur_translate_pose: &mut WindowPose,
     speak_ctrl: &mut SpeakController,
@@ -1035,6 +1036,9 @@ pub fn run_desktop_preview(
                                     1,
                                 );
                             }
+                            HudKind::Settings => {
+                                cfg.windows.settings = def.windows.settings;
+                            }
                         }
                     }
                     *config_dirty_since.borrow_mut() = None;
@@ -1096,7 +1100,69 @@ pub fn run_desktop_preview(
                         "配置已保存到 config.json",
                     );
                 }
+                SettingsAction::ToggleDesktopHud(hud) => {
+                    match hud {
+                        HudKind::Speak => {
+                            let mut v = speak_visible.borrow_mut();
+                            *v = !*v;
+                        }
+                        HudKind::Translate => {
+                            let mut v = translate_visible.borrow_mut();
+                            *v = !*v;
+                        }
+                        HudKind::Settings => {
+                            desktop_settings.bring_to_front();
+                        }
+                    }
+                    scene_dirty = true;
+                    desktop_settings.sync_pose_view(
+                        &config.borrow(),
+                        *speak_visible.borrow(),
+                        *translate_visible.borrow(),
+                    );
+                }
+                SettingsAction::ToggleDesktopClickThrough => {
+                    desktop_settings.set_banner("桌面鼠标穿透仅在独立桌面悬浮窗模式下生效", 0);
+                }
+                SettingsAction::DesktopHotkeyRecordingChanged(_) => {}
+                SettingsAction::DesktopHotkeysChanged
+                | SettingsAction::DesktopOpacityChanged(_)
+                | SettingsAction::DesktopAlwaysOnTopChanged(_) => {
+                    *config_dirty_since.borrow_mut() = Some(Instant::now());
+                }
+                SettingsAction::ResetDesktopWindow(hud) => {
+                    {
+                        let mut cfg = config.borrow_mut();
+                        match hud {
+                            HudKind::Speak => {
+                                cfg.desktop.speak = vrc_core::DesktopWindowRect::speak_default();
+                            }
+                            HudKind::Translate => {
+                                cfg.desktop.translate =
+                                    vrc_core::DesktopWindowRect::translate_default();
+                            }
+                            HudKind::Settings => {}
+                        }
+                    }
+                    *config_dirty_since.borrow_mut() = None;
+                    desktop_settings.sync_pose_view(
+                        &config.borrow(),
+                        *speak_visible.borrow(),
+                        *translate_visible.borrow(),
+                    );
+                    desktop_settings.persist_and_report(
+                        &config.borrow(),
+                        config_path,
+                        "已重置所选桌面悬浮窗位置（下次进入桌面模式生效）",
+                    );
+                }
+                SettingsAction::CloseVrOverlay => {}
             }
+        }
+
+        if *settings_btn_clicked.borrow() {
+            *settings_btn_clicked.borrow_mut() = false;
+            desktop_settings.bring_to_front();
         }
 
         let ev = window.events();
@@ -1225,6 +1291,7 @@ pub fn run_desktop_preview(
                 pose_valid: ray_valid,
                 origin: Vec3::ZERO,
                 forward: ray_forward,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1251,6 +1318,7 @@ pub fn run_desktop_preview(
                 let locked = match h.hud {
                     HudKind::Speak => speak_hud.ui.get_locked(),
                     HudKind::Translate => translate_hud.ui.get_locked(),
+                    HudKind::Settings => true,
                 };
                 if !locked {
                     let delta_z = wheel_steps as f32 * 0.05;
@@ -1267,6 +1335,7 @@ pub fn run_desktop_preview(
                             *cur_translate_pose = clamp_pose(p);
                             *cur_translate_pose
                         }
+                        HudKind::Settings => unreachable!(),
                     };
                     apply_pose_to_cfg(&mut config.borrow_mut(), h.hud, updated);
                     *config_dirty_since.borrow_mut() = Some(Instant::now());
@@ -1295,6 +1364,7 @@ pub fn run_desktop_preview(
             match hud {
                 HudKind::Speak => *cur_speak_pose = new_pose,
                 HudKind::Translate => *cur_translate_pose = new_pose,
+                HudKind::Settings => {}
             }
             scene_dirty = true;
 
@@ -1310,6 +1380,7 @@ pub fn run_desktop_preview(
                         &new_pose,
                         LIVE_RESIZE_MIN_DELTA_PX,
                     ),
+                    HudKind::Settings => false,
                 };
                 if resized {
                     last_live_resize = Instant::now();
@@ -1341,6 +1412,7 @@ pub fn run_desktop_preview(
                     maybe_resize_surface_for_pose(&mut translate_hud.surface, &committed, 1);
                     (translate_hud.surface.width(), translate_hud.surface.height())
                 }
+                HudKind::Settings => (840, 720),
             };
             *config_dirty_since.borrow_mut() = Some(Instant::now());
             desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
@@ -1370,6 +1442,7 @@ pub fn run_desktop_preview(
             let locked = match h.hud {
                 HudKind::Speak => speak_locked,
                 HudKind::Translate => translate_locked,
+                HudKind::Settings => true,
             };
             if !locked {
                 match classify_hit_zone(h.u, h.v) {
@@ -1392,34 +1465,40 @@ pub fn run_desktop_preview(
                         match prev {
                             HudKind::Speak => speak_hud.surface.inject_pointer_exited(),
                             HudKind::Translate => translate_hud.surface.inject_pointer_exited(),
+                            HudKind::Settings => {}
                         }
                     }
                     hovered_hud = Some(h.hud);
                 }
-                let surface = match h.hud {
-                    HudKind::Speak => &speak_hud.surface,
-                    HudKind::Translate => &translate_hud.surface,
+                let surface_opt = match h.hud {
+                    HudKind::Speak => Some(&speak_hud.surface),
+                    HudKind::Translate => Some(&translate_hud.surface),
+                    HudKind::Settings => None,
                 };
-                let sx = h.u * surface.width() as f32;
-                let sy = (1.0 - h.v) * surface.height() as f32;
-                surface.inject_pointer_moved(sx, sy);
-                if input.right.ui_click_changed {
-                    if input.right.ui_click {
-                        surface.inject_pointer_pressed(sx, sy);
-                    } else {
-                        surface.inject_pointer_released(sx, sy);
+                if let Some(surface) = surface_opt {
+                    let sx = h.u * surface.width() as f32;
+                    let sy = (1.0 - h.v) * surface.height() as f32;
+                    surface.inject_pointer_moved(sx, sy);
+                    if input.right.ui_click_changed {
+                        if input.right.ui_click {
+                            surface.inject_pointer_pressed(sx, sy);
+                        } else {
+                            surface.inject_pointer_released(sx, sy);
+                        }
                     }
                 }
             } else if let Some(prev) = hovered_hud.take() {
                 match prev {
                     HudKind::Speak => speak_hud.surface.inject_pointer_exited(),
                     HudKind::Translate => translate_hud.surface.inject_pointer_exited(),
+                    HudKind::Settings => {}
                 }
             }
         } else if let Some(prev) = hovered_hud.take() {
             match prev {
                 HudKind::Speak => speak_hud.surface.inject_pointer_exited(),
                 HudKind::Translate => translate_hud.surface.inject_pointer_exited(),
+                HudKind::Settings => {}
             }
         }
 

@@ -113,6 +113,7 @@ export component SpeakHud inherits Window {
     callback clear-clicked;
     callback close-clicked;
     callback toggle-lock;
+    callback settings-clicked;
 
     Rectangle {
         width: 100%;
@@ -214,6 +215,29 @@ export component SpeakHud inherits Window {
                             y: (parent.height - self.height) / 2;
                             label: root.locked ? "已锁" : "锁定";
                             clicked => { root.toggle-lock(); }
+                        }
+
+                        Rectangle {
+                            width: 44px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: Theme.radius-button;
+                            background: cfg-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                            border-width: 1px;
+                            border-color: cfg-touch.has-hover ? Theme.border-active : Theme.border-color;
+
+                            cfg-touch := TouchArea {
+                                clicked => { root.settings-clicked(); }
+                            }
+
+                            Text {
+                                text: "设置";
+                                color: Theme.text-primary;
+                                font-size: 14px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }

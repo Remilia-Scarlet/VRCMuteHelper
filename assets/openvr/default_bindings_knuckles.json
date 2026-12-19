@@ -43,6 +43,20 @@
           },
           "mode": "force_sensor",
           "path": "/user/hand/left/input/grip"
+        },
+        {
+          "inputs": {
+            "position": { "output": "/actions/main/in/UiScroll" }
+          },
+          "mode": "joystick",
+          "path": "/user/hand/right/input/thumbstick"
+        },
+        {
+          "inputs": {
+            "position": { "output": "/actions/main/in/UiScroll" }
+          },
+          "mode": "joystick",
+          "path": "/user/hand/left/input/thumbstick"
         }
       ]
     }

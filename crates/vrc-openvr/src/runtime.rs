@@ -10,19 +10,20 @@ use crate::cursor::{generate_cursor_rgba, CURSOR_SIZE_PX, CURSOR_WIDTH_METERS};
 #[cfg(windows)]
 use crate::d3d11::D3d11Uploader;
 use crate::ffi::{
-    self, InputBindingInfo_t, InputDigitalActionData_t, InputPoseActionData_t, OpenVrApi,
-    Texture_t, TrackedDevicePose_t, VRActionHandle_t, VRActionSetHandle_t, VRActiveActionSet_t,
-    VREvent_t, VRInputValueHandle_t, VROverlayHandle_t, COLOR_SPACE_AUTO, TEXTURE_TYPE_DIRECTX,
-    TRACKED_DEVICE_INDEX_HMD, TRACKING_UNIVERSE_STANDING, VR_EVENT_QUIT, VR_INPUT_STRING_HAND,
-    VR_INPUT_STRING_INPUT_SOURCE,
+    self, InputAnalogActionData_t, InputBindingInfo_t, InputDigitalActionData_t,
+    InputPoseActionData_t, OpenVrApi, Texture_t, TrackedDevicePose_t, VRActionHandle_t,
+    VRActionSetHandle_t, VRActiveActionSet_t, VREvent_t, VRInputValueHandle_t, VROverlayHandle_t,
+    COLOR_SPACE_AUTO, TEXTURE_TYPE_DIRECTX, TRACKED_DEVICE_INDEX_HMD, TRACKING_UNIVERSE_STANDING,
+    VR_EVENT_QUIT, VR_INPUT_STRING_HAND, VR_INPUT_STRING_INPUT_SOURCE,
 };
 use crate::math::{cursor_matrix34, intersect_hud_quad, matrix34_to_mat4, Matrix34};
 use crate::{
     Hand, HandInputState, InputFrame, IntersectionHit, OpenVrBackend, OpenVrError,
     SteamVrBindingSnapshot, ACTION_POINTER_POSE, ACTION_SET_MAIN, ACTION_TOGGLE_SPEAK,
-    ACTION_TOGGLE_TRANSLATE, ACTION_UI_CLICK, ACTION_UI_DRAG, INPUT_SOURCE_LEFT_HAND,
-    INPUT_SOURCE_RIGHT_HAND, OVERLAY_APP_KEY, OVERLAY_KEY_CURSOR, OVERLAY_KEY_SPEAK,
-    OVERLAY_KEY_TRANSLATE, SORT_ORDER_CURSOR, SORT_ORDER_HUD,
+    ACTION_TOGGLE_TRANSLATE, ACTION_UI_CLICK, ACTION_UI_DRAG, ACTION_UI_SCROLL,
+    INPUT_SOURCE_LEFT_HAND, INPUT_SOURCE_RIGHT_HAND, OVERLAY_APP_KEY, OVERLAY_KEY_CURSOR,
+    OVERLAY_KEY_SETTINGS, OVERLAY_KEY_SPEAK, OVERLAY_KEY_TRANSLATE, SORT_ORDER_CURSOR,
+    SORT_ORDER_HUD, SORT_ORDER_SETTINGS,
 };
 
 /// Live SteamVR overlay & input runtime backed by `openvr_api.dll`.
@@ -32,17 +33,20 @@ pub struct SteamVrRuntime {
     d3d11: Option<D3d11Uploader>,
     speak_overlay: VROverlayHandle_t,
     translate_overlay: VROverlayHandle_t,
+    settings_overlay: VROverlayHandle_t,
     cursor_overlay: VROverlayHandle_t,
     action_set_main: VRActionSetHandle_t,
     action_toggle_speak: VRActionHandle_t,
     action_toggle_translate: VRActionHandle_t,
     action_ui_click: VRActionHandle_t,
     action_ui_drag: VRActionHandle_t,
+    action_ui_scroll: VRActionHandle_t,
     action_pointer_pose: VRActionHandle_t,
     left_hand_source: VRInputValueHandle_t,
     right_hand_source: VRInputValueHandle_t,
     speak_tex_size: (u32, u32),
     translate_tex_size: (u32, u32),
+    settings_tex_size: (u32, u32),
     cursor_visible: bool,
 }
 
@@ -101,6 +105,7 @@ impl SteamVrRuntime {
         let action_toggle_translate = get_action_handle(&api, ACTION_TOGGLE_TRANSLATE)?;
         let action_ui_click = get_action_handle(&api, ACTION_UI_CLICK)?;
         let action_ui_drag = get_action_handle(&api, ACTION_UI_DRAG)?;
+        let action_ui_scroll = get_action_handle(&api, ACTION_UI_SCROLL).unwrap_or(0);
         let action_pointer_pose = get_action_handle(&api, ACTION_POINTER_POSE)?;
         let left_hand_source = get_input_source_handle(&api, INPUT_SOURCE_LEFT_HAND)?;
         let right_hand_source = get_input_source_handle(&api, INPUT_SOURCE_RIGHT_HAND)?;
@@ -112,19 +117,26 @@ impl SteamVrRuntime {
             action_toggle_translate,
             action_ui_click,
             action_ui_drag,
+            action_ui_scroll,
             action_pointer_pose,
             left_hand_source,
             right_hand_source,
             "Resolved SteamVR Input handles"
         );
 
-        // 4. Create Speak, Translate, and shared 32x32 Cursor overlays (all initially hidden)
+        // 4. Create Speak, Translate, Settings, and shared 32x32 Cursor overlays (all initially hidden)
         let speak_overlay = create_overlay(&api, OVERLAY_KEY_SPEAK, "VRCMuteHelper Speak", SORT_ORDER_HUD)?;
         let translate_overlay = create_overlay(
             &api,
             OVERLAY_KEY_TRANSLATE,
             "VRCMuteHelper Translate",
             SORT_ORDER_HUD,
+        )?;
+        let settings_overlay = create_overlay(
+            &api,
+            OVERLAY_KEY_SETTINGS,
+            "VRCMuteHelper Settings",
+            SORT_ORDER_SETTINGS,
         )?;
         let cursor_overlay = create_overlay(
             &api,
@@ -159,7 +171,7 @@ impl SteamVrRuntime {
             }
         };
 
-        info!("Connected to SteamVR and initialized 3 overlays (speak, translate, cursor)");
+        info!("Connected to SteamVR and initialized 4 overlays (speak, translate, settings, cursor)");
 
         Ok(Self {
             api,
@@ -167,17 +179,20 @@ impl SteamVrRuntime {
             d3d11,
             speak_overlay,
             translate_overlay,
+            settings_overlay,
             cursor_overlay,
             action_set_main,
             action_toggle_speak,
             action_toggle_translate,
             action_ui_click,
             action_ui_drag,
+            action_ui_scroll,
             action_pointer_pose,
             left_hand_source,
             right_hand_source,
             speak_tex_size: (0, 0),
             translate_tex_size: (0, 0),
+            settings_tex_size: (0, 0),
             cursor_visible: false,
         })
     }
@@ -186,6 +201,7 @@ impl SteamVrRuntime {
         match hud {
             HudKind::Speak => self.speak_overlay,
             HudKind::Translate => self.translate_overlay,
+            HudKind::Settings => self.settings_overlay,
         }
     }
 
@@ -228,19 +244,30 @@ impl SteamVrRuntime {
     /// Compute the closest ray intersection between active hands and visible HUDs
     /// using exact analytical ray-quad intersection against each HUD's anchor-relative pose
     /// and current texture aspect ratio.
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_closest_intersection(
         &self,
         input: &InputFrame,
         speak_anchor: Option<Mat4>,
         translate_anchor: Option<Mat4>,
+        settings_anchor: Option<Mat4>,
         speak_visible: bool,
         translate_visible: bool,
+        settings_visible: bool,
         speak_pose: &WindowPose,
         translate_pose: &WindowPose,
+        settings_pose: &WindowPose,
     ) -> Option<IntersectionHit> {
         let mut best: Option<IntersectionHit> = None;
         let hands = [(Hand::Right, input.right), (Hand::Left, input.left)];
         let huds = [
+            (
+                HudKind::Settings,
+                settings_visible,
+                settings_anchor,
+                settings_pose,
+                self.settings_tex_size,
+            ),
             (
                 HudKind::Speak,
                 speak_visible,
@@ -308,29 +335,35 @@ impl SteamVrRuntime {
         Ok(())
     }
 
-    /// Query human-readable SteamVR controller bindings for all 4 main actions.
+    /// Query human-readable SteamVR controller bindings for all main actions.
     pub fn query_bindings(&self) -> SteamVrBindingSnapshot {
         SteamVrBindingSnapshot {
             toggle_speak: self.describe_action_bindings(self.action_toggle_speak),
             toggle_translate: self.describe_action_bindings(self.action_toggle_translate),
             ui_click: self.describe_action_bindings(self.action_ui_click),
             ui_drag: self.describe_action_bindings(self.action_ui_drag),
+            ui_scroll: if self.action_ui_scroll != 0 {
+                self.describe_action_bindings(self.action_ui_scroll)
+            } else {
+                "未绑定".to_string()
+            },
         }
     }
 
-    /// Ask SteamVR to open the controller binding UI on desktop for VRCMuteHelper.
+    /// Ask SteamVR to open the controller binding UI inside the VR Dashboard (headset)
+    /// for VRCMuteHelper (`bShowOnDesktop = false`).
     pub fn open_binding_ui(&self) -> Result<(), OpenVrError> {
         let c_app_key = ffi::to_cstring(OVERLAY_APP_KEY)?;
         let rc = unsafe {
             ((*self.api.input).OpenBindingUI)(
                 c_app_key.as_ptr(),
                 self.action_set_main,
-                self.right_hand_source,
-                true,
+                0,     // k_ulInvalidInputValueHandle: default to current controller type (both hands)
+                false, // bShowOnDesktop = false -> open inside VR Dashboard in headset
             )
         };
-        // 0 = VRInputError_None; 9 = VRInputError_InvalidDevice (SteamVR still opens the desktop
-        // binding window when controllers are currently asleep/disconnected).
+        // 0 = VRInputError_None; 9 = VRInputError_InvalidDevice (SteamVR may still open the
+        // dashboard binding UI when controllers are currently asleep/disconnected).
         if rc == 0 || rc == 9 {
             return Ok(());
         }
@@ -339,8 +372,8 @@ impl SteamVrRuntime {
             ((*self.api.input).OpenBindingUI)(
                 std::ptr::null(),
                 self.action_set_main,
-                self.right_hand_source,
-                true,
+                0,
+                false,
             )
         };
         if rc2 == 0 || rc2 == 9 {
@@ -425,6 +458,11 @@ impl SteamVrRuntime {
     fn read_hand_state(&self, restrict: VRInputValueHandle_t) -> HandInputState {
         let click = read_digital(&self.api, self.action_ui_click, restrict);
         let drag = read_digital(&self.api, self.action_ui_drag, restrict);
+        let scroll = if self.action_ui_scroll != 0 {
+            read_analog(&self.api, self.action_ui_scroll, restrict)
+        } else {
+            InputAnalogActionData_t::default()
+        };
         let pose = read_pose(&self.api, self.action_pointer_pose, restrict);
 
         let (pose_valid, origin, forward) = if pose.bActive && pose.pose.bPoseIsValid {
@@ -444,6 +482,9 @@ impl SteamVrRuntime {
             ui_drag_active: drag.bActive,
             ui_drag: drag.bActive && drag.bState,
             ui_drag_changed: drag.bActive && drag.bChanged,
+            ui_scroll_active: scroll.bActive,
+            ui_scroll_x: if scroll.bActive { scroll.x } else { 0.0 },
+            ui_scroll_y: if scroll.bActive { scroll.y } else { 0.0 },
             pose_valid,
             origin,
             forward,
@@ -543,6 +584,7 @@ impl OpenVrBackend for SteamVrRuntime {
             match hud {
                 HudKind::Speak => self.speak_tex_size = (width, height),
                 HudKind::Translate => self.translate_tex_size = (width, height),
+                HudKind::Settings => self.settings_tex_size = (width, height),
             }
             return Ok(());
         }
@@ -550,6 +592,7 @@ impl OpenVrBackend for SteamVrRuntime {
         let prev_size = match hud {
             HudKind::Speak => self.speak_tex_size,
             HudKind::Translate => self.translate_tex_size,
+            HudKind::Settings => self.settings_tex_size,
         };
         let mut rc = unsafe {
             let ovr = &*self.api.overlay;
@@ -573,6 +616,7 @@ impl OpenVrBackend for SteamVrRuntime {
         match hud {
             HudKind::Speak => self.speak_tex_size = (width, height),
             HudKind::Translate => self.translate_tex_size = (width, height),
+            HudKind::Settings => self.settings_tex_size = (width, height),
         }
         Ok(())
     }
@@ -645,8 +689,10 @@ impl Drop for SteamVrRuntime {
             let ovr = &*self.api.overlay;
             let _ = (ovr.ClearOverlayTexture)(self.speak_overlay);
             let _ = (ovr.ClearOverlayTexture)(self.translate_overlay);
+            let _ = (ovr.ClearOverlayTexture)(self.settings_overlay);
             let _ = (ovr.DestroyOverlay)(self.speak_overlay);
             let _ = (ovr.DestroyOverlay)(self.translate_overlay);
+            let _ = (ovr.DestroyOverlay)(self.settings_overlay);
             let _ = (ovr.DestroyOverlay)(self.cursor_overlay);
         }
     }
@@ -724,6 +770,23 @@ fn read_digital(
             action,
             &mut data,
             size_of::<InputDigitalActionData_t>() as u32,
+            restrict,
+        );
+    }
+    data
+}
+
+fn read_analog(
+    api: &OpenVrApi,
+    action: VRActionHandle_t,
+    restrict: VRInputValueHandle_t,
+) -> InputAnalogActionData_t {
+    let mut data = InputAnalogActionData_t::default();
+    unsafe {
+        let _ = ((*api.input).GetAnalogActionData)(
+            action,
+            &mut data,
+            size_of::<InputAnalogActionData_t>() as u32,
             restrict,
         );
     }

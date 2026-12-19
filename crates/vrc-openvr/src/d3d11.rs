@@ -31,6 +31,7 @@ pub struct D3d11Uploader {
     context: ID3D11DeviceContext,
     speak: Option<TextureSlot>,
     translate: Option<TextureSlot>,
+    settings: Option<TextureSlot>,
 }
 
 impl D3d11Uploader {
@@ -64,6 +65,7 @@ impl D3d11Uploader {
             context,
             speak: None,
             translate: None,
+            settings: None,
         })
     }
 
@@ -86,6 +88,7 @@ impl D3d11Uploader {
         let slot = match hud {
             HudKind::Speak => &mut self.speak,
             HudKind::Translate => &mut self.translate,
+            HudKind::Settings => &mut self.settings,
         };
 
         let same_size = slot

@@ -106,10 +106,7 @@ impl InteractionController {
         !matches!(self.mode, InteractionMode::Idle)
     }
 
-    /// Advance the interaction state machine by one frame.
-    ///
-    /// `speak_anchor` and `translate_anchor` specify each HUD's reference frame in world space:
-    /// `hmd_world` in HMD-relative mode, or the captured world anchor in World-fixed mode.
+    /// Advance the interaction state machine by one frame (Speak + Translate).
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -123,6 +120,40 @@ impl InteractionController {
         speak_locked: bool,
         translate_locked: bool,
     ) -> InteractionOutput {
+        self.update_with_settings(
+            input,
+            hit,
+            hmd_world,
+            speak_anchor,
+            translate_anchor,
+            None,
+            speak_pose,
+            translate_pose,
+            None,
+            speak_locked,
+            translate_locked,
+        )
+    }
+
+    /// Advance the interaction state machine by one frame, including the optional in-VR Settings panel.
+    ///
+    /// `speak_anchor`, `translate_anchor`, and `settings_anchor` specify each HUD's reference frame
+    /// in world space (`hmd_world` in HMD-relative mode, or the captured world anchor in World-fixed mode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_settings(
+        &mut self,
+        input: &InputFrame,
+        hit: Option<&IntersectionHit>,
+        hmd_world: Option<Mat4>,
+        speak_anchor: Option<Mat4>,
+        translate_anchor: Option<Mat4>,
+        settings_anchor: Option<Mat4>,
+        speak_pose: WindowPose,
+        translate_pose: WindowPose,
+        settings_pose: Option<WindowPose>,
+        speak_locked: bool,
+        translate_locked: bool,
+    ) -> InteractionOutput {
         let mut out = InteractionOutput {
             forward_to_slint: true,
             ..Default::default()
@@ -131,14 +162,17 @@ impl InteractionController {
         let pose_for = |hud: HudKind| match hud {
             HudKind::Speak => speak_pose,
             HudKind::Translate => translate_pose,
+            HudKind::Settings => settings_pose.unwrap_or(speak_pose),
         };
         let locked_for = |hud: HudKind| match hud {
             HudKind::Speak => speak_locked,
             HudKind::Translate => translate_locked,
+            HudKind::Settings => false,
         };
         let anchor_for = |hud: HudKind| match hud {
             HudKind::Speak => speak_anchor,
             HudKind::Translate => translate_anchor,
+            HudKind::Settings => settings_anchor,
         };
 
         match &mut self.mode {
@@ -311,7 +345,25 @@ impl InteractionController {
                         let has_horiz = edges.left || edges.right;
                         let has_vert = edges.top || edges.bottom;
 
-                        let (new_width, new_aspect) = if has_horiz && has_vert {
+                        let (new_width, new_aspect) = if *hud == HudKind::Settings {
+                            // Keep Settings panel aspect ratio locked to its desktop/VR surface;
+                            // dragging any edge or corner scales width uniformly.
+                            let scale = if has_horiz && has_vert {
+                                let signed_dx = if edges.right { dx } else { -dx };
+                                let signed_dy = if edges.top { dy } else { -dy };
+                                let sx = (start_width + signed_dx * 2.0) / start_width.max(0.05);
+                                let sy = (start_height + signed_dy * 2.0) / start_height.max(0.05);
+                                0.5 * (sx + sy)
+                            } else if has_horiz {
+                                let signed_dx = if edges.right { dx } else { -dx };
+                                (start_width + signed_dx * 2.0) / start_width.max(0.05)
+                            } else {
+                                let signed_dy = if edges.top { dy } else { -dy };
+                                (start_height + signed_dy * 2.0) / start_height.max(0.05)
+                            };
+                            let w = (start_width * scale).clamp(0.32, MAX_WIDTH_METERS);
+                            (w, start_pose.aspect_ratio)
+                        } else if has_horiz && has_vert {
                             // Corner drag: uniform scale keeping aspect ratio fixed.
                             let signed_dx = if edges.right { dx } else { -dx };
                             let signed_dy = if edges.top { dy } else { -dy };
