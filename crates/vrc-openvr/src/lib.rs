@@ -26,7 +26,6 @@ pub const ACTION_SET_MAIN: &str = "/actions/main";
 pub const ACTION_TOGGLE_SPEAK: &str = "/actions/main/in/ToggleSpeakWindow";
 pub const ACTION_TOGGLE_TRANSLATE: &str = "/actions/main/in/ToggleTranslateWindow";
 pub const ACTION_UI_CLICK: &str = "/actions/main/in/UiClick";
-pub const ACTION_UI_DRAG: &str = "/actions/main/in/UiDrag";
 pub const ACTION_UI_SCROLL: &str = "/actions/main/in/UiScroll";
 pub const ACTION_POINTER_POSE: &str = "/actions/main/in/PointerPose";
 
@@ -56,9 +55,6 @@ pub struct HandInputState {
     pub ui_click_active: bool,
     pub ui_click: bool,
     pub ui_click_changed: bool,
-    pub ui_drag_active: bool,
-    pub ui_drag: bool,
-    pub ui_drag_changed: bool,
     pub ui_scroll_active: bool,
     pub ui_scroll_x: f32,
     pub ui_scroll_y: f32,
@@ -92,7 +88,6 @@ pub struct SteamVrBindingSnapshot {
     pub toggle_speak: String,
     pub toggle_translate: String,
     pub ui_click: String,
-    pub ui_drag: String,
     pub ui_scroll: String,
 }
 
@@ -103,7 +98,6 @@ impl SteamVrBindingSnapshot {
             toggle_speak: msg.clone(),
             toggle_translate: msg.clone(),
             ui_click: msg.clone(),
-            ui_drag: msg.clone(),
             ui_scroll: msg,
         }
     }

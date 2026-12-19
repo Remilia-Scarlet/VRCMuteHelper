@@ -14,8 +14,11 @@ component HudButton inherits Rectangle {
     border-color: touch.has-hover && root.enabled ? Theme.border-active : Theme.border-color;
 
     touch := TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
     }
 
     Text {
@@ -114,6 +117,7 @@ export component SpeakHud inherits Window {
     callback close-clicked;
     callback toggle-lock;
     callback settings-clicked;
+    callback drag-surface-pressed;
 
     Rectangle {
         width: 100%;
@@ -123,6 +127,15 @@ export component SpeakHud inherits Window {
         border-width: root.resize-highlight ? 2.5px : 1.5px;
         border-color: root.resize-highlight ? Theme.border-active : Theme.border-color;
         clip: true;
+
+        // Lowest z-order hit target: fires only when pressing non-interactive background/empty areas.
+        bg-drag-touch := TouchArea {
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    root.drag-surface-pressed();
+                }
+            }
+        }
 
         VerticalLayout {
             padding: 16px;

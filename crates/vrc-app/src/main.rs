@@ -8,7 +8,7 @@ mod settings_desktop;
 mod speak_session;
 mod translate_session;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread;
@@ -405,6 +405,8 @@ fn main() -> Result<()> {
     let speak_visible = Rc::new(RefCell::new(preview_mode));
     let translate_visible = Rc::new(RefCell::new(preview_mode));
     let settings_btn_clicked = Rc::new(RefCell::new(false));
+    let speak_drag_pressed = Rc::new(Cell::new(false));
+    let translate_drag_pressed = Rc::new(Cell::new(false));
     let is_desktop_mode = Rc::new(RefCell::new(false));
     let translate_items: Rc<VecModel<SubtitleItem>> = Rc::new(VecModel::default());
     translate_hud
@@ -619,6 +621,18 @@ fn main() -> Result<()> {
             *flag.borrow_mut() = true;
         });
     }
+    {
+        let flag = Rc::clone(&speak_drag_pressed);
+        speak_hud.ui.on_drag_surface_pressed(move || {
+            flag.set(true);
+        });
+    }
+    {
+        let flag = Rc::clone(&translate_drag_pressed);
+        translate_hud.ui.on_drag_surface_pressed(move || {
+            flag.set(true);
+        });
+    }
 
     #[cfg(windows)]
     let mut desktop_settings = DesktopSettingsHost::open(
@@ -641,6 +655,8 @@ fn main() -> Result<()> {
                 speak_visible,
                 translate_visible,
                 settings_btn_clicked,
+                speak_drag_pressed,
+                translate_drag_pressed,
                 &mut cur_speak_pose,
                 &mut cur_translate_pose,
                 &mut speak_ctrl,
@@ -1056,7 +1072,7 @@ fn main() -> Result<()> {
                 }
 
                 // Tick & render floating layered desktop overlays
-                let s_res = speak_overlay.tick(&mut speak_hud.surface);
+                let s_res = speak_overlay.tick(&mut speak_hud.surface, &speak_drag_pressed);
                 if s_res.resize_highlight != speak_resize_hl {
                     speak_resize_hl = s_res.resize_highlight;
                     speak_hud.ui.set_resize_highlight(speak_resize_hl);
@@ -1070,7 +1086,8 @@ fn main() -> Result<()> {
                     *config_dirty_since.borrow_mut() = Some(Instant::now());
                 }
 
-                let t_res = translate_overlay.tick(&mut translate_hud.surface);
+                let t_res =
+                    translate_overlay.tick(&mut translate_hud.surface, &translate_drag_pressed);
                 if t_res.resize_highlight != translate_resize_hl {
                     translate_resize_hl = t_res.resize_highlight;
                     translate_hud.ui.set_resize_highlight(translate_resize_hl);
@@ -1514,23 +1531,19 @@ fn main() -> Result<()> {
             desktop_settings.update_auto_launch(true, vr.get_auto_launch());
         }
 
-        if input.left.ui_click_changed || input.left.ui_drag_changed {
+        if input.left.ui_click_changed {
             debug!(
                 hand = "Left",
                 click_active = input.left.ui_click_active,
                 click = input.left.ui_click,
-                drag_active = input.left.ui_drag_active,
-                drag = input.left.ui_drag,
                 "Hand button edge detected"
             );
         }
-        if input.right.ui_click_changed || input.right.ui_drag_changed {
+        if input.right.ui_click_changed {
             debug!(
                 hand = "Right",
                 click_active = input.right.ui_click_active,
                 click = input.right.ui_click,
-                drag_active = input.right.ui_drag_active,
-                drag = input.right.ui_drag,
                 "Hand button edge detected"
             );
         }
@@ -1622,6 +1635,14 @@ fn main() -> Result<()> {
                 cur_settings_pose.aspect_ratio = desktop_settings.aspect_ratio();
             }
             if settings_vr_visible {
+                // Always spawn the in-VR Settings panel dead-center in front of the user's eyes
+                // (preserving the user's chosen `width_meters` scale).
+                let def_settings = vrc_core::SettingsVrWindowConfig::default();
+                cur_settings_pose.offset_x = def_settings.offset_x;
+                cur_settings_pose.offset_y = def_settings.offset_y;
+                cur_settings_pose.offset_z = def_settings.offset_z;
+                cur_settings_pose.pitch_deg = def_settings.pitch_deg;
+                cur_settings_pose.yaw_deg = def_settings.yaw_deg;
                 if cur_anchor_mode == WindowAnchorMode::World {
                     settings_world_anchor = vr.get_hmd_world_pose().map(level_world_anchor);
                 }
@@ -1748,8 +1769,6 @@ fn main() -> Result<()> {
                         surface_h = sh,
                         l_click = format_args!("{}/{}", input.left.ui_click_active, input.left.ui_click),
                         r_click = format_args!("{}/{}", input.right.ui_click_active, input.right.ui_click),
-                        l_drag = format_args!("{}/{}", input.left.ui_drag_active, input.left.ui_drag),
-                        r_drag = format_args!("{}/{}", input.right.ui_drag_active, input.right.ui_drag),
                         "HUD ray hit"
                     );
                 } else {
@@ -1758,8 +1777,6 @@ fn main() -> Result<()> {
                         r_pose = input.right.pose_valid,
                         l_click = format_args!("{}/{}", input.left.ui_click_active, input.left.ui_click),
                         r_click = format_args!("{}/{}", input.right.ui_click_active, input.right.ui_click),
-                        l_drag = format_args!("{}/{}", input.left.ui_drag_active, input.left.ui_drag),
-                        r_drag = format_args!("{}/{}", input.right.ui_drag_active, input.right.ui_drag),
                         "No HUD ray hit"
                     );
                 }
@@ -1933,19 +1950,56 @@ fn main() -> Result<()> {
                         if hand_state.ui_click_changed {
                             if hand_state.ui_click {
                                 debug!(hud = ?h.hud, hand = ?h.hand, x, y, "Inject Slint PointerPressed");
+                                match h.hud {
+                                    HudKind::Speak => speak_drag_pressed.set(false),
+                                    HudKind::Translate => translate_drag_pressed.set(false),
+                                    #[cfg(windows)]
+                                    HudKind::Settings => desktop_settings.clear_drag_surface_flag(),
+                                    #[cfg(not(windows))]
+                                    HudKind::Settings => {}
+                                }
                                 surface.inject_pointer_pressed(x, y);
+
+                                // Unified click+drag: if Slint reports the press hit empty/non-interactive
+                                // background, smoothly transition to drag-move for this unlocked HUD.
+                                let hit_empty_bg = match h.hud {
+                                    HudKind::Speak => speak_drag_pressed.replace(false),
+                                    HudKind::Translate => translate_drag_pressed.replace(false),
+                                    #[cfg(windows)]
+                                    HudKind::Settings => desktop_settings.take_drag_surface_pressed(),
+                                    #[cfg(not(windows))]
+                                    HudKind::Settings => false,
+                                };
+                                if hit_empty_bg {
+                                    let (anchor, pose, locked) = match h.hud {
+                                        HudKind::Speak => (speak_anchor, cur_speak_pose, speak_locked),
+                                        HudKind::Translate => {
+                                            (translate_anchor, cur_translate_pose, translate_locked)
+                                        }
+                                        HudKind::Settings => {
+                                            (settings_anchor, cur_settings_pose, false)
+                                        }
+                                    };
+                                    if interaction.begin_move(&h, anchor, pose, locked) {
+                                        surface.inject_pointer_exited();
+                                        hovered_hud = None;
+                                        vr.update_cursor(None)?;
+                                    }
+                                }
                             } else {
                                 debug!(hud = ?h.hud, hand = ?h.hand, x, y, "Inject Slint PointerReleased");
                                 surface.inject_pointer_released(x, y);
                             }
                         }
                         // Thumbstick smooth scrolling (prefer pointing hand's stick; fallback to other hand)
-                        let mut scroll_dy = thumbstick_scroll_delta(hand_state.ui_scroll_y);
-                        if scroll_dy == 0.0 {
-                            scroll_dy = thumbstick_scroll_delta(other_hand.ui_scroll_y);
-                        }
-                        if scroll_dy != 0.0 {
-                            surface.inject_pointer_scrolled(x, y, 0.0, scroll_dy);
+                        if !interaction.is_dragging() {
+                            let mut scroll_dy = thumbstick_scroll_delta(hand_state.ui_scroll_y);
+                            if scroll_dy == 0.0 {
+                                scroll_dy = thumbstick_scroll_delta(other_hand.ui_scroll_y);
+                            }
+                            if scroll_dy != 0.0 {
+                                surface.inject_pointer_scrolled(x, y, 0.0, scroll_dy);
+                            }
                         }
                     }
                 } else if let Some(prev) = hovered_hud.take() {

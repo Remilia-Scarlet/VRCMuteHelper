@@ -106,6 +106,40 @@ impl InteractionController {
         !matches!(self.mode, InteractionMode::Idle)
     }
 
+    /// Begin dragging a HUD window after Slint reports that a `UiClick` press landed on
+    /// non-interactive background / empty space (unified click + drag interaction).
+    pub fn begin_move(
+        &mut self,
+        hit: &IntersectionHit,
+        anchor: Option<Mat4>,
+        current_pose: WindowPose,
+        locked: bool,
+    ) -> bool {
+        if locked || !matches!(self.mode, InteractionMode::Idle) {
+            return false;
+        }
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        let anchor_inv = anchor.inverse();
+        let hit_in_anchor = anchor_inv.transform_point3(hit.world_point);
+        let hud_offset = Vec3::new(
+            current_pose.offset_x,
+            current_pose.offset_y,
+            current_pose.offset_z,
+        );
+        let grab_offset_hmd = hit_in_anchor - hud_offset;
+
+        self.mode = InteractionMode::Moving {
+            hud: hit.hud,
+            hand: hit.hand,
+            grab_distance: hit.distance.clamp(0.25, 2.5),
+            grab_offset_hmd,
+            current_pose,
+        };
+        true
+    }
+
     /// Advance the interaction state machine by one frame (Speak + Translate).
     #[allow(clippy::too_many_arguments)]
     pub fn update(
@@ -193,57 +227,42 @@ impl InteractionController {
                     Hand::Right => input.right,
                 };
 
-                if !locked && hand_state.ui_drag && hand_state.pose_valid {
-                    let Some(anchor) = anchor_for(hit.hud) else {
-                        return out;
-                    };
-                    let current = pose_for(hit.hud);
+                if !locked
+                    && hand_state.ui_click_changed
+                    && hand_state.ui_click
+                    && hand_state.pose_valid
+                {
+                    if let HitZone::Resize(edges) = zone {
+                        let Some(anchor) = anchor_for(hit.hud) else {
+                            return out;
+                        };
+                        let current = pose_for(hit.hud);
+                        let hud_local = matrix34_to_mat4(&pose_to_hmd_matrix34(&current));
+                        let hud_world = anchor * hud_local;
+                        let plane_origin = hud_world.transform_point3(Vec3::ZERO);
+                        let plane_right = hud_world.transform_vector3(Vec3::X).normalize_or_zero();
+                        let plane_up = hud_world.transform_vector3(Vec3::Y).normalize_or_zero();
+                        let plane_normal = hud_world.transform_vector3(Vec3::Z).normalize_or_zero();
 
-                    match zone {
-                        HitZone::Resize(edges) => {
-                            let hud_local = matrix34_to_mat4(&pose_to_hmd_matrix34(&current));
-                            let hud_world = anchor * hud_local;
-                            let plane_origin = hud_world.transform_point3(Vec3::ZERO);
-                            let plane_right = hud_world.transform_vector3(Vec3::X).normalize_or_zero();
-                            let plane_up = hud_world.transform_vector3(Vec3::Y).normalize_or_zero();
-                            let plane_normal = hud_world.transform_vector3(Vec3::Z).normalize_or_zero();
+                        let rel = hit.world_point - plane_origin;
+                        let start_local_x = rel.dot(plane_right);
+                        let start_local_y = rel.dot(plane_up);
 
-                            let rel = hit.world_point - plane_origin;
-                            let start_local_x = rel.dot(plane_right);
-                            let start_local_y = rel.dot(plane_up);
-
-                            self.mode = InteractionMode::Resizing {
-                                hud: hit.hud,
-                                hand: hit.hand,
-                                edges,
-                                start_pose: current,
-                                plane_origin,
-                                plane_right,
-                                plane_up,
-                                plane_normal,
-                                start_local_x,
-                                start_local_y,
-                                current_pose: current,
-                            };
-                            out.resize_highlight = Some(hit.hud);
-                            out.forward_to_slint = false;
-                        }
-                        HitZone::DragBar | HitZone::Content => {
-                            let anchor_inv = anchor.inverse();
-                            let hit_in_anchor = anchor_inv.transform_point3(hit.world_point);
-                            let hud_offset =
-                                Vec3::new(current.offset_x, current.offset_y, current.offset_z);
-                            let grab_offset_hmd = hit_in_anchor - hud_offset;
-
-                            self.mode = InteractionMode::Moving {
-                                hud: hit.hud,
-                                hand: hit.hand,
-                                grab_distance: hit.distance.clamp(0.25, 2.5),
-                                grab_offset_hmd,
-                                current_pose: current,
-                            };
-                            out.forward_to_slint = false;
-                        }
+                        self.mode = InteractionMode::Resizing {
+                            hud: hit.hud,
+                            hand: hit.hand,
+                            edges,
+                            start_pose: current,
+                            plane_origin,
+                            plane_right,
+                            plane_up,
+                            plane_normal,
+                            start_local_x,
+                            start_local_y,
+                            current_pose: current,
+                        };
+                        out.resize_highlight = Some(hit.hud);
+                        out.forward_to_slint = false;
                     }
                 }
             }
@@ -261,7 +280,7 @@ impl InteractionController {
                     Hand::Right => input.right,
                 };
 
-                if !hand_state.ui_drag {
+                if !hand_state.ui_click {
                     let committed = (*hud, *current_pose);
                     self.mode = InteractionMode::Idle;
                     out.committed_pose = Some(committed);
@@ -319,7 +338,7 @@ impl InteractionController {
                     Hand::Right => input.right,
                 };
 
-                if !hand_state.ui_drag {
+                if !hand_state.ui_click {
                     let committed = (*hud, *current_pose);
                     self.mode = InteractionMode::Idle;
                     out.resize_highlight = None;
@@ -490,7 +509,8 @@ mod tests {
 
         let mut input = InputFrame::default();
         input.right = HandInputState {
-            ui_drag: true,
+            ui_click: true,
+            ui_click_changed: true,
             pose_valid: true,
             origin: Vec3::ZERO,
             forward: Vec3::NEG_Z,
@@ -500,25 +520,29 @@ mod tests {
             hud: HudKind::Speak,
             hand: Hand::Right,
             u: 0.5,
-            v: 0.9,
+            v: 0.5,
             distance: 1.0,
             world_point: Vec3::new(0.0, 0.0, -1.0),
             world_normal: Vec3::Z,
         };
 
-        // Start drag
+        // Clicking non-edge interior forwards to Slint; Slint reports empty background via begin_move.
         let out1 = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
-        assert!(!out1.forward_to_slint);
+        assert!(out1.forward_to_slint);
+        assert!(ctrl.begin_move(&hit, Some(hmd), pose, false));
         assert!(ctrl.is_dragging());
 
-        // Move hand ray to the right
+        // Move hand ray to the right while holding ui_click
+        input.right.ui_click_changed = false;
         input.right.forward = Vec3::new(0.2, 0.0, -1.0).normalize();
         let out2 = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
+        assert!(!out2.forward_to_slint);
         let (_, moved) = out2.pose_update.expect("expected live pose update");
         assert!(moved.offset_x > 0.15);
 
-        // Release drag
-        input.right.ui_drag = false;
+        // Release ui_click
+        input.right.ui_click = false;
+        input.right.ui_click_changed = true;
         let out3 = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), moved, pose, false, false);
         let (hud, committed) = out3.committed_pose.expect("expected committed pose");
         assert_eq!(hud, HudKind::Speak);
@@ -534,7 +558,8 @@ mod tests {
 
         let mut input = InputFrame::default();
         input.right = HandInputState {
-            ui_drag: true,
+            ui_click: true,
+            ui_click_changed: true,
             pose_valid: true,
             origin: Vec3::ZERO,
             forward: Vec3::new(0.2, 0.0, -1.0).normalize(),
@@ -552,9 +577,11 @@ mod tests {
 
         let out1 = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         assert_eq!(out1.resize_highlight, Some(HudKind::Speak));
+        assert!(!out1.forward_to_slint);
 
         // Drag right edge further right by +0.1m -> width grows by +0.2m (0.40 -> 0.60),
         // physical height stays constant at 0.20m -> aspect_ratio grows from 2.0 to 3.0.
+        input.right.ui_click_changed = false;
         input.right.forward = Vec3::new(0.3, 0.0, -1.0).normalize();
         let out2 = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         let (_, resized) = out2.pose_update.expect("expected resize update");
@@ -570,7 +597,8 @@ mod tests {
         assert!((narrowed.aspect_ratio - 1.5).abs() < 0.05);
         assert!(((narrowed.width_meters / narrowed.aspect_ratio) - 0.20).abs() < 0.005);
 
-        input.right.ui_drag = false;
+        input.right.ui_click = false;
+        input.right.ui_click_changed = true;
         let out3 = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), narrowed, pose, false, false);
         assert!(out3.committed_pose.is_some());
         assert_eq!(out3.resize_highlight, None);
@@ -584,7 +612,8 @@ mod tests {
 
         let mut input = InputFrame::default();
         input.right = HandInputState {
-            ui_drag: true,
+            ui_click: true,
+            ui_click_changed: true,
             pose_valid: true,
             origin: Vec3::ZERO,
             forward: Vec3::new(0.0, 0.10, -1.0).normalize(),
@@ -602,6 +631,7 @@ mod tests {
 
         let _ = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         // Drag top edge upward by +0.05m -> height grows from 0.20m to 0.30m, width stays 0.40m.
+        input.right.ui_click_changed = false;
         input.right.forward = Vec3::new(0.0, 0.15, -1.0).normalize();
         let out = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         let (_, resized) = out.pose_update.expect("expected vertical resize update");
@@ -617,7 +647,8 @@ mod tests {
 
         let mut input = InputFrame::default();
         input.right = HandInputState {
-            ui_drag: true,
+            ui_click: true,
+            ui_click_changed: true,
             pose_valid: true,
             origin: Vec3::ZERO,
             forward: Vec3::new(0.20, 0.10, -1.0).normalize(),
@@ -635,6 +666,7 @@ mod tests {
 
         let _ = ctrl.update(&input, Some(&hit), Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         // Drag top-right corner outward to 1.5x (0.30, 0.15) -> width 0.60m, aspect stays 2.0.
+        input.right.ui_click_changed = false;
         input.right.forward = Vec3::new(0.30, 0.15, -1.0).normalize();
         let out = ctrl.update(&input, None, Some(hmd), Some(hmd), Some(hmd), pose, pose, false, false);
         let (_, resized) = out.pose_update.expect("expected corner resize update");
@@ -648,7 +680,8 @@ mod tests {
         let pose = sample_pose();
         let mut input = InputFrame::default();
         input.right = HandInputState {
-            ui_drag: true,
+            ui_click: true,
+            ui_click_changed: true,
             pose_valid: true,
             origin: Vec3::ZERO,
             forward: Vec3::NEG_Z,
@@ -678,6 +711,7 @@ mod tests {
         assert!(out.forward_to_slint);
         assert_eq!(out.resize_highlight, None);
         assert!(!ctrl.is_dragging());
+        assert!(!ctrl.begin_move(&hit, Some(Mat4::IDENTITY), pose, true));
     }
 
     #[test]
@@ -690,7 +724,8 @@ mod tests {
 
         let mut input = InputFrame::default();
         input.right = HandInputState {
-            ui_drag: true,
+            ui_click: true,
+            ui_click_changed: false,
             pose_valid: true,
             origin: Vec3::ZERO,
             forward: Vec3::NEG_Z,
@@ -706,17 +741,7 @@ mod tests {
             world_normal: Vec3::Z,
         };
 
-        let _ = ctrl.update(
-            &input,
-            Some(&hit),
-            Some(turned_hmd),
-            Some(world_anchor),
-            Some(world_anchor),
-            pose,
-            pose,
-            false,
-            false,
-        );
+        assert!(ctrl.begin_move(&hit, Some(world_anchor), pose, false));
         // Keeping hand pointing straight down -Z should keep offset_x near 0 despite HMD yaw.
         let out = ctrl.update(
             &input,

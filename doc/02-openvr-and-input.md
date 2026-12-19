@@ -17,7 +17,7 @@
 
 - `vrcmutehelper.speak`（Speak HUD，排序层级 `100`）
 - `vrcmutehelper.translate`（Translate HUD，排序层级 `100`）
-- `vrcmutehelper.settings`（VR 内置设置面板，点击 Speak / Translate 顶栏「设置」按钮唤出，与桌面控制台共用同一份 `SettingsWindowHost` 软渲染缓冲，排序层级 `105`）
+- `vrcmutehelper.settings`（VR 内置设置面板，点击 Speak / Translate 顶栏「设置」按钮唤出，与桌面控制台共用同一份 `SettingsWindowHost` 软渲染缓冲，排序层级 `105`；**每次在 VR 中打开时自动将位置与朝向重置回眼前正中 `(0, 0, -0.92)` 并刷新眼前世界锚点**，同时保留用户调整过的 `width_meters` 缩放大小）
 - `vrcmutehelper.cursor`（独立射线光标，共用，排序层级 `110`）
 
 两块 HUD 支持在 `config.json`（`windows.anchor_mode`）及桌面控制台「VR模式设置」中实时切换两种锚定方式：
@@ -27,7 +27,7 @@
 - 使用 `glam` 数学库由配置的 `(offset_x, offset_y, offset_z)`（单位：米，正前方为 `-Z`）与 `(pitch_deg, yaw_deg)` 构造 `HmdMatrix34_t`；通过 `SetOverlayWidthInMeters` 控制物理宽度，由像素缓冲区宽高比决定高度；主 HUD 像素帧通过极简 D3D11 `ID3D11Texture2D`（`UpdateSubresource` + `Flush`）经 `SetOverlayTexture` 提交上屏（配合脏标记，画面未变时不重复提交，规避高频 `SetOverlayRaw` 的 SteamVR IPC 句柄耗尽问题）。
 - **独立光标 Overlay（`vrcmutehelper.cursor`）**：程序启动时仅需通过 `SetOverlayRaw` 上传一次极小的 `32 × 32` 抗锯齿半透明圆点纹理，并通过 `SetOverlaySortOrder` 将其排序层级设高于两块 HUD。交互期间只需根据射线交点调用轻量 `SetOverlayTransformAbsolute`（48 字节矩阵）贴合到交点沿法线微偏 `1~2mm` 处，彻底避免手柄抖动触发 HUD 2MB 整帧重绘与上传。
 
-此外，通过 `IVRInput_010` 的 `GetActionBindingInfo`（回退 `GetActionOrigins` + `GetOriginLocalizedName`）每 2 秒轮询当前 4 项动作的实际按键绑定并同步至桌面控制台；点击「打开SteamVR绑定页面」时调用 `OpenBindingUI`（传入 `ulDeviceHandle = 0`、`bShowOnDesktop = false`）直接在 **VR 空间内的 SteamVR 仪表盘（Dashboard）** 中打开控制器绑定界面（规避 SteamVR 2.x 桌面弹窗绑定失效问题）。
+此外，通过 `IVRInput_010` 的 `GetActionBindingInfo`（回退 `GetActionOrigins` + `GetOriginLocalizedName`）每 2 秒轮询当前 4 项动作（`ToggleSpeakWindow` / `ToggleTranslateWindow` / `UiClick` / `UiScroll`）的实际按键绑定并同步至桌面控制台；点击「打开SteamVR绑定页面」时调用 `OpenBindingUI`（传入 `ulDeviceHandle = 0`、`bShowOnDesktop = false`）直接在 **VR 空间内的 SteamVR 仪表盘（Dashboard）** 中打开控制器绑定界面（规避 SteamVR 2.x 桌面弹窗绑定失效问题）。
 
 ## 3. SteamVR Input 双独立键位（`actions.json`）
 
@@ -37,8 +37,7 @@
 | :--- | :--- | :--- |
 | `/actions/main/in/ToggleSpeakWindow` | `boolean` | 独立开关 Speak 窗口（上升沿触发） |
 | `/actions/main/in/ToggleTranslateWindow` | `boolean` | 独立开关 Translate 窗口（上升沿触发） |
-| `/actions/main/in/UiClick` | `boolean` | 射线悬停按钮时触发点击 |
-| `/actions/main/in/UiDrag` | `boolean` | 射线命中拖拽区/边框时按住移动或拉边缩放 |
+| `/actions/main/in/UiClick` | `boolean` | 统一 HUD 交互（默认扳机）：点按钮为点击、拉边缘为缩放、按空白处为拖动 |
 | `/actions/main/in/UiScroll` | `vector2` | 射线指向可滚动面板（如 VR 设置窗）时通过手柄摇杆上下平滑滚动页面 |
 | `/actions/main/in/PointerPose` | `pose` | 获取左右手柄射线起点与朝向 |
 
@@ -60,7 +59,7 @@
     { "name": "/actions/main/in/ToggleSpeakWindow", "type": "boolean" },
     { "name": "/actions/main/in/ToggleTranslateWindow", "type": "boolean" },
     { "name": "/actions/main/in/UiClick", "type": "boolean" },
-    { "name": "/actions/main/in/UiDrag", "type": "boolean" },
+    { "name": "/actions/main/in/UiScroll", "type": "vector2" },
     { "name": "/actions/main/in/PointerPose", "type": "pose" }
   ],
   "action_sets": [
@@ -72,22 +71,31 @@
       "/actions/main": "VRCMuteHelper",
       "/actions/main/in/ToggleSpeakWindow": "开关 Speak 窗口",
       "/actions/main/in/ToggleTranslateWindow": "开关 Translate 窗口",
-      "/actions/main/in/UiClick": "HUD 点击按钮",
-      "/actions/main/in/UiDrag": "HUD 拖拽移动/缩放",
+      "/actions/main/in/UiClick": "HUD 交互（点击 / 拖拽 / 缩放）",
+      "/actions/main/in/UiScroll": "HUD 页面滚动",
       "/actions/main/in/PointerPose": "手柄射线位姿"
     }
   ]
 }
 ```
 
+### 默认手柄绑定预设
+
+- **Valve Index (`default_bindings_knuckles.json`)**：
+  - `ToggleSpeakWindow`：右手摇杆单击（`button` → `click`）
+  - `ToggleTranslateWindow`：右手摇杆双击（`button` → `double`）
+  - `UiClick`：左手扳机 / 右手扳机（`trigger` → `click`）
+  - `UiScroll`：右手摇杆滚动（`scroll` → `scroll`）
+- **Oculus / Quest Touch (`default_bindings_oculus_touch.json`)**：预设左右手扳机为 `UiClick`、左右手摇杆为 `UiScroll`，双窗口开关可在 SteamVR 绑定页自由自定义。
+
 ## 4. 手柄射线交互与拖边缩放状态机
 
 当任一 HUD 可见时，交互循环按 ~60–90Hz 运行（两窗口均隐藏时降频至 ~20Hz 仅轮询开关按键）：
 
-1. **左右手解析射线求交**：初始化时获取左右手输入源句柄（`GetInputSourceHandle("/user/hand/left")` 与 `"/user/hand/right"`），每帧通过 `ulRestrictToDevice` 分别查询左右手的 `PointerPose`、`UiClick` 与 `UiDrag`，并基于当帧 HMD 世界位姿、HUD 相对矩阵与实际纹理宽高比执行解析射线-平面求交（`intersect_hud_quad`），得到精确的 `(u, v) ∈ [0, 1] × [0, 1]`、3D 交点 `world_point`、法线 `world_normal` 与距离 `d`（双窗口或双手同时命中时优先取距离更近者）。
-2. **坐标映射与光标定位**：将 `(u, v)` 转换为 Slint 逻辑像素坐标 `(x = u * logical_w, y = (1.0 - v) * logical_h)`，同时判断落点是否位于边框缩放热区（左右 2.5% / 上下 3.5%）或顶部拖拽条；命中任意 HUD 时用 `world_point + world_normal * 0.002` 更新 `vrcmutehelper.cursor` 的绝对位姿并显示，未命中时隐藏光标 Overlay。
-3. **三态交互**：
-   - **`Hover / Click / Scroll`（交由 Slint 控件处理）**：当不在拖拽中时，把 `(x, y)` 与对应手柄的 `UiClick` 边沿事件注入 Slint 的 `MinimalSoftwareWindow`，驱动按钮悬停高亮与点击回调；当手柄摇杆（`UiScroll`）超出 `0.18` 死区时，按二次曲线换算为平滑的 `PointerScrolled` 注入悬停面板（支持 VR 设置面板及内部弹窗直接用摇杆上下翻页）。
-   - **`Moving`（拖移窗口）**：命中拖拽区并按住 `UiDrag` 时，保持窗口到头显的距离 `R`，将手柄射线在距离 `R` 处的世界坐标乘以头显位姿逆矩阵 `Hmd^-1`，实时更新 `(offset_x, offset_y, offset_z)` 并微调朝向头显中心。
-   - **`Resizing`（四边单向调形 + 四角等比缩放）**：命中左右边时保持物理高度不变、仅调宽并同步更新 `aspect_ratio`；命中上下边时保持物理宽度不变、仅调高并同步更新 `aspect_ratio`；命中四角时按原纵横比做等比整体缩放（受 `width ∈ [0.15m, 0.90m]`、`aspect ∈ [1.0, 3.5]` 保护）。
-4. **防抖持久化**：松开 `UiDrag` 时发出 `TransformCommitted` 事件，通知配置服务防抖写回 `config.json`。
+1. **左右手解析射线求交**：初始化时获取左右手输入源句柄（`GetInputSourceHandle("/user/hand/left")` 与 `"/user/hand/right"`），每帧通过 `ulRestrictToDevice` 分别查询左右手的 `PointerPose`、`UiClick` 与 `UiScroll`，并基于当帧锚点位姿、HUD 相对矩阵与实际纹理宽高比执行解析射线-平面求交（`intersect_hud_quad`），得到精确的 `(u, v) ∈ [0, 1] × [0, 1]`、3D 交点 `world_point`、法线 `world_normal` 与距离 `d`（多窗口或双手同时命中时优先取距离更近者）。
+2. **坐标映射与光标定位**：将 `(u, v)` 转换为 Slint 逻辑像素坐标 `(x = u * logical_w, y = (1.0 - v) * logical_h)`，同时判断落点是否位于边框缩放热区（左右 2.5% / 上下 3.5%）；命中任意 HUD 时用 `world_point + world_normal * 0.002` 更新 `vrcmutehelper.cursor` 的绝对位姿并显示，未命中时隐藏光标 Overlay。
+3. **统一单键三态交互（仅需 `UiClick` 一键）**：
+   - **`Resizing`（点边缘/四角按住缩放）**：未锁定时在边框热区按下 `UiClick` 上升沿即进入缩放态：左右边保持物理高度不变仅调宽、上下边保持物理宽度不变仅调高、四角按原纵横比等比缩放（`Settings` 面板所有边/角均保持纵横比等比缩放）。
+   - **`Hover / Click / Scroll`（点交互控件）**：未命中边框时将 `UiClick` 注入 Slint；若命中按钮、复选框、滑块、滚动条、下拉框或弹窗等交互控件，则由 Slint 完整接管点击/拖拽；同时摇杆（`UiScroll`）超出 `0.18` 死区时平滑注入 `PointerScrolled` 滚动页面。
+   - **`Moving`（点空白背景按住拖动）**：每个 HUD 根部均放置最底层 `bg-drag-touch`（z-order 低于所有控件）。当 `UiClick` 按下未命中任何交互控件时，Slint 触发 `drag-surface-pressed` 回调，主循环立即调用 `InteractionController::begin_move` 转入拖移态，保持窗口到头显的距离 `R` 随手柄射线平滑移动并微调朝向头显中心。
+4. **防抖持久化**：松开 `UiClick` 时发出 `committed_pose`，通知配置服务防抖写回 `config.json`。

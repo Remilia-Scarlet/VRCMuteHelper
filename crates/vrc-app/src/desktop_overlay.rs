@@ -9,6 +9,7 @@
 
 #![cfg(windows)]
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -554,7 +555,15 @@ impl LayeredHudWindow {
 
     /// Process Win32 input events, handle drag-move / edge-resize / Slint pointer forwarding,
     /// and upload dirty Slint frames via `UpdateLayeredWindow`.
-    pub fn tick(&mut self, surface: &mut OffscreenSurface) -> OverlayTickResult {
+    ///
+    /// Unified single-button interaction: clicking an edge resizes, clicking an interactive Slint
+    /// control clicks/drags that control, and clicking any empty background area (signaled via
+    /// `drag_surface_flag`) moves the overlay.
+    pub fn tick(
+        &mut self,
+        surface: &mut OffscreenSurface,
+        drag_surface_flag: &Cell<bool>,
+    ) -> OverlayTickResult {
         let mut out = OverlayTickResult {
             committed_rect: None,
             resize_highlight: self.resize_highlight,
@@ -602,18 +611,20 @@ impl LayeredHudWindow {
                                 self.resize_highlight = true;
                                 surface.inject_pointer_exited();
                             }
-                        } else if is_in_header_drag_zone(self.hud, lx, ly, self.width as f32) {
-                            if let Some(cur) = cursor_screen_pos() {
-                                self.drag = Some(ActiveDrag::Move {
-                                    start_cursor: cur,
-                                    start_pos: (self.x, self.y),
-                                });
-                                self.state.cursor = CursorKind::SizeAll;
-                                surface.inject_pointer_exited();
-                            }
                         } else {
+                            drag_surface_flag.set(false);
                             surface.inject_pointer_moved(lx, ly);
                             surface.inject_pointer_pressed(lx, ly);
+                            if drag_surface_flag.replace(false) {
+                                if let Some(cur) = cursor_screen_pos() {
+                                    self.drag = Some(ActiveDrag::Move {
+                                        start_cursor: cur,
+                                        start_pos: (self.x, self.y),
+                                    });
+                                    self.state.cursor = CursorKind::SizeAll;
+                                    surface.inject_pointer_exited();
+                                }
+                            }
                         }
                     }
                     OverlayEvent::MouseLeftUp(lx, ly) => {

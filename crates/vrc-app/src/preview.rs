@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::thread;
@@ -952,13 +952,15 @@ pub fn run_desktop_preview(
     speak_visible: Rc<RefCell<bool>>,
     translate_visible: Rc<RefCell<bool>>,
     settings_btn_clicked: Rc<RefCell<bool>>,
+    speak_drag_pressed: Rc<Cell<bool>>,
+    translate_drag_pressed: Rc<Cell<bool>>,
     cur_speak_pose: &mut WindowPose,
     cur_translate_pose: &mut WindowPose,
     speak_ctrl: &mut SpeakController,
     translate_ctrl: &mut TranslateController,
     desktop_settings: &mut DesktopSettingsHost,
 ) -> Result<()> {
-    let title = "VRCMuteHelper 桌面预览 | 左键点击 · 右键拖移/拉边缩放 · 滚轮远近 · [1]Speak [2]Translate [Space]+字幕 [O]原文 [R]重置";
+    let title = "VRCMuteHelper 桌面预览 | 左键统一交互（点按钮/拖空白/拉边缩放） · 滚轮远近 · [1]Speak [2]Translate [Space]+字幕 [O]原文 [R]重置";
     let mut window = win32_host::PreviewWindow::create(1280, 720, title)?;
     let (init_w, init_h) = window.client_size();
     let mut compositor = DesktopCompositor::new(init_w, init_h);
@@ -977,7 +979,6 @@ pub fn run_desktop_preview(
     let mut active_resize_highlight: Option<HudKind> = None;
     let mut last_live_resize = Instant::now() - LIVE_RESIZE_INTERVAL;
     let mut prev_left_down = false;
-    let mut prev_right_down = false;
     let mut prev_mouse_pos: Option<(f32, f32)> = None;
     let mut scene_dirty = true;
 
@@ -986,7 +987,7 @@ pub fn run_desktop_preview(
     let cmd_tx = speak_ctrl.command_sender();
     let tr_cmd_tx = translate_ctrl.command_sender();
 
-    info!("Desktop preview mode active (Left-click = UiClick, Right-drag = UiDrag move/resize, Wheel = depth, 1/2/Space/O/R/Esc)");
+    info!("Desktop preview mode active (Unified left-click = click/move/resize, Wheel = depth, 1/2/Space/O/R/Esc)");
 
     loop {
         window.pump_events();
@@ -1233,7 +1234,6 @@ pub fn run_desktop_preview(
 
         let mouse_pos = ev.mouse_pos;
         let left_down = ev.left_down;
-        let right_down = ev.right_down;
         let wheel_steps = std::mem::take(&mut ev.wheel_steps);
         if ev.needs_repaint {
             ev.needs_repaint = false;
@@ -1285,9 +1285,6 @@ pub fn run_desktop_preview(
                 ui_click_active: true,
                 ui_click: left_down,
                 ui_click_changed: left_down != prev_left_down,
-                ui_drag_active: true,
-                ui_drag: right_down,
-                ui_drag_changed: right_down != prev_right_down,
                 pose_valid: ray_valid,
                 origin: Vec3::ZERO,
                 forward: ray_forward,
@@ -1296,7 +1293,6 @@ pub fn run_desktop_preview(
             ..Default::default()
         };
         prev_left_down = left_down;
-        prev_right_down = right_down;
 
         let hit = if ray_valid {
             pick_closest_hud(
@@ -1481,7 +1477,29 @@ pub fn run_desktop_preview(
                     surface.inject_pointer_moved(sx, sy);
                     if input.right.ui_click_changed {
                         if input.right.ui_click {
+                            match h.hud {
+                                HudKind::Speak => speak_drag_pressed.set(false),
+                                HudKind::Translate => translate_drag_pressed.set(false),
+                                HudKind::Settings => {}
+                            }
                             surface.inject_pointer_pressed(sx, sy);
+                            let hit_empty_bg = match h.hud {
+                                HudKind::Speak => speak_drag_pressed.replace(false),
+                                HudKind::Translate => translate_drag_pressed.replace(false),
+                                HudKind::Settings => false,
+                            };
+                            if hit_empty_bg {
+                                let (pose, locked) = match h.hud {
+                                    HudKind::Speak => (*cur_speak_pose, speak_locked),
+                                    HudKind::Translate => (*cur_translate_pose, translate_locked),
+                                    HudKind::Settings => (*cur_speak_pose, true),
+                                };
+                                if interaction.begin_move(&h, Some(Mat4::IDENTITY), pose, locked) {
+                                    surface.inject_pointer_exited();
+                                    hovered_hud = None;
+                                    scene_dirty = true;
+                                }
+                            }
                         } else {
                             surface.inject_pointer_released(sx, sy);
                         }

@@ -32,20 +32,6 @@
         },
         {
           "inputs": {
-            "click": { "output": "/actions/main/in/UiDrag" }
-          },
-          "mode": "trigger",
-          "path": "/user/hand/right/input/grip"
-        },
-        {
-          "inputs": {
-            "click": { "output": "/actions/main/in/UiDrag" }
-          },
-          "mode": "trigger",
-          "path": "/user/hand/left/input/grip"
-        },
-        {
-          "inputs": {
             "position": { "output": "/actions/main/in/UiScroll" }
           },
           "mode": "joystick",

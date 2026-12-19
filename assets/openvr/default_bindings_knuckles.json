@@ -32,31 +32,18 @@
         },
         {
           "inputs": {
-            "click": { "output": "/actions/main/in/UiDrag" }
+            "click": { "output": "/actions/main/in/ToggleSpeakWindow" },
+            "double": { "output": "/actions/main/in/ToggleTranslateWindow" }
           },
-          "mode": "force_sensor",
-          "path": "/user/hand/right/input/grip"
-        },
-        {
-          "inputs": {
-            "click": { "output": "/actions/main/in/UiDrag" }
-          },
-          "mode": "force_sensor",
-          "path": "/user/hand/left/input/grip"
-        },
-        {
-          "inputs": {
-            "position": { "output": "/actions/main/in/UiScroll" }
-          },
-          "mode": "joystick",
+          "mode": "button",
           "path": "/user/hand/right/input/thumbstick"
         },
         {
           "inputs": {
-            "position": { "output": "/actions/main/in/UiScroll" }
+            "scroll": { "output": "/actions/main/in/UiScroll" }
           },
-          "mode": "joystick",
-          "path": "/user/hand/left/input/thumbstick"
+          "mode": "scroll",
+          "path": "/user/hand/right/input/thumbstick"
         }
       ]
     }

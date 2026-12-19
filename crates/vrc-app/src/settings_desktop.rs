@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -779,6 +779,7 @@ pub struct DesktopSettingsHost {
     speak_visible: Rc<RefCell<bool>>,
     translate_visible: Rc<RefCell<bool>>,
     recording_slot: Rc<RefCell<Option<i32>>>,
+    drag_surface_pressed: Rc<Cell<bool>>,
     vr_frame_dirty: bool,
 }
 
@@ -1288,6 +1289,15 @@ impl DesktopSettingsHost {
             });
         }
 
+        // Callback: Background empty-space press (used by VR unified click+drag interaction)
+        let drag_surface_pressed = Rc::new(Cell::new(false));
+        {
+            let flag = Rc::clone(&drag_surface_pressed);
+            host.ui.on_drag_surface_pressed(move || {
+                flag.set(true);
+            });
+        }
+
         // Initial render and present immediately so the desktop window appears crisp on startup.
         let mut me = Self {
             window,
@@ -1297,6 +1307,7 @@ impl DesktopSettingsHost {
             speak_visible,
             translate_visible,
             recording_slot,
+            drag_surface_pressed,
             vr_frame_dirty: true,
         };
         let (w, h) = (me.host.surface.width(), me.host.surface.height());
@@ -1335,8 +1346,15 @@ impl DesktopSettingsHost {
             .ui
             .set_binding_translate(bindings.toggle_translate.as_str().into());
         self.host.ui.set_binding_click(bindings.ui_click.as_str().into());
-        self.host.ui.set_binding_drag(bindings.ui_drag.as_str().into());
         self.host.ui.set_binding_scroll(bindings.ui_scroll.as_str().into());
+    }
+
+    pub fn clear_drag_surface_flag(&self) {
+        self.drag_surface_pressed.set(false);
+    }
+
+    pub fn take_drag_surface_pressed(&self) -> bool {
+        self.drag_surface_pressed.replace(false)
     }
 
     pub fn bring_to_front(&self) {

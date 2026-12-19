@@ -20,10 +20,10 @@ use crate::math::{cursor_matrix34, intersect_hud_quad, matrix34_to_mat4, Matrix3
 use crate::{
     Hand, HandInputState, InputFrame, IntersectionHit, OpenVrBackend, OpenVrError,
     SteamVrBindingSnapshot, ACTION_POINTER_POSE, ACTION_SET_MAIN, ACTION_TOGGLE_SPEAK,
-    ACTION_TOGGLE_TRANSLATE, ACTION_UI_CLICK, ACTION_UI_DRAG, ACTION_UI_SCROLL,
-    INPUT_SOURCE_LEFT_HAND, INPUT_SOURCE_RIGHT_HAND, OVERLAY_APP_KEY, OVERLAY_KEY_CURSOR,
-    OVERLAY_KEY_SETTINGS, OVERLAY_KEY_SPEAK, OVERLAY_KEY_TRANSLATE, SORT_ORDER_CURSOR,
-    SORT_ORDER_HUD, SORT_ORDER_SETTINGS,
+    ACTION_TOGGLE_TRANSLATE, ACTION_UI_CLICK, ACTION_UI_SCROLL, INPUT_SOURCE_LEFT_HAND,
+    INPUT_SOURCE_RIGHT_HAND, OVERLAY_APP_KEY, OVERLAY_KEY_CURSOR, OVERLAY_KEY_SETTINGS,
+    OVERLAY_KEY_SPEAK, OVERLAY_KEY_TRANSLATE, SORT_ORDER_CURSOR, SORT_ORDER_HUD,
+    SORT_ORDER_SETTINGS,
 };
 
 /// Live SteamVR overlay & input runtime backed by `openvr_api.dll`.
@@ -39,7 +39,6 @@ pub struct SteamVrRuntime {
     action_toggle_speak: VRActionHandle_t,
     action_toggle_translate: VRActionHandle_t,
     action_ui_click: VRActionHandle_t,
-    action_ui_drag: VRActionHandle_t,
     action_ui_scroll: VRActionHandle_t,
     action_pointer_pose: VRActionHandle_t,
     left_hand_source: VRInputValueHandle_t,
@@ -104,7 +103,6 @@ impl SteamVrRuntime {
         let action_toggle_speak = get_action_handle(&api, ACTION_TOGGLE_SPEAK)?;
         let action_toggle_translate = get_action_handle(&api, ACTION_TOGGLE_TRANSLATE)?;
         let action_ui_click = get_action_handle(&api, ACTION_UI_CLICK)?;
-        let action_ui_drag = get_action_handle(&api, ACTION_UI_DRAG)?;
         let action_ui_scroll = get_action_handle(&api, ACTION_UI_SCROLL).unwrap_or(0);
         let action_pointer_pose = get_action_handle(&api, ACTION_POINTER_POSE)?;
         let left_hand_source = get_input_source_handle(&api, INPUT_SOURCE_LEFT_HAND)?;
@@ -116,7 +114,6 @@ impl SteamVrRuntime {
             action_toggle_speak,
             action_toggle_translate,
             action_ui_click,
-            action_ui_drag,
             action_ui_scroll,
             action_pointer_pose,
             left_hand_source,
@@ -185,7 +182,6 @@ impl SteamVrRuntime {
             action_toggle_speak,
             action_toggle_translate,
             action_ui_click,
-            action_ui_drag,
             action_ui_scroll,
             action_pointer_pose,
             left_hand_source,
@@ -341,7 +337,6 @@ impl SteamVrRuntime {
             toggle_speak: self.describe_action_bindings(self.action_toggle_speak),
             toggle_translate: self.describe_action_bindings(self.action_toggle_translate),
             ui_click: self.describe_action_bindings(self.action_ui_click),
-            ui_drag: self.describe_action_bindings(self.action_ui_drag),
             ui_scroll: if self.action_ui_scroll != 0 {
                 self.describe_action_bindings(self.action_ui_scroll)
             } else {
@@ -457,7 +452,6 @@ impl SteamVrRuntime {
 
     fn read_hand_state(&self, restrict: VRInputValueHandle_t) -> HandInputState {
         let click = read_digital(&self.api, self.action_ui_click, restrict);
-        let drag = read_digital(&self.api, self.action_ui_drag, restrict);
         let scroll = if self.action_ui_scroll != 0 {
             read_analog(&self.api, self.action_ui_scroll, restrict)
         } else {
@@ -479,9 +473,6 @@ impl SteamVrRuntime {
             ui_click_active: click.bActive,
             ui_click: click.bActive && click.bState,
             ui_click_changed: click.bActive && click.bChanged,
-            ui_drag_active: drag.bActive,
-            ui_drag: drag.bActive && drag.bState,
-            ui_drag_changed: drag.bActive && drag.bChanged,
             ui_scroll_active: scroll.bActive,
             ui_scroll_x: if scroll.bActive { scroll.x } else { 0.0 },
             ui_scroll_y: if scroll.bActive { scroll.y } else { 0.0 },

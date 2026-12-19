@@ -19,7 +19,7 @@
     - **自身语音转文字**：切换「阿里百炼 / 本地模型或中转站（待实现）」，百炼下提供 ASR 模型（`qwen-audio-3.1-asr-flash-streaming` / `qwen-audio-3.1-asr-flash-message`）与出站文本翻译模型（`qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）下拉选择及 `?` 对比卡片；
     - **实时翻译他人语音**：切换「同传模式（`qwen3.8-livetranslate-flash-realtime`）」与「先转文字后翻译模式（`qwen-audio-3.1-asr-flash-streaming` + `qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）」，并附 `?` 模式区别说明弹窗。
   - `音频与 VAD` 页：麦克风设备枚举与刷新、Translate 音频捕获源（「进程环回(推荐)」自定义目标进程名 vs 「播放设备环回」）、本地 VAD 开关、灵敏度与尾音停顿时长（Hangover）滑块；
-  - `VR模式设置` 页：包含三张卡片——**「窗口设置」**（窗口固定方式下拉框：`相对VRC世界固定`（默认）/ `相对头显画面固定`、世界固定下的「重新锚定到眼前」按钮、以及「重置语音转文字窗口」「重置翻译窗口」）、**「绑定设置」**（实时展示当前 SteamVR 4 项动作绑定、「打开SteamVR绑定页面」按钮与 `?` 摇杆单双击绑定教程弹窗）与 **「随 SteamVR 自动启动」** 开关（未连接 SteamVR 时显示「未连接」，连接后与 SteamVR 自启列表实时同步）；
+  - `VR模式设置` 页：包含三张卡片——**「窗口设置」**（窗口固定方式下拉框：`相对VRC世界固定`（默认）/ `相对头显画面固定`、世界固定下的「重新锚定到眼前」按钮、以及「重置语音转文字窗口」「重置翻译窗口」）、**「绑定设置」**（实时展示当前 SteamVR 4 项动作绑定：`开关语音转文字窗口` / `开关翻译窗口` / `HUD 交互（点击 / 拖拽 / 缩放）` / `HUD 页面滚动（摇杆）`、「打开SteamVR绑定页面」按钮与 `?` 摇杆单双击绑定教程弹窗）与 **「随 SteamVR 自动启动」** 开关（未连接 SteamVR 时显示「未连接」，连接后与 SteamVR 自启列表实时同步）；
   - `桌面模式设置` 页：包含三张卡片——**「桌面悬浮窗控制」**（当前运行模式徽章、Speak / Translate 一键开关与鼠标穿透锁定状态切换）、**「快捷按键设置（全局生效）」**（支持在线录制/清除/恢复默认全局热键，默认 `Alt+1` 开关 Speak、`Alt+2` 开关 Translate、`Alt+3` 切换鼠标穿透）与 **「悬浮窗显示与布局」**（「窗口始终置顶」开关、不透明度滑条 `30%~100%`、以及重置桌面 Speak / Translate 窗口位置）；
   - 底部固定操作栏与加宽可拖拽滚动条（`12px` 宽，固定槽位避免 Slint `word-wrap` 绑定循环，同时支持鼠标滚轮与 VR 手柄摇杆平滑滚动）；在 VR 空间打开时顶栏自动显示独立的「关闭」按钮（仅隐藏 VR 面板，不退出程序）。
 
@@ -40,7 +40,8 @@ Rust 侧不接触任何像素排版细节，只负责：
 `vrc-openvr` 算出手柄射线落点逻辑像素 `(x, y)` 后，一方面移动独立的 `vrcmutehelper.cursor` 光标 Overlay，另一方面向对应 HUD 的 `MinimalSoftwareWindow` 分发合成窗口事件：
 
 - 射线进入/移动：`WindowEvent::PointerMoved { position }`，用于触发按钮悬停高亮态（未命中交互控件时不产生脏区重绘）。
-- `UiClick` 按下/抬起：`WindowEvent::PointerPressed` / `WindowEvent::PointerReleased`（`PointerEventButton::Left`），Slint 自动完成按钮命中、按压态动效与 `callback` 触发。
+- `UiClick` 按下/抬起：`WindowEvent::PointerPressed` / `WindowEvent::PointerReleased`（`PointerEventButton::Left`），Slint 自动完成按钮/滑块/滚动条命中、按压态动效与 `callback` 触发；若未命中任何交互控件，则最底层 `bg-drag-touch` 触发 `drag-surface-pressed` 回调，通知主循环无缝转入窗口拖移态。
+- `UiScroll` 摇杆滚动：`WindowEvent::PointerScrolled { position, delta_x, delta_y }`，当射线悬停在可滚动面板（如 VR 设置窗或其内部说明弹窗）上时驱动 `Flickable` 平滑上下翻页。
 - 射线移出窗口：`WindowEvent::PointerExited`，自动清除按钮悬停高亮（同时隐藏独立光标 Overlay）。
 
 ## 4. 中/日/粤多语种字体与桌面设置窗宿主
@@ -54,12 +55,12 @@ Rust 侧不接触任何像素排版细节，只负责：
 为避免在日常调整 HUD 排版与联调语音识别时反复佩戴头显或依赖第三方 VR 模拟器，`crates/vrc-app/src/preview.rs` 内置纯 Win32 窗口 + CPU 透视软合成器（`DesktopCompositor`），无需新增外部依赖：
 
 - **完全复用核心管线**：直接渲染 `SpeakHudHost` / `TranslateHudHost` 的离屏预乘 `RGBA8` 缓冲，按真实 `WindowPose`（含 `pitch_deg`/`yaw_deg`/透明度）做双线性透视合成，并在视口右下角叠加 `ChatboxPreviewHost` 模拟展示 VRChat Chatbox 实际收到的消息与打字状态；共用 `intersect_hud_quad`、`InteractionController`、`SpeakController`（真实本机麦克风 + 百炼语音识别/翻译）与 `config.json` 防抖落盘，同时拉起桌面控制窗方便实时调参。
-- **键鼠映射**：鼠标左键对应 VR `UiClick`（悬停与点击按钮，包括「自动发送」开关与发送/清空/关闭），右键拖动对应 VR `UiDrag`（四边单向调形、四角等比缩放、主体拖移），滚轮调节悬停窗口前后距离（`offset_z`）；快捷键 `1`/`2` 开关窗口、`Space` 追加示例多语种字幕、`O` 切换原文显示、`R` 重置位姿、`Esc` 退出。
+- **键鼠映射**：鼠标左键统一对应 VR `UiClick`（点按钮为点击、拉边缘为缩放、按空白处为拖移），滚轮调节悬停窗口前后距离（`offset_z`）；快捷键 `1`/`2` 开关窗口、`Space` 追加示例多语种字幕、`O` 切换原文显示、`R` 重置位姿、`Esc` 退出。
 
 ## 6. VRChat 桌面模式透明悬浮窗与全局热键（`crates/vrc-app/src/desktop_overlay.rs`）
 
 当未检测到 SteamVR（或使用 `--desktop-overlay` 参数启动）时，程序直接进入 **VRChat 桌面模式**，复用同一套 `SpeakHudHost` / `TranslateHudHost` 软渲染管线与音频/OSC/翻译会话：
 
 - **透明置顶分层窗（`LayeredHudWindow`）**：基于 `WS_POPUP` + `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，通过 32 位 top-down `CreateDIBSection` 将 Slint 预乘 `RGBA8` 转为预乘 `BGRA8`，配合 `UpdateLayeredWindow`（`ULW_ALPHA` + `AC_SRC_ALPHA` + `SourceConstantAlpha`）呈现无锯齿圆角半透明悬浮窗；采用 `SW_SHOWNOACTIVATE` 与 `WM_MOUSEACTIVATE -> MA_NOACTIVATE` 确保唤出和点击按钮不抢 VRChat 游戏焦点。
-- **拖拽、缩放与鼠标穿透**：未锁定时支持拖动标题栏空白区（或右键拖动窗口任意处）移动位置、拖动四边/四角（`10px` 热区，50ms 节流实时重排）调整尺寸，其余区域直接注入 Slint 指针事件；点击 HUD 顶栏「锁定」按钮或触发穿透快捷键后叠加 `WS_EX_TRANSPARENT` 实现完全鼠标穿透，不影响桌面玩 VRChat 转视角。桌面布局独立持久化于 `config.json` 的 `desktop` 节。
+- **拖拽、缩放与鼠标穿透**：未锁定时与 VR 模式完全一致——左键按住四边/四角（`10px` 热区，50ms 节流实时重排）调整尺寸、按住按钮/控件正常点击、按住任意空白背景区域（由 Slint `bg-drag-touch` 精准判定）即可拖移位置（同时保留右键任意处拖移）；点击 HUD 顶栏「锁定」按钮或触发穿透快捷键后叠加 `WS_EX_TRANSPARENT` 实现完全鼠标穿透，不影响桌面玩 VRChat 转视角。桌面布局独立持久化于 `config.json` 的 `desktop` 节。
 - **全局热键宿主（`GlobalHotkeyHost`）**：在主线程消息窗口（`HWND_MESSAGE`）上通过 `RegisterHotKey`（`MOD_NOREPEAT`）注册系统级快捷键（默认 `Alt+1` / `Alt+2` / `Alt+3`），焦点在 VRChat 画面内同样生效；用户在「桌面模式设置」点击「录制按键」时自动暂挂全局热键并捕获组合键，录制完成或取消后自动重新注册并上报冲突提醒。

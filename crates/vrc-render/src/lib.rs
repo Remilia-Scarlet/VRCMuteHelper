@@ -383,4 +383,88 @@ mod tests {
             .expect("switching to Desktop Mode Settings tab should trigger redraw");
         assert_eq!(tab3_frame.len(), 917 * 683 * 4);
     }
+
+    #[test]
+    fn background_drag_touch_fires_only_on_empty_space_and_flickable_still_scrolls() {
+        use std::cell::Cell;
+        let _ = VrcSlintPlatform::install();
+
+        // 1. SpeakHud: preview area triggers drag-surface-pressed; Close button does NOT.
+        let mut speak = SpeakHudHost::new(840, 350).expect("create SpeakHudHost");
+        let _ = speak.surface.render_if_needed();
+        let speak_drag_hits = Rc::new(Cell::new(0u32));
+        let speak_close_hits = Rc::new(Cell::new(0u32));
+        {
+            let d = Rc::clone(&speak_drag_hits);
+            speak.ui.on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+        {
+            let c = Rc::clone(&speak_close_hits);
+            speak.ui.on_close_clicked(move || c.set(c.get() + 1));
+        }
+
+        // Click in middle of preview text area (empty / non-interactive)
+        speak.surface.inject_pointer_moved(420.0, 140.0);
+        speak.surface.inject_pointer_pressed(420.0, 140.0);
+        speak.surface.inject_pointer_released(420.0, 140.0);
+        assert_eq!(speak_drag_hits.get(), 1, "empty preview area must trigger drag");
+        assert_eq!(speak_close_hits.get(), 0);
+
+        // Click on bottom-right "关闭" button
+        speak.surface.inject_pointer_moved(760.0, 310.0);
+        speak.surface.inject_pointer_pressed(760.0, 310.0);
+        speak.surface.inject_pointer_released(760.0, 310.0);
+        assert_eq!(speak_drag_hits.get(), 1, "clicking Close button must NOT trigger drag");
+        assert_eq!(speak_close_hits.get(), 1, "Close button must still receive click");
+
+        // 2. SettingsWindow: empty header/body background triggers drag; Tab button does NOT;
+        //    and pointer wheel scrolling still works with `interactive: false`.
+        let mut settings = SettingsWindowHost::new(840, 560).expect("create SettingsWindowHost");
+        let _ = settings.surface.render_if_needed();
+        let settings_drag_hits = Rc::new(Cell::new(0u32));
+        {
+            let d = Rc::clone(&settings_drag_hits);
+            settings
+                .ui
+                .on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+
+        // Click on title text in header (left side, non-interactive)
+        settings.surface.inject_pointer_moved(80.0, 50.0);
+        settings.surface.inject_pointer_pressed(80.0, 50.0);
+        settings.surface.inject_pointer_released(80.0, 50.0);
+        assert_eq!(settings_drag_hits.get(), 1, "empty settings header must trigger drag");
+
+        // Click on empty area inside Flickable body (e.g. card padding / label on Tab 0)
+        settings.surface.inject_pointer_moved(60.0, 180.0);
+        settings.surface.inject_pointer_pressed(60.0, 180.0);
+        settings.surface.inject_pointer_released(60.0, 180.0);
+        assert_eq!(
+            settings_drag_hits.get(),
+            2,
+            "empty space inside non-interactive Flickable body must trigger drag"
+        );
+
+        // Click on Tab 1 ("音频与 VAD") button -> switches tab, does NOT trigger drag
+        settings.surface.inject_pointer_moved(520.0, 56.0);
+        settings.surface.inject_pointer_pressed(520.0, 56.0);
+        settings.surface.inject_pointer_released(520.0, 56.0);
+        assert_eq!(settings_drag_hits.get(), 2, "tab button must NOT trigger drag");
+        assert_eq!(settings.ui.get_active_tab(), 1);
+
+        // Switch back to Tab 0 (tall content > 560px) and verify PointerScrolled triggers scroll redraw
+        settings.ui.set_active_tab(0);
+        let before_scroll = settings
+            .surface
+            .render_if_needed()
+            .expect("tab 0 redraw")
+            .to_vec();
+        settings.surface.inject_pointer_moved(400.0, 300.0);
+        settings.surface.inject_pointer_scrolled(400.0, 300.0, 0.0, -120.0);
+        let after_scroll = settings
+            .surface
+            .render_if_needed()
+            .expect("PointerScrolled must still scroll Flickable when interactive=false");
+        assert_ne!(before_scroll.as_slice(), after_scroll);
+    }
 }

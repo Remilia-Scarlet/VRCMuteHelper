@@ -300,7 +300,6 @@ export component SettingsWindow inherits Window {
     in property <string> binding-speak: "未连接 SteamVR";
     in property <string> binding-translate: "未连接 SteamVR";
     in property <string> binding-click: "未连接 SteamVR";
-    in property <string> binding-drag: "未连接 SteamVR";
     in property <string> binding-scroll: "未连接 SteamVR";
     in property <bool> vr-overlay-visible: false;
     in property <bool> vr-resize-highlight: false;
@@ -344,6 +343,16 @@ export component SettingsWindow inherits Window {
     callback toggle-desktop-always-on-top;
     callback reset-desktop-window(int);
     callback close-vr-overlay;
+    callback drag-surface-pressed;
+
+    // Lowest z-order hit target: fires only when pressing non-interactive empty areas (used to drag VR Settings panel).
+    bg-drag-touch := TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.drag-surface-pressed();
+            }
+        }
+    }
 
     VerticalLayout {
         padding: 18px;
@@ -468,6 +477,7 @@ export component SettingsWindow inherits Window {
                 y: 0px;
                 width: parent.width - 18px;
                 height: parent.height;
+                interactive: false;
                 content-width: self.width;
                 content-height: root.active-tab == 0 ? tab0-content.preferred-height
                     : root.active-tab == 1 ? tab1-content.preferred-height
@@ -1934,7 +1944,7 @@ export component SettingsWindow inherits Window {
                                         spacing: 12px;
                                         alignment: space-between;
                                         Text {
-                                            text: "HUD 点击按钮";
+                                            text: "HUD 交互（点击 / 拖拽 / 缩放）";
                                             color: Theme.text-secondary;
                                             font-size: 14px;
                                             vertical-alignment: center;
@@ -1943,29 +1953,6 @@ export component SettingsWindow inherits Window {
                                             horizontal-stretch: 1;
                                             text: root.binding-click;
                                             color: root.binding-click == "未绑定" ? Theme.text-muted : Theme.text-primary;
-                                            font-size: 14px;
-                                            font-weight: 600;
-                                            horizontal-alignment: right;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    Rectangle { height: 1px; background: #1c2638; }
-
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        alignment: space-between;
-                                        Text {
-                                            text: "HUD 拖拽移动 / 缩放";
-                                            color: Theme.text-secondary;
-                                            font-size: 14px;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: root.binding-drag;
-                                            color: root.binding-drag == "未绑定" ? Theme.text-muted : Theme.text-primary;
                                             font-size: 14px;
                                             font-weight: 600;
                                             horizontal-alignment: right;
@@ -2509,7 +2496,7 @@ export component SettingsWindow inherits Window {
                             }
 
                             Text {
-                                text: "未锁定时，可拖动悬浮窗标题栏（或按住右键）移动位置，拖动四边或四角可自由调整尺寸；桌面布局与 VR 3D 坐标独立保存。";
+                                text: "未锁定时，按住悬浮窗任意空白处（或右键）可拖动移动，拖动四边或四角可自由调整尺寸；桌面布局与 VR 3D 坐标独立保存。";
                                 color: Theme.text-muted;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -2985,7 +2972,7 @@ export component SettingsWindow inherits Window {
                                 font-weight: 700;
                             }
                             Text {
-                                text: "第 1 步：确保 SteamVR 已启动且手柄已开机连接，点击下方「打开SteamVR绑定页面」。\n\n第 2 步：在弹出的 SteamVR 控制器绑定页面中，确认当前应用为 VRCMuteHelper，选择「自定义」并点击「编辑此绑定」。\n\n第 3 步：在左手或右手面板中找到「摇杆（Thumbstick）」一栏，点击右侧的「+」号，选择「用作按钮（作为按钮使用）」。\n\n第 4 步：在新增的摇杆按钮项中分别绑定单双击：\n  • 点击「点击（单击）」右侧 → 选择「开关 Speak 窗口」\n  • 点击「双击」右侧 → 选择「开关 Translate 窗口」\n（也可以把两个窗口分别绑到左右手摇杆，或改用「长按」防止误触。）\n\n第 5 步：点击「保存个人绑定」后关闭绑定页面，本控制台会在 2 秒内自动刷新显示你的新按键。\n\n注：「HUD 点击按钮」（默认扳机）与「HUD 拖拽移动/缩放」（默认握持键）已预设好，一般无需修改。";
+                                text: "第 1 步：确保 SteamVR 已启动且手柄已开机连接，点击下方「打开SteamVR绑定页面」。\n\n第 2 步：在弹出的 SteamVR 控制器绑定页面中，确认当前应用为 VRCMuteHelper，选择「自定义」并点击「编辑此绑定」。\n\n第 3 步：在左手或右手面板中找到「摇杆（Thumbstick）」一栏，点击右侧的「+」号，选择「用作按钮（作为按钮使用）」。\n\n第 4 步：在新增的摇杆按钮项中分别绑定单双击：\n  • 点击「点击（单击）」右侧 → 选择「开关 Speak 窗口」\n  • 点击「双击」右侧 → 选择「开关 Translate 窗口」\n（也可以把两个窗口分别绑到左右手摇杆，或改用「长按」防止误触。）\n\n第 5 步：点击「保存个人绑定」后关闭绑定页面，本控制台会在 2 秒内自动刷新显示你的新按键。\n\n注：「HUD 交互（点击 / 拖拽 / 缩放）」（默认扳机，点按钮为点击、拉边缘为缩放、按空白处为拖动）与「HUD 页面滚动」（默认摇杆）已预设好，一般无需修改。";
                                 color: Theme.text-secondary;
                                 font-size: 13px;
                                 wrap: word-wrap;
