@@ -286,11 +286,7 @@ async fn check_and_download(state: &Arc<Mutex<UpdateSnapshot>>, is_retry: bool) 
         }
     }
 
-    let client = match reqwest::Client::builder()
-        .user_agent(format!("VRCMuteHelper/{}", CURRENT_VERSION))
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-    {
+    let client = match build_updater_http_client() {
         Ok(c) => c,
         Err(err) => {
             warn!(%err, "Failed to build HTTP client for update check");
@@ -432,6 +428,179 @@ async fn check_and_download(state: &Arc<Mutex<UpdateSnapshot>>, is_retry: bool) 
                 g.error_message = Some(format!("下载失败: {err}"));
             }
         }
+    }
+}
+
+fn build_updater_http_client() -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("VRCMuteHelper/{}", CURRENT_VERSION))
+        .connect_timeout(Duration::from_secs(15));
+
+    if let Some(proxy_url) = detect_system_http_proxy() {
+        match reqwest::Proxy::all(&proxy_url) {
+            Ok(proxy) => {
+                info!(proxy = %proxy_url, "Updater detected system proxy; routing GitHub update traffic through proxy");
+                builder = builder.proxy(proxy);
+            }
+            Err(err) => {
+                warn!(proxy = %proxy_url, %err, "Ignoring invalid system proxy URL for updater");
+            }
+        }
+    }
+
+    builder.build().context("创建更新器 HTTP 客户端失败")
+}
+
+fn detect_system_http_proxy() -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Some(win_proxy) = read_windows_registry_proxy() {
+            return Some(win_proxy);
+        }
+    }
+
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(url) = parse_windows_proxy_server(&val) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn read_windows_registry_proxy() -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        let result = (|| {
+            // Check ProxyEnable (REG_DWORD == 1)
+            let enable_name = to_wide("ProxyEnable");
+            let mut val_type = REG_VALUE_TYPE::default();
+            let mut enable_val: u32 = 0;
+            let mut enable_len = std::mem::size_of::<u32>() as u32;
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(enable_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(&mut enable_val as *mut u32 as *mut u8),
+                Some(&mut enable_len),
+            )
+            .is_err()
+                || val_type != REG_DWORD
+                || enable_val == 0
+            {
+                return None;
+            }
+
+            // Read ProxyServer (REG_SZ / REG_EXPAND_SZ)
+            let server_name = to_wide("ProxyServer");
+            let mut buf_len: u32 = 0;
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(server_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut buf_len),
+            )
+            .is_err()
+                || (val_type != REG_SZ && val_type != REG_EXPAND_SZ)
+                || buf_len < 2
+            {
+                return None;
+            }
+
+            let mut buf = vec![0u16; (buf_len as usize).div_ceil(2)];
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(server_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut buf_len),
+            )
+            .is_err()
+            {
+                return None;
+            }
+
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let raw = String::from_utf16_lossy(&buf[..end]);
+            parse_windows_proxy_server(&raw)
+        })();
+
+        let _ = RegCloseKey(hkey);
+        result
+    }
+}
+
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Per-protocol format: "http=127.0.0.1:7897;https=127.0.0.1:7897;socks=127.0.0.1:7898"
+    if trimmed.contains('=') {
+        let mut https_entry: Option<&str> = None;
+        let mut http_entry: Option<&str> = None;
+        for part in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((proto, addr)) = part.split_once('=') {
+                let p = proto.trim().to_ascii_lowercase();
+                let a = addr.trim();
+                if a.is_empty() {
+                    continue;
+                }
+                if p == "https" {
+                    https_entry = Some(a);
+                } else if p == "http" {
+                    http_entry = Some(a);
+                }
+            }
+        }
+        let chosen = https_entry.or(http_entry)?;
+        return Some(ensure_http_scheme(chosen));
+    }
+
+    // Ignore bare socks-only proxies if reqwest socks feature is not enabled,
+    // otherwise normalize host:port -> http://host:port (Clash/v2rayN mixed ports accept HTTP CONNECT).
+    if trimmed.to_ascii_lowercase().starts_with("socks") {
+        return None;
+    }
+    Some(ensure_http_scheme(trimmed))
+}
+
+fn ensure_http_scheme(addr: &str) -> String {
+    let lower = addr.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        addr.to_string()
+    } else {
+        format!("http://{addr}")
     }
 }
 
@@ -796,5 +965,26 @@ mod tests {
     #[test]
     fn ps_single_quote_escapes_apostrophes() {
         assert_eq!(ps_single_quote("C:\\Users\\O'Brien\\app"), "'C:\\Users\\O''Brien\\app'");
+    }
+
+    #[test]
+    fn windows_proxy_parser_handles_clash_and_per_protocol_formats() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http://127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;socks=127.0.0.1:7892").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(parse_windows_proxy_server(""), None);
     }
 }
