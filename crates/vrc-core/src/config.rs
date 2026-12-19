@@ -140,7 +140,7 @@ impl Default for SpeakProviderConfig {
             api_key: String::new(),
             model: "qwen-audio-3.1-asr-flash-streaming".to_string(),
             translate_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
-            translate_model: "qwen-mt-flash".to_string(),
+            translate_model: "deepseek-v4.1-flash".to_string(),
             translate_en: false,
             translate_ja: false,
             translate_ko: false,
@@ -214,7 +214,7 @@ impl Default for TranslateProviderConfig {
             cascade_asr_model: "qwen-audio-3.1-asr-flash-streaming".to_string(),
             cascade_translate_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
                 .to_string(),
-            cascade_translate_model: "qwen-mt-flash".to_string(),
+            cascade_translate_model: "deepseek-v4.1-flash".to_string(),
             target_language: "zh".to_string(),
             enable_speaker_diarization: true,
             skip_chinese_translation: true,
@@ -559,7 +559,7 @@ mod tests {
         assert!(cfg.audio.local_vad_enabled);
         assert!((cfg.audio.vad_sensitivity - 0.6).abs() < 1e-6);
         assert_eq!(cfg.speak_provider.resolve_api_key().as_deref(), Some("sk-test-123"));
-        assert_eq!(cfg.speak_provider.translate_model, "qwen-mt-flash");
+        assert_eq!(cfg.speak_provider.translate_model, "deepseek-v4.1-flash");
         assert!(!cfg.speak_provider.translate_en);
         assert!(!cfg.speak_provider.translate_ja);
         assert!(!cfg.speak_provider.translate_ko);
@@ -571,7 +571,7 @@ mod tests {
             cfg.translate_provider.model,
             "qwen3.8-livetranslate-flash-realtime"
         );
-        assert_eq!(cfg.translate_provider.cascade_translate_model, "qwen-mt-flash");
+        assert_eq!(cfg.translate_provider.cascade_translate_model, "deepseek-v4.1-flash");
         assert_eq!(
             cfg.translate_provider
                 .resolve_api_key(&cfg.speak_provider.api_key)

@@ -179,7 +179,7 @@ impl DashScopeTextTranslator {
             format!("{base}/chat/completions")
         };
         let model = if cfg.cascade_translate_model.trim().is_empty() {
-            "qwen-mt-flash".to_string()
+            "deepseek-v4.1-flash".to_string()
         } else {
             cfg.cascade_translate_model.trim().to_string()
         };
@@ -230,7 +230,7 @@ impl DashScopeTextTranslator {
             format!("{base}/chat/completions")
         };
         let model = if model.trim().is_empty() {
-            "qwen-mt-flash".to_string()
+            "deepseek-v4.1-flash".to_string()
         } else {
             model.trim().to_string()
         };

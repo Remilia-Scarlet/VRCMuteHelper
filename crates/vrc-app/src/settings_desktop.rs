@@ -6,14 +6,15 @@ use anyhow::Result;
 use tracing::{info, warn};
 use vrc_audio::{list_input_devices, list_output_devices};
 use vrc_core::{
-    format_cny, format_hotkey_display, format_tokens_compact, is_modifier_vk, AppConfig,
+    format_cny, format_hotkey_display, format_model_price_rate, format_tokens_compact,
+    is_modifier_vk, model_price_tooltip, AppConfig,
     AudioConfig, DesktopModeConfig, HotkeySpec, HudKind, SpeakProviderConfig, TranslateCaptureMode,
     TranslateMode, TranslateProviderConfig, UsageSnapshot, UsageStats, WindowAnchorMode,
 };
 use vrc_openvr::SteamVrBindingSnapshot;
 use vrc_render::{
-    ComponentHandle, Key, ModelRc, OffscreenSurface, SettingsWindow, SettingsWindowHost,
-    SharedString, VecModel,
+    ComponentHandle, Key, ModelRc, ModelUsageRow, OffscreenSurface, SettingsWindow,
+    SettingsWindowHost, SharedString, VecModel,
 };
 
 use crate::updater::{UpdateController, UpdateSnapshot, UpdateStage, CURRENT_VERSION};
@@ -662,7 +663,7 @@ fn populate_models_ui(ui: &SettingsWindow, cfg: &AppConfig) {
         "qwen-mt-flash" | "qwen-mt-lite" | "deepseek-v4.1-flash" | "qwen3.8-flash" => {
             cfg.speak_provider.translate_model.trim()
         }
-        _ => "qwen-mt-flash",
+        _ => "deepseek-v4.1-flash",
     };
     ui.set_speak_translate_model(speak_mt_model.into());
 
@@ -677,7 +678,7 @@ fn populate_models_ui(ui: &SettingsWindow, cfg: &AppConfig) {
         "qwen-mt-flash" | "qwen-mt-lite" | "deepseek-v4.1-flash" | "qwen3.8-flash" => {
             cfg.translate_provider.cascade_translate_model.trim()
         }
-        _ => "qwen-mt-flash",
+        _ => "deepseek-v4.1-flash",
     };
     ui.set_translate_cascade_mt_model(mt_model.into());
 }
@@ -765,17 +766,53 @@ fn sync_vad_sliders_ui(ui: &SettingsWindow, audio: &AudioConfig) {
     ui.set_vad_preroll_text(format!("{} ms", audio.pre_roll_ms).into());
 }
 
-fn populate_usage_ui(
-    ui: &SettingsWindow,
-    session_tokens: u64,
-    session_cost_cny: f64,
-    stats: &UsageStats,
-) {
+fn populate_usage_details_ui(ui: &SettingsWindow, snap: &UsageSnapshot, scope: i32) {
+    let map = match scope {
+        0 => &snap.session_by_model,
+        1 => &snap.stats.today_by_model,
+        2 => &snap.stats.month_by_model,
+        _ => &snap.stats.total_by_model,
+    };
+    let entries = UsageSnapshot::sorted_nonzero_models(map);
+    let mut sum_tokens: u64 = 0;
+    let mut sum_cost: f64 = 0.0;
+    let rows: Vec<ModelUsageRow> = entries
+        .into_iter()
+        .map(|(model, entry)| {
+            let total = entry.total_tokens();
+            sum_tokens = sum_tokens.saturating_add(total);
+            sum_cost += entry.cost_cny;
+            ModelUsageRow {
+                price_text: format_model_price_rate(&model).into(),
+                price_tip: model_price_tooltip(&model).into(),
+                model: model.into(),
+                input_text: format_tokens_compact(entry.input_tokens).into(),
+                output_text: format_tokens_compact(entry.output_tokens).into(),
+                total_text: format_tokens_compact(total).into(),
+                cost_text: format_cny(entry.cost_cny).into(),
+            }
+        })
+        .collect();
+    let count = rows.len();
+    ui.set_usage_detail_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+    ui.set_usage_detail_summary(
+        format!(
+            "共 {} 个模型 · {} · {}",
+            count,
+            format_tokens_compact(sum_tokens),
+            format_cny(sum_cost)
+        )
+        .into(),
+    );
+}
+
+fn populate_usage_ui(ui: &SettingsWindow, snap: &UsageSnapshot) {
+    let stats = &snap.stats;
     ui.set_usage_session_text(
         format!(
             "{} ({})",
-            format_tokens_compact(session_tokens),
-            format_cny(session_cost_cny)
+            format_tokens_compact(snap.session_tokens),
+            format_cny(snap.session_cost_cny)
         )
         .into(),
     );
@@ -795,6 +832,8 @@ fn populate_usage_ui(
         )
         .into(),
     );
+    let scope = ui.get_usage_details_scope();
+    populate_usage_details_ui(ui, snap, scope);
 }
 
 fn apply_update_snapshot_to_ui(ui: &SettingsWindow, snap: &UpdateSnapshot) {
@@ -821,6 +860,7 @@ pub struct DesktopSettingsHost {
     recording_slot: Rc<RefCell<Option<i32>>>,
     drag_surface_pressed: Rc<Cell<bool>>,
     vr_frame_dirty: bool,
+    last_usage: Rc<RefCell<UsageSnapshot>>,
     updater: Rc<UpdateController>,
     last_update_ui: (UpdateStage, u64, Option<u64>),
 }
@@ -848,10 +888,13 @@ impl DesktopSettingsHost {
 
         host.ui
             .set_config_path(config_path.display().to_string().into());
-        {
-            let initial_usage = UsageStats::load_or_default(&UsageStats::path_beside_config(config_path));
-            populate_usage_ui(&host.ui, 0, 0.0, &initial_usage);
-        }
+        let last_usage = Rc::new(RefCell::new(UsageSnapshot {
+            session_tokens: 0,
+            session_cost_cny: 0.0,
+            session_by_model: std::collections::BTreeMap::new(),
+            stats: UsageStats::load_or_default(&UsageStats::path_beside_config(config_path)),
+        }));
+        populate_usage_ui(&host.ui, &last_usage.borrow());
         {
             let cfg = config.borrow();
             populate_models_ui(&host.ui, &cfg);
@@ -964,6 +1007,17 @@ impl DesktopSettingsHost {
             let acts = Rc::clone(&actions);
             host.ui.on_reset_usage_clicked(move || {
                 acts.borrow_mut().push(SettingsAction::ResetUsage);
+            });
+        }
+
+        // Callback: Switch scope tab or open token usage details modal
+        {
+            let ui_weak = host.ui.as_weak();
+            let usage_rc = Rc::clone(&last_usage);
+            host.ui.on_usage_details_scope_changed(move |scope| {
+                if let Some(ui) = ui_weak.upgrade() {
+                    populate_usage_details_ui(&ui, &usage_rc.borrow(), scope);
+                }
             });
         }
 
@@ -1421,6 +1475,7 @@ impl DesktopSettingsHost {
             recording_slot,
             drag_surface_pressed,
             vr_frame_dirty: true,
+            last_usage,
             updater,
             last_update_ui: (UpdateStage::Idle, 0, None),
         };
@@ -1446,12 +1501,8 @@ impl DesktopSettingsHost {
     }
 
     pub fn update_usage(&self, snap: &UsageSnapshot) {
-        populate_usage_ui(
-            &self.host.ui,
-            snap.session_tokens,
-            snap.session_cost_cny,
-            &snap.stats,
-        );
+        *self.last_usage.borrow_mut() = snap.clone();
+        populate_usage_ui(&self.host.ui, snap);
     }
 
     pub fn update_bindings(&self, bindings: &SteamVrBindingSnapshot) {

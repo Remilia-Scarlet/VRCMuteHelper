@@ -1,5 +1,15 @@
 import { Theme } from "theme.slint";
 
+export struct ModelUsageRow {
+    model: string,
+    price-text: string,
+    price-tip: string,
+    input-text: string,
+    output-text: string,
+    total-text: string,
+    cost-text: string,
+}
+
 component TabButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -267,6 +277,13 @@ export component SettingsWindow inherits Window {
     in property <string> usage-session-text: "0 tok (¥0.000)";
     in property <string> usage-today-text: "0 tok (¥0.000)";
     in property <string> usage-month-text: "0 tok (¥0.000)";
+    in-out property <bool> show-usage-details-dialog: false;
+    in-out property <int> usage-details-scope: 1; // 0=session, 1=today, 2=month, 3=total
+    in property <[ModelUsageRow]> usage-detail-rows: [];
+    in property <string> usage-detail-summary: "共 0 个模型 · 0 tok · ¥0.000";
+    in-out property <string> hovered-price-tip: "";
+    in-out property <int> hovered-price-tip-row: -1;
+    in-out property <length> hovered-price-tip-y: 120px;
 
     // Model configuration fields
     in-out property <string> bailian-api-key: "";
@@ -277,13 +294,13 @@ export component SettingsWindow inherits Window {
     in-out property <string> speak-model: "";
     in-out property <bool> speak-model-dropdown-open: false;
     in-out property <bool> show-speak-model-help: false;
-    in-out property <string> speak-translate-model: "qwen-mt-flash";
+    in-out property <string> speak-translate-model: "deepseek-v4.1-flash";
     in-out property <bool> speak-translate-model-dropdown-open: false;
     in-out property <bool> show-speak-translate-model-help: false;
 
     in-out property <int> translate-mode: 0; // 0=同传模式, 1=先转文字后翻译模式
     in-out property <string> translate-model: "qwen3.8-livetranslate-flash-realtime";
-    in-out property <string> translate-cascade-mt-model: "qwen-mt-flash";
+    in-out property <string> translate-cascade-mt-model: "deepseek-v4.1-flash";
     in-out property <bool> translate-mt-dropdown-open: false;
     in-out property <bool> show-translate-mt-help: false;
     in-out property <bool> show-translate-mode-dialog: false;
@@ -333,6 +350,7 @@ export component SettingsWindow inherits Window {
     callback save-models-clicked;
     callback open-bailian-console;
     callback reset-usage-clicked;
+    callback usage-details-scope-changed(int);
     callback refresh-mic-devices;
     callback select-mic-device(int);
     callback refresh-output-devices;
@@ -596,12 +614,27 @@ export component SettingsWindow inherits Window {
                                 }
                             }
 
-                            ActionButton {
-                                width: 78px;
-                                height: 26px;
-                                y: (parent.height - self.height) / 2;
-                                label: "清零统计";
-                                clicked => { root.reset-usage-clicked(); }
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                ActionButton {
+                                    width: 52px;
+                                    height: 26px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: "详情";
+                                    clicked => {
+                                        root.show-usage-details-dialog = true;
+                                        root.usage-details-scope-changed(root.usage-details-scope);
+                                    }
+                                }
+
+                                ActionButton {
+                                    width: 78px;
+                                    height: 26px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: "清零统计";
+                                    clicked => { root.reset-usage-clicked(); }
+                                }
                             }
                         }
                     }
@@ -977,7 +1010,7 @@ export component SettingsWindow inherits Window {
 
                                             Text {
                                                 horizontal-stretch: 1;
-                                                text: root.speak-translate-model != "" ? root.speak-translate-model : "qwen-mt-flash";
+                                                text: root.speak-translate-model != "" ? root.speak-translate-model : "deepseek-v4.1-flash";
                                                 color: Theme.text-primary;
                                                 font-size: 14px;
                                                 vertical-alignment: center;
@@ -1020,6 +1053,24 @@ export component SettingsWindow inherits Window {
 
                                         Rectangle {
                                             height: 36px; border-radius: 6px;
+                                            background: root.speak-translate-model == "deepseek-v4.1-flash" ? #38bdf82e : (smt3.has-hover ? #1d2739 : transparent);
+                                            smt3 := TouchArea {
+                                                clicked => {
+                                                    root.speak-translate-model = "deepseek-v4.1-flash";
+                                                    root.speak-translate-model-dropdown-open = false;
+                                                    root.status-banner = "已选择自身翻译模型 deepseek-v4.1-flash（请点「保存并热生效」应用）";
+                                                    root.status-banner-level = 0;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                Text { text: "deepseek-v4.1-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                Text { text: "推荐 · 口语/二次元梗意译强 · ¥2/¥8(闲半价)"; color: Theme.status-ok; font-size: 12px; vertical-alignment: center; }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 36px; border-radius: 6px;
                                             background: root.speak-translate-model == "qwen-mt-flash" ? #38bdf82e : (smt1.has-hover ? #1d2739 : transparent);
                                             smt1 := TouchArea {
                                                 clicked => {
@@ -1033,7 +1084,7 @@ export component SettingsWindow inherits Window {
                                                 x: 0px; y: 0px; width: parent.width; height: parent.height;
                                                 padding-left: 10px; padding-right: 10px; alignment: space-between;
                                                 Text { text: "qwen-mt-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                                                Text { text: "推荐 · 翻译专用92语种 · ¥0.7/¥1.95"; color: Theme.status-ok; font-size: 12px; vertical-alignment: center; }
+                                                Text { text: "翻译专用92语种 · ¥0.7/¥1.95"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
                                             }
                                         }
                                         Rectangle {
@@ -1052,24 +1103,6 @@ export component SettingsWindow inherits Window {
                                                 padding-left: 10px; padding-right: 10px; alignment: space-between;
                                                 Text { text: "qwen-mt-lite"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
                                                 Text { text: "极速弹幕版 · 32语种 · ¥0.6/¥1.6"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
-                                            }
-                                        }
-                                        Rectangle {
-                                            height: 36px; border-radius: 6px;
-                                            background: root.speak-translate-model == "deepseek-v4.1-flash" ? #38bdf82e : (smt3.has-hover ? #1d2739 : transparent);
-                                            smt3 := TouchArea {
-                                                clicked => {
-                                                    root.speak-translate-model = "deepseek-v4.1-flash";
-                                                    root.speak-translate-model-dropdown-open = false;
-                                                    root.status-banner = "已选择自身翻译模型 deepseek-v4.1-flash（请点「保存并热生效」应用）";
-                                                    root.status-banner-level = 0;
-                                                }
-                                            }
-                                            HorizontalLayout {
-                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
-                                                padding-left: 10px; padding-right: 10px; alignment: space-between;
-                                                Text { text: "deepseek-v4.1-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                                                Text { text: "口语/二次元梗意译强 · ¥2/¥8(闲半价)"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
                                             }
                                         }
                                         Rectangle {
@@ -1104,7 +1137,7 @@ export component SettingsWindow inherits Window {
                                         spacing: 5px;
                                         Text { text: "自身发言翻译模型对比（在发言面板勾选英/日/韩语时启用）："; color: Theme.accent-primary; font-size: 13px; font-weight: 600; wrap: word-wrap; }
                                         Text {
-                                            text: "• qwen-mt-flash（默认推荐）：翻译专用模型，92 语种、速度快且稳，输入 ¥0.7 / 输出 ¥1.95 百万 tok。\n• qwen-mt-lite：极速轻量化版本，32 语种，价格更低（¥0.6 / ¥1.6）。\n• deepseek-v4.1-flash：通用大模型意译，更懂口语/网络梗/二次元用语（¥2 / ¥8，22:00-08:00 闲时半价）。\n• qwen3.8-flash：通义高速通用模型，带上下文意译均衡（¥0.8 / ¥2.7）。";
+                                            text: "• deepseek-v4.1-flash（默认推荐）：通用大模型意译，更懂口语/网络梗/二次元用语（¥2 / ¥8，22:00-08:00 闲时半价）。\n• qwen-mt-flash：翻译专用模型，92 语种、速度快且稳，输入 ¥0.7 / 输出 ¥1.95 百万 tok。\n• qwen-mt-lite：极速轻量化版本，32 语种，价格更低（¥0.6 / ¥1.6）。\n• qwen3.8-flash：通义高速通用模型，带上下文意译均衡（¥0.8 / ¥2.7）。";
                                             color: Theme.text-secondary; font-size: 12px; wrap: word-wrap;
                                         }
                                     }
@@ -1298,7 +1331,7 @@ export component SettingsWindow inherits Window {
                                                 padding-left: 10px; padding-right: 10px; spacing: 6px;
                                                 Text {
                                                     horizontal-stretch: 1;
-                                                    text: root.translate-cascade-mt-model != "" ? root.translate-cascade-mt-model : "qwen-mt-flash";
+                                                    text: root.translate-cascade-mt-model != "" ? root.translate-cascade-mt-model : "deepseek-v4.1-flash";
                                                     color: Theme.text-primary;
                                                     font-size: 14px;
                                                     vertical-alignment: center;
@@ -1338,13 +1371,24 @@ export component SettingsWindow inherits Window {
 
                                             Rectangle {
                                                 height: 36px; border-radius: 6px;
+                                                background: root.translate-cascade-mt-model == "deepseek-v4.1-flash" ? #38bdf82e : (mt3.has-hover ? #1d2739 : transparent);
+                                                mt3 := TouchArea { clicked => { root.translate-cascade-mt-model = "deepseek-v4.1-flash"; root.translate-mt-dropdown-open = false; } }
+                                                HorizontalLayout {
+                                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                    padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                                    Text { text: "deepseek-v4.1-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                    Text { text: "推荐 · 口语/二次元梗意译强 · ¥2/¥8(闲半价)"; color: Theme.status-ok; font-size: 12px; vertical-alignment: center; }
+                                                }
+                                            }
+                                            Rectangle {
+                                                height: 36px; border-radius: 6px;
                                                 background: root.translate-cascade-mt-model == "qwen-mt-flash" ? #38bdf82e : (mt1.has-hover ? #1d2739 : transparent);
                                                 mt1 := TouchArea { clicked => { root.translate-cascade-mt-model = "qwen-mt-flash"; root.translate-mt-dropdown-open = false; } }
                                                 HorizontalLayout {
                                                     x: 0px; y: 0px; width: parent.width; height: parent.height;
                                                     padding-left: 10px; padding-right: 10px; alignment: space-between;
                                                     Text { text: "qwen-mt-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                                                    Text { text: "推荐 · 翻译专用92语种 · ¥0.7/¥1.95"; color: Theme.status-ok; font-size: 12px; vertical-alignment: center; }
+                                                    Text { text: "翻译专用92语种 · ¥0.7/¥1.95"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
                                                 }
                                             }
                                             Rectangle {
@@ -1356,17 +1400,6 @@ export component SettingsWindow inherits Window {
                                                     padding-left: 10px; padding-right: 10px; alignment: space-between;
                                                     Text { text: "qwen-mt-lite"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
                                                     Text { text: "极速弹幕版 · 32语种 · ¥0.6/¥1.6"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
-                                                }
-                                            }
-                                            Rectangle {
-                                                height: 36px; border-radius: 6px;
-                                                background: root.translate-cascade-mt-model == "deepseek-v4.1-flash" ? #38bdf82e : (mt3.has-hover ? #1d2739 : transparent);
-                                                mt3 := TouchArea { clicked => { root.translate-cascade-mt-model = "deepseek-v4.1-flash"; root.translate-mt-dropdown-open = false; } }
-                                                HorizontalLayout {
-                                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
-                                                    padding-left: 10px; padding-right: 10px; alignment: space-between;
-                                                    Text { text: "deepseek-v4.1-flash"; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                                                    Text { text: "口语/二次元梗意译强 · ¥2/¥8(闲半价)"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
                                                 }
                                             }
                                             Rectangle {
@@ -1394,7 +1427,7 @@ export component SettingsWindow inherits Window {
                                             spacing: 5px;
                                             Text { text: "文本翻译模型对比："; color: Theme.accent-primary; font-size: 13px; font-weight: 600; }
                                             Text {
-                                                text: "• qwen-mt-flash（默认推荐）：翻译专用模型，92 语种、速度快且稳，输入 ¥0.7 / 输出 ¥1.95 百万 tok。\n• qwen-mt-lite：极速轻量化版本，32 语种，价格更低（¥0.6 / ¥1.6）。\n• deepseek-v4.1-flash：通用大模型意译，更懂口语/网络梗/二次元用语（¥2 / ¥8，22:00-08:00 闲时半价）。\n• qwen3.8-flash：通义高速通用模型，带上下文意译均衡（¥0.8 / ¥2.7）。";
+                                                text: "• deepseek-v4.1-flash（默认推荐）：通用大模型意译，更懂口语/网络梗/二次元用语（¥2 / ¥8，22:00-08:00 闲时半价）。\n• qwen-mt-flash：翻译专用模型，92 语种、速度快且稳，输入 ¥0.7 / 输出 ¥1.95 百万 tok。\n• qwen-mt-lite：极速轻量化版本，32 语种，价格更低（¥0.6 / ¥1.6）。\n• qwen3.8-flash：通义高速通用模型，带上下文意译均衡（¥0.8 / ¥2.7）。";
                                                 color: Theme.text-secondary; font-size: 12px; wrap: word-wrap;
                                             }
                                         }
@@ -2891,7 +2924,7 @@ export component SettingsWindow inherits Window {
                                 font-weight: 700;
                             }
                             Text {
-                                text: "• 使用模型：qwen-audio-3.1-asr-flash-streaming（转文字） + 自选文本翻译模型（默认 qwen-mt-flash，可选 deepseek-v4.1-flash 等）\n• 工作原理：先把其他玩家的语音转写成文字，随后调用文本模型翻译文字。\n• 核心优势：极省钱（持续泡房约 ¥0.3 ~ ¥0.4/小时）；纯普通话语音自动跳过翻译零翻译费；可自由选用 DeepSeek 等模型提升口语/网络梗意译效果。\n• 局限性：流式语音转文字不支持多人声纹分离，所有人的发言统一显示同一个标签。另外两次大模型分别调用，译文有延迟。";
+                                text: "• 使用模型：qwen-audio-3.1-asr-flash-streaming（转文字） + 自选文本翻译模型（默认 deepseek-v4.1-flash，可选 qwen-mt-flash 等）\n• 工作原理：先把其他玩家的语音转写成文字，随后调用文本模型翻译文字。\n• 核心优势：极省钱（持续泡房约 ¥0.3 ~ ¥0.4/小时）；纯普通话语音自动跳过翻译零翻译费；可自由选用 DeepSeek 等模型提升口语/网络梗意译效果。\n• 局限性：流式语音转文字不支持多人声纹分离，所有人的发言统一显示同一个标签。另外两次大模型分别调用，译文有延迟。";
                                 color: Theme.text-secondary;
                                 font-size: 13px;
                                 wrap: word-wrap;
@@ -3272,6 +3305,379 @@ export component SettingsWindow inherits Window {
                         height: 34px;
                         label: root.update-failed || root.update-ready ? "稍后" : "后台下载";
                         clicked => { root.show-update-dialog = false; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Token usage per-model details modal dialog
+    if root.show-usage-details-dialog : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #060910cc;
+
+        TouchArea {
+            clicked => {
+                root.hovered-price-tip = "";
+                root.hovered-price-tip-row = -1;
+                root.show-usage-details-dialog = false;
+            }
+        }
+
+        usage-dialog-card := Rectangle {
+            width: Math.min(parent.width - 40px, 740px);
+            height: Math.min(parent.height - 56px, 460px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: #141b29;
+            border-width: 1.5px;
+            border-color: Theme.border-active;
+            clip: true;
+
+            TouchArea {}
+
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "Token 消耗详情";
+                        color: Theme.text-primary;
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "仅显示消耗非 0 的模型 · 单价单位：元/百万 token (入/出)";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Scope selector tabs
+                HorizontalLayout {
+                    spacing: 8px;
+                    TabButton {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        label: "本次";
+                        active: root.usage-details-scope == 0;
+                        clicked => {
+                            root.usage-details-scope = 0;
+                            root.hovered-price-tip = "";
+                            root.hovered-price-tip-row = -1;
+                            usage-flick.content-y = 0px;
+                            root.usage-details-scope-changed(0);
+                        }
+                    }
+                    TabButton {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        label: "今日";
+                        active: root.usage-details-scope == 1;
+                        clicked => {
+                            root.usage-details-scope = 1;
+                            root.hovered-price-tip = "";
+                            root.hovered-price-tip-row = -1;
+                            usage-flick.content-y = 0px;
+                            root.usage-details-scope-changed(1);
+                        }
+                    }
+                    TabButton {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        label: "本月";
+                        active: root.usage-details-scope == 2;
+                        clicked => {
+                            root.usage-details-scope = 2;
+                            root.hovered-price-tip = "";
+                            root.hovered-price-tip-row = -1;
+                            usage-flick.content-y = 0px;
+                            root.usage-details-scope-changed(2);
+                        }
+                    }
+                    TabButton {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        label: "累计";
+                        active: root.usage-details-scope == 3;
+                        clicked => {
+                            root.usage-details-scope = 3;
+                            root.hovered-price-tip = "";
+                            root.hovered-price-tip-row = -1;
+                            usage-flick.content-y = 0px;
+                            root.usage-details-scope-changed(3);
+                        }
+                    }
+                }
+
+                // Table container
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 10px;
+                    background: #0d1320;
+                    border-width: 1px;
+                    border-color: Theme.border-color;
+                    clip: true;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        spacing: 0px;
+
+                        // Header row
+                        Rectangle {
+                            height: 34px;
+                            background: #172033;
+
+                            HorizontalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width - 14px;
+                                height: parent.height;
+                                padding-left: 12px;
+                                padding-right: 10px;
+                                spacing: 8px;
+
+                                Text { horizontal-stretch: 1; text: "模型"; color: Theme.text-muted; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                                Text { width: 100px; text: "单价(入/出)"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 72px; text: "输入"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 72px; text: "输出"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 78px; text: "合计"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 74px; text: "预估费用"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                            }
+
+                            Rectangle {
+                                x: 0px;
+                                y: parent.height - 1px;
+                                width: parent.width;
+                                height: 1px;
+                                background: Theme.border-color;
+                            }
+                        }
+
+                        // Rows body
+                        Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+
+                            if root.usage-detail-rows.length == 0 : Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "当前周期暂无非零模型消耗记录";
+                                color: Theme.text-muted;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            usage-flick := Flickable {
+                                visible: root.usage-detail-rows.length > 0;
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width - 14px;
+                                height: parent.height;
+                                content-width: self.width;
+                                content-height: usage-col.preferred-height;
+
+                                usage-col := VerticalLayout {
+                                    width: usage-flick.width;
+                                    spacing: 0px;
+
+                                    for row[idx] in root.usage-detail-rows : Rectangle {
+                                        height: 36px;
+                                        background: Math.mod(idx, 2) == 1 ? #111827 : transparent;
+
+                                        HorizontalLayout {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            padding-left: 12px;
+                                            padding-right: 10px;
+                                            spacing: 8px;
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: row.model;
+                                                color: Theme.text-primary;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            HorizontalLayout {
+                                                width: 100px;
+                                                spacing: 4px;
+                                                alignment: end;
+
+                                                if row.price-tip != "" : Rectangle {
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 7px;
+                                                    background: q-touch.has-hover ? Theme.accent-primary : #25334a;
+                                                    border-width: 1px;
+                                                    border-color: q-touch.has-hover ? Theme.accent-primary : Theme.border-active;
+
+                                                    Text {
+                                                        text: "?";
+                                                        color: q-touch.has-hover ? #09101a : Theme.text-primary;
+                                                        font-size: 10px;
+                                                        font-weight: 700;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+
+                                                    q-touch := TouchArea {
+                                                        mouse-cursor: help;
+                                                        changed has-hover => {
+                                                            if (self.has-hover) {
+                                                                root.hovered-price-tip = row.price-tip;
+                                                                root.hovered-price-tip-row = idx;
+                                                                root.hovered-price-tip-y = Math.max(12px, self.absolute-position.y - usage-dialog-card.absolute-position.y + 20px);
+                                                            } else if (root.hovered-price-tip-row == idx) {
+                                                                root.hovered-price-tip = "";
+                                                                root.hovered-price-tip-row = -1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Text {
+                                                    text: row.price-text;
+                                                    color: Theme.text-muted;
+                                                    font-size: 12px;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                width: 72px;
+                                                text: row.input-text;
+                                                color: Theme.text-secondary;
+                                                font-size: 12px;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                width: 72px;
+                                                text: row.output-text;
+                                                color: Theme.text-secondary;
+                                                font-size: 12px;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                width: 78px;
+                                                text: row.total-text;
+                                                color: Theme.text-primary;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                width: 74px;
+                                                text: row.cost-text;
+                                                color: Theme.accent-primary;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            x: 12px;
+                                            y: parent.height - 1px;
+                                            width: parent.width - 22px;
+                                            height: 1px;
+                                            background: #1f2b42;
+                                        }
+                                    }
+                                }
+                            }
+
+                            ScrollbarTrack {
+                                visible: root.usage-detail-rows.length > 0 && usage-flick.content-height > usage-flick.height + 1px;
+                                x: parent.width - self.width - 1px;
+                                y: 2px;
+                                height: parent.height - 4px;
+                                content-height: usage-flick.content-height;
+                                view-height: usage-flick.height;
+                                viewport-y <=> usage-flick.content-y;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 10px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.usage-detail-summary;
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    ActionButton {
+                        width: 88px;
+                        height: 32px;
+                        label: "关闭";
+                        clicked => {
+                            root.hovered-price-tip = "";
+                            root.hovered-price-tip-row = -1;
+                            root.show-usage-details-dialog = false;
+                        }
+                    }
+                }
+            }
+
+            // Floating hover tooltip for time-of-use pricing (rendered outside clipped Flickable)
+            if root.hovered-price-tip != "" : Rectangle {
+                x: Math.max(16px, (usage-dialog-card.width - self.width) / 2);
+                y: Math.min(usage-dialog-card.height - self.height - 16px, Math.max(16px, root.hovered-price-tip-y));
+                width: 344px;
+                height: price-tip-col.preferred-height;
+                border-radius: 8px;
+                background: #1b263b;
+                border-width: 1px;
+                border-color: Theme.border-active;
+                drop-shadow-blur: 14px;
+                drop-shadow-color: #000000aa;
+
+                price-tip-col := VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+
+                    Text {
+                        text: "DeepSeek 忙时 / 闲时计费说明";
+                        color: Theme.accent-primary;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.hovered-price-tip;
+                        color: Theme.text-primary;
+                        font-size: 12px;
+                        wrap: word-wrap;
                     }
                 }
             }

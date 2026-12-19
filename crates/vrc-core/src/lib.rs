@@ -14,6 +14,7 @@ pub use events::{AppEvent, HudKind, WindowPose};
 pub use hotkey::{format_hotkey_display, is_modifier_vk, vk_to_label, HotkeySpec};
 pub use osc::{OscClient, OscError};
 pub use usage::{
-    detailed_token_cost_cny, format_cny, format_tokens_compact, model_token_prices_per_million_cny,
-    token_cost_cny, SharedUsageStore, UsageSnapshot, UsageStats,
+    detailed_token_cost_cny, format_cny, format_model_price_rate, format_tokens_compact,
+    is_beijing_off_peak, model_price_tooltip, model_token_prices_per_million_cny, token_cost_cny,
+    token_cost_cny_at, ModelUsageEntry, SharedUsageStore, UsageSnapshot, UsageStats,
 };
