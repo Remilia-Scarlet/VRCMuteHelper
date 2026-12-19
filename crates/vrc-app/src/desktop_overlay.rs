@@ -17,36 +17,42 @@ use anyhow::{anyhow, Result};
 use tracing::{debug, info, warn};
 use vrc_core::{DesktopModeConfig, DesktopWindowRect, HotkeySpec, HudKind};
 use vrc_render::OffscreenSurface;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, TME_LEAVE,
     TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
-    GetWindowLongW, LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE,
-    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WINDOW_EX_STYLE,
-    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, LoadCursorW, RegisterClassExW,
+    SetCursor, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT,
+    HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const RESIZE_BORDER_PX: f32 = 10.0;
-const MIN_SPEAK_W: u32 = 460;
+const MIN_SPEAK_W: u32 = 560;
 const MIN_SPEAK_H: u32 = 230;
 const MIN_TRANSLATE_W: u32 = 420;
 const MIN_TRANSLATE_H: u32 = 220;
@@ -57,6 +63,8 @@ const OVERLAY_LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(50);
 const HOTKEY_ID_SPEAK: i32 = 0x4101;
 const HOTKEY_ID_TRANSLATE: i32 = 0x4102;
 const HOTKEY_ID_CLICK_THROUGH: i32 = 0x4103;
+const HOTKEY_ID_SEND_CHATBOX: i32 = 0x4104;
+const HOTKEY_ID_CLEAR_DRAFT: i32 = 0x4105;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -461,6 +469,7 @@ impl LayeredHudWindow {
                 self.force_present = true;
             } else {
                 self.drag = None;
+                self.state.tracking_leave = false;
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
@@ -493,6 +502,15 @@ impl LayeredHudWindow {
         );
     }
 
+    pub fn hwnd_raw(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
+    /// Returns `true` when the overlay is visible, unlocked, and the cursor is currently over it.
+    pub fn is_hovered(&self) -> bool {
+        self.visible && !self.click_through && self.state.tracking_leave
+    }
+
     pub fn set_click_through(&mut self, click_through: bool, surface: &OffscreenSurface) {
         if self.click_through == click_through {
             return;
@@ -502,6 +520,7 @@ impl LayeredHudWindow {
             self.drag = None;
             self.resize_highlight = false;
             self.state.cursor = CursorKind::Arrow;
+            self.state.tracking_leave = false;
             surface.inject_pointer_exited();
         }
         unsafe {
@@ -907,12 +926,14 @@ fn cursor_screen_pos() -> Option<(i32, i32)> {
     }
 }
 
-/// Global hotkey triggers emitted by `GlobalHotkeyHost`.
+/// Global and contextual hotkey triggers emitted by `GlobalHotkeyHost`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopHotkeyEvent {
     ToggleSpeak,
     ToggleTranslate,
     ToggleClickThrough,
+    SendChatbox,
+    ClearDraft,
 }
 
 struct HotkeyWndState {
@@ -932,6 +953,8 @@ unsafe extern "system" fn hotkey_wnd_proc(
             HOTKEY_ID_SPEAK => state.events.push(DesktopHotkeyEvent::ToggleSpeak),
             HOTKEY_ID_TRANSLATE => state.events.push(DesktopHotkeyEvent::ToggleTranslate),
             HOTKEY_ID_CLICK_THROUGH => state.events.push(DesktopHotkeyEvent::ToggleClickThrough),
+            HOTKEY_ID_SEND_CHATBOX => state.events.push(DesktopHotkeyEvent::SendChatbox),
+            HOTKEY_ID_CLEAR_DRAFT => state.events.push(DesktopHotkeyEvent::ClearDraft),
             _ => {}
         }
         return LRESULT(0);
@@ -956,13 +979,51 @@ fn spec_to_win32_mods(spec: HotkeySpec) -> HOT_KEY_MODIFIERS {
     mods
 }
 
-/// Message-only Win32 window owning system-wide `RegisterHotKey` registrations.
+fn query_hwnd_is_vrchat(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = path.rsplit(['\\', '/']).next().unwrap_or("");
+        exe.eq_ignore_ascii_case("VRChat.exe")
+    }
+}
+
+/// Message-only Win32 window owning system-wide `RegisterHotKey` registrations
+/// plus dynamically-bound contextual draft hotkeys (active only while VRChat is foreground).
 pub struct GlobalHotkeyHost {
     hwnd: HWND,
     state: Box<HotkeyWndState>,
     registered_ids: Vec<i32>,
+    draft_registered_ids: Vec<i32>,
     suspended: bool,
+    draft_active: bool,
     last_specs: [Option<HotkeySpec>; 3],
+    draft_specs: [Option<HotkeySpec>; 2],
+    last_fg_hwnd: isize,
+    last_fg_is_vrchat: bool,
 }
 
 impl GlobalHotkeyHost {
@@ -1006,9 +1067,44 @@ impl GlobalHotkeyHost {
                 hwnd,
                 state,
                 registered_ids: Vec::new(),
+                draft_registered_ids: Vec::new(),
                 suspended: false,
+                draft_active: false,
                 last_specs: [None, None, None],
+                draft_specs: [None, None],
+                last_fg_hwnd: 0,
+                last_fg_is_vrchat: false,
             })
+        }
+    }
+
+    /// Returns `true` when `VRChat.exe` or `extra_hwnd` (e.g. Speak HUD) currently owns the
+    /// foreground window (process lookup cached per HWND).
+    pub fn is_vrchat_or_hwnd_foreground(&mut self, extra_hwnd: isize) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        let raw = fg.0 as isize;
+        if raw != 0 && raw == extra_hwnd {
+            return true;
+        }
+        if raw != self.last_fg_hwnd {
+            self.last_fg_hwnd = raw;
+            self.last_fg_is_vrchat = query_hwnd_is_vrchat(fg);
+        }
+        self.last_fg_is_vrchat
+    }
+
+    /// Dynamically register or unregister the contextual Send / Clear draft hotkeys so bare keys
+    /// like `Enter` and `Backspace` are only intercepted while VRChat is focused with pending text.
+    pub fn sync_draft_hotkeys(&mut self, should_be_active: bool) {
+        let target = should_be_active && !self.suspended;
+        if target == self.draft_active {
+            return;
+        }
+        self.draft_active = target;
+        if target {
+            self.register_draft_all();
+        } else {
+            self.unregister_draft();
         }
     }
 
@@ -1031,14 +1127,32 @@ impl GlobalHotkeyHost {
         }
         self.last_specs = parsed;
 
+        let draft_entries = [
+            ("发送到 Chatbox", &cfg.hotkey_send_chatbox),
+            ("清空", &cfg.hotkey_clear_draft),
+        ];
+        let mut parsed_draft = [None, None];
+        for (i, (label, raw)) in draft_entries.iter().enumerate() {
+            match HotkeySpec::parse_contextual(raw) {
+                Ok(spec) => parsed_draft[i] = spec,
+                Err(err) => warnings.push(format!("{label}: {err}")),
+            }
+        }
+        self.draft_specs = parsed_draft;
+
         if self.suspended {
             return warnings;
         }
         warnings.extend(self.reregister_all());
+        if self.draft_active {
+            self.register_draft_all();
+        } else {
+            self.unregister_draft();
+        }
         warnings
     }
 
-    /// Temporarily unregister all global hotkeys while recording a new binding in the Settings UI.
+    /// Temporarily unregister all global & contextual hotkeys while recording a new binding in the Settings UI.
     pub fn set_suspended(&mut self, suspended: bool) -> Vec<String> {
         if self.suspended == suspended {
             return Vec::new();
@@ -1046,6 +1160,8 @@ impl GlobalHotkeyHost {
         self.suspended = suspended;
         if suspended {
             self.unregister_all();
+            self.unregister_draft();
+            self.draft_active = false;
             self.state.events.clear();
             Vec::new()
         } else {
@@ -1065,6 +1181,38 @@ impl GlobalHotkeyHost {
         unsafe {
             for id in self.registered_ids.drain(..) {
                 let _ = UnregisterHotKey(Some(self.hwnd), id);
+            }
+        }
+    }
+
+    fn unregister_draft(&mut self) {
+        unsafe {
+            for id in self.draft_registered_ids.drain(..) {
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
+            }
+        }
+    }
+
+    fn register_draft_all(&mut self) {
+        self.unregister_draft();
+        let slots = [
+            (HOTKEY_ID_SEND_CHATBOX, "发送到 Chatbox", self.draft_specs[0]),
+            (HOTKEY_ID_CLEAR_DRAFT, "清空", self.draft_specs[1]),
+        ];
+        for (id, label, spec_opt) in slots {
+            let Some(spec) = spec_opt else {
+                continue;
+            };
+            unsafe {
+                match RegisterHotKey(Some(self.hwnd), id, spec_to_win32_mods(spec), spec.vk) {
+                    Ok(()) => {
+                        self.draft_registered_ids.push(id);
+                        debug!(action = label, hotkey = %spec, "Activated contextual desktop hotkey");
+                    }
+                    Err(err) => {
+                        warn!(action = label, hotkey = %spec, %err, "Failed to activate contextual hotkey");
+                    }
+                }
             }
         }
     }
@@ -1100,6 +1248,7 @@ impl GlobalHotkeyHost {
 
 impl Drop for GlobalHotkeyHost {
     fn drop(&mut self) {
+        self.unregister_draft();
         self.unregister_all();
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);

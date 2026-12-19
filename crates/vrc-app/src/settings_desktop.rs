@@ -600,6 +600,12 @@ fn populate_desktop_ui(
     ui.set_desktop_hotkey_click_through(
         format_hotkey_display(&cfg.desktop.hotkey_toggle_click_through).into(),
     );
+    ui.set_desktop_hotkey_send_chatbox(
+        format_hotkey_display(&cfg.desktop.hotkey_send_chatbox).into(),
+    );
+    ui.set_desktop_hotkey_clear_draft(
+        format_hotkey_display(&cfg.desktop.hotkey_clear_draft).into(),
+    );
 
     let opacity = cfg.desktop.opacity.clamp(0.30, 1.0);
     ui.set_desktop_opacity(opacity);
@@ -612,8 +618,14 @@ fn hotkey_slot_label(slot: i32) -> &'static str {
         0 => "开关语音转文字窗口",
         1 => "开关翻译窗口",
         2 => "切换鼠标穿透",
+        3 => "发送到 Chatbox",
+        4 => "清空",
         _ => "快捷键",
     }
+}
+
+fn is_contextual_hotkey_slot(slot: i32) -> bool {
+    matches!(slot, 3 | 4)
 }
 
 fn set_desktop_hotkey_slot(cfg: &mut DesktopModeConfig, slot: i32, value: String) -> Option<&'static str> {
@@ -632,11 +644,21 @@ fn set_desktop_hotkey_slot(cfg: &mut DesktopModeConfig, slot: i32, value: String
             cfg.hotkey_toggle_click_through.clear();
             cleared_other = Some(hotkey_slot_label(2));
         }
+        if slot != 3 && cfg.hotkey_send_chatbox.eq_ignore_ascii_case(&value) {
+            cfg.hotkey_send_chatbox.clear();
+            cleared_other = Some(hotkey_slot_label(3));
+        }
+        if slot != 4 && cfg.hotkey_clear_draft.eq_ignore_ascii_case(&value) {
+            cfg.hotkey_clear_draft.clear();
+            cleared_other = Some(hotkey_slot_label(4));
+        }
     }
     match slot {
         0 => cfg.hotkey_toggle_speak = value,
         1 => cfg.hotkey_toggle_translate = value,
         2 => cfg.hotkey_toggle_click_through = value,
+        3 => cfg.hotkey_send_chatbox = value,
+        4 => cfg.hotkey_clear_draft = value,
         _ => {}
     }
     cleared_other
@@ -1234,13 +1256,13 @@ impl DesktopSettingsHost {
             });
         }
 
-        // Callback: Start/cancel desktop global hotkey recording (0=speak, 1=translate, 2=lock, -1=cancel)
+        // Callback: Start/cancel desktop hotkey recording (0=speak, 1=translate, 2=lock, 3=send, 4=clear, -1=cancel)
         {
             let ui_weak = host.ui.as_weak();
             let rec_rc = Rc::clone(&recording_slot);
             let acts = Rc::clone(&actions);
             host.ui.on_start_hotkey_record(move |slot| {
-                let next = if (0..=2).contains(&slot) {
+                let next = if (0..=4).contains(&slot) {
                     Some(slot)
                 } else {
                     None
@@ -1316,11 +1338,15 @@ impl DesktopSettingsHost {
                     cfg.desktop.hotkey_toggle_speak = def.hotkey_toggle_speak;
                     cfg.desktop.hotkey_toggle_translate = def.hotkey_toggle_translate;
                     cfg.desktop.hotkey_toggle_click_through = def.hotkey_toggle_click_through;
+                    cfg.desktop.hotkey_send_chatbox = def.hotkey_send_chatbox;
+                    cfg.desktop.hotkey_clear_draft = def.hotkey_clear_draft;
                 }
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_desktop_recording_slot(-1);
                     populate_desktop_ui(&ui, &cfg_rc.borrow(), *sv.borrow(), *tv.borrow());
-                    ui.set_status_banner("已恢复默认桌面快捷键（Alt+1 / Alt+2 / Alt+3）".into());
+                    ui.set_status_banner(
+                        "已恢复默认桌面快捷键（Alt+1 / Alt+2 / Alt+3 / Enter / Backspace）".into(),
+                    );
                     ui.set_status_banner_level(1);
                 }
                 if was_recording {
@@ -1653,13 +1679,24 @@ impl DesktopSettingsHost {
                         if is_modifier_vk(vk as u32) {
                             continue;
                         }
-                        if let Some(spec) = HotkeySpec::from_capture(
-                            ctrl_down,
-                            alt_down,
-                            shift_down,
-                            win_down,
-                            vk as u32,
-                        ) {
+                        let captured = if is_contextual_hotkey_slot(slot) {
+                            HotkeySpec::from_capture_contextual(
+                                ctrl_down,
+                                alt_down,
+                                shift_down,
+                                win_down,
+                                vk as u32,
+                            )
+                        } else {
+                            HotkeySpec::from_capture(
+                                ctrl_down,
+                                alt_down,
+                                shift_down,
+                                win_down,
+                                vk as u32,
+                            )
+                        };
+                        if let Some(spec) = captured {
                             let canonical = spec.to_config_string();
                             let display = spec.to_display_string();
                             let cleared_other = {
@@ -1694,7 +1731,11 @@ impl DesktopSettingsHost {
                                 .push(SettingsAction::DesktopHotkeysChanged);
                         } else {
                             self.set_banner(
-                                "普通按键请搭配 Ctrl / Alt / Shift 使用（或单独按 F1~F12）",
+                                if is_contextual_hotkey_slot(slot) {
+                                    "普通按键请搭配 Ctrl / Alt / Shift 使用（或单独按 Enter / Backspace / Delete / F1~F12）"
+                                } else {
+                                    "普通按键请搭配 Ctrl / Alt / Shift 使用（或单独按 F1~F12）"
+                                },
                                 3,
                             );
                         }

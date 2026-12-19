@@ -19,8 +19,8 @@ use anyhow::Result;
 use glam::Mat4;
 use tracing::{debug, info, warn};
 use vrc_core::{
-    format_hotkey_display, logging, AppConfig, DesktopWindowRect, HudKind, SharedUsageStore,
-    UsageStats, WindowAnchorMode, WindowPose,
+    format_hotkey_button_badge, format_hotkey_display, logging, AppConfig, DesktopWindowRect,
+    HudKind, SharedUsageStore, UsageStats, WindowAnchorMode, WindowPose,
 };
 use vrc_openvr::math::{
     clamp_pose, level_world_anchor, pose_to_hmd_matrix34, pose_to_world_matrix34,
@@ -392,6 +392,9 @@ fn main() -> Result<()> {
     speak_hud
         .ui
         .set_translate_ko(config.borrow().speak_provider.translate_ko);
+    speak_hud
+        .ui
+        .set_send_translation_only(config.borrow().speak_provider.send_translation_only);
     speak_hud.ui.set_locked(config.borrow().windows.speak.locked);
 
     let mut translate_hud = TranslateHudHost::new(initial_translate_w, initial_translate_h)?;
@@ -442,6 +445,8 @@ fn main() -> Result<()> {
                 if !text.trim().is_empty() {
                     let _ = cmd_tx.send(SpeakCommand::SendText(text));
                     ui.set_preview_text("".into());
+                    ui.set_preview_translation_text("".into());
+                    ui.set_preview_original_text("".into());
                     ui.set_char_count(0);
                 }
             }
@@ -526,11 +531,29 @@ fn main() -> Result<()> {
     {
         let cmd_tx = speak_ctrl.command_sender();
         let ui_weak = speak_hud.ui.as_weak();
+        let cfg = Rc::clone(&config);
+        let dirty = Rc::clone(&config_dirty_since);
+        speak_hud.ui.on_toggle_send_translation_only(move || {
+            info!("Slint callback fired: SpeakHud::toggle_send_translation_only");
+            if let Some(ui) = ui_weak.upgrade() {
+                let next = !ui.get_send_translation_only();
+                ui.set_send_translation_only(next);
+                cfg.borrow_mut().speak_provider.send_translation_only = next;
+                let _ = cmd_tx.send(SpeakCommand::SetSendTranslationOnly(next));
+                *dirty.borrow_mut() = Some(Instant::now());
+            }
+        });
+    }
+    {
+        let cmd_tx = speak_ctrl.command_sender();
+        let ui_weak = speak_hud.ui.as_weak();
         speak_hud.ui.on_clear_clicked(move || {
             info!("Slint callback fired: SpeakHud::clear_clicked");
             let _ = cmd_tx.send(SpeakCommand::Clear);
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_preview_text("".into());
+                ui.set_preview_translation_text("".into());
+                ui.set_preview_original_text("".into());
                 ui.set_char_count(0);
             }
         });
@@ -734,6 +757,15 @@ fn main() -> Result<()> {
 
             let mut hotkeys = GlobalHotkeyHost::create()?;
             let hk_warnings = hotkeys.apply_config(&config.borrow().desktop);
+            {
+                let cfg = config.borrow();
+                speak_hud.ui.set_send_hotkey_hint(
+                    format_hotkey_button_badge(&cfg.desktop.hotkey_send_chatbox).into(),
+                );
+                speak_hud.ui.set_clear_hotkey_hint(
+                    format_hotkey_button_badge(&cfg.desktop.hotkey_clear_draft).into(),
+                );
+            }
             if hk_warnings.is_empty() {
                 let cfg = config.borrow();
                 let sk = format_hotkey_display(&cfg.desktop.hotkey_toggle_speak);
@@ -899,6 +931,17 @@ fn main() -> Result<()> {
                         }
                         SettingsAction::DesktopHotkeysChanged => {
                             let warnings = hotkeys.apply_config(&config.borrow().desktop);
+                            {
+                                let cfg = config.borrow();
+                                speak_hud.ui.set_send_hotkey_hint(
+                                    format_hotkey_button_badge(&cfg.desktop.hotkey_send_chatbox)
+                                        .into(),
+                                );
+                                speak_hud.ui.set_clear_hotkey_hint(
+                                    format_hotkey_button_badge(&cfg.desktop.hotkey_clear_draft)
+                                        .into(),
+                                );
+                            }
                             *config_dirty_since.borrow_mut() = Some(Instant::now());
                             if !warnings.is_empty() {
                                 desktop_settings.set_banner(warnings.join("；"), 3);
@@ -981,7 +1024,17 @@ fn main() -> Result<()> {
                     desktop_settings.bring_to_front();
                 }
 
-                // Process system-wide global hotkeys (work even while VRChat has focus)
+                // Dynamically activate contextual Send / Clear hotkeys when VRChat or Speak HUD
+                // has focus (or cursor is interacting with the unlocked Speak overlay), Speak HUD
+                // is visible, auto-send is off, and a draft is waiting.
+                let draft_hotkeys_active = *speak_visible.borrow()
+                    && !speak_hud.ui.get_auto_send()
+                    && !speak_hud.ui.get_preview_text().trim().is_empty()
+                    && (hotkeys.is_vrchat_or_hwnd_foreground(speak_overlay.hwnd_raw())
+                        || speak_overlay.is_hovered());
+                hotkeys.sync_draft_hotkeys(draft_hotkeys_active);
+
+                // Process system-wide & contextual desktop hotkeys (work even while VRChat has focus)
                 for hk in hotkeys.drain_events() {
                     match hk {
                         DesktopHotkeyEvent::ToggleSpeak => {
@@ -1014,6 +1067,33 @@ fn main() -> Result<()> {
                                 },
                                 1,
                             );
+                        }
+                        DesktopHotkeyEvent::SendChatbox => {
+                            if *speak_visible.borrow() && !speak_hud.ui.get_auto_send() {
+                                let text = speak_hud.ui.get_preview_text().to_string();
+                                if !text.trim().is_empty() {
+                                    let _ = cmd_tx.send(SpeakCommand::SendText(text));
+                                    speak_hud.ui.set_preview_text("".into());
+                                    speak_hud.ui.set_preview_translation_text("".into());
+                                    speak_hud.ui.set_preview_original_text("".into());
+                                    speak_hud.ui.set_char_count(0);
+                                    hotkeys.sync_draft_hotkeys(false);
+                                    info!("Contextual desktop hotkey sent Speak draft to Chatbox");
+                                }
+                            }
+                        }
+                        DesktopHotkeyEvent::ClearDraft => {
+                            if *speak_visible.borrow() && !speak_hud.ui.get_auto_send() {
+                                if !speak_hud.ui.get_preview_text().trim().is_empty() {
+                                    let _ = cmd_tx.send(SpeakCommand::Clear);
+                                    speak_hud.ui.set_preview_text("".into());
+                                    speak_hud.ui.set_preview_translation_text("".into());
+                                    speak_hud.ui.set_preview_original_text("".into());
+                                    speak_hud.ui.set_char_count(0);
+                                    hotkeys.sync_draft_hotkeys(false);
+                                    info!("Contextual desktop hotkey cleared Speak draft");
+                                }
+                            }
                         }
                     }
                 }

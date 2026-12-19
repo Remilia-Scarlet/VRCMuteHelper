@@ -2,6 +2,7 @@ import { Theme } from "theme.slint";
 
 component HudButton inherits Rectangle {
     in property <string> label;
+    in property <string> hotkey-hint: "";
     in property <color> base-color: Theme.accent-neutral;
     in property <color> hover-color: Theme.accent-neutral-hover;
     in property <bool> enabled: true;
@@ -21,13 +22,28 @@ component HudButton inherits Rectangle {
         }
     }
 
-    Text {
-        text: root.label;
-        color: root.enabled ? Theme.text-primary : Theme.text-muted;
-        font-size: 18px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
+        alignment: center;
+        spacing: 2px;
+
+        Text {
+            text: root.label;
+            color: root.enabled ? Theme.text-primary : Theme.text-muted;
+            font-size: 18px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        if root.hotkey-hint != "" : Text {
+            text: "(" + root.hotkey-hint + ")";
+            color: root.enabled ? Theme.text-primary : Theme.text-muted;
+            opacity: 0.82;
+            font-size: 13px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -99,20 +115,26 @@ export component SpeakHud inherits Window {
     in property <[float]> wave-bars: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     in property <bool> vad-active: false;
     in property <string> preview-text: "";
+    in property <string> preview-translation-text: "";
+    in property <string> preview-original-text: "";
     in property <int> char-count: 0;
     in property <int> max-chars: 144;
     in property <bool> auto-send: true;
     in property <bool> translate-en: false;
     in property <bool> translate-ja: false;
     in property <bool> translate-ko: false;
+    in property <bool> send-translation-only: false;
     in property <bool> locked: false;
     in property <bool> resize-highlight: false;
+    in property <string> send-hotkey-hint: "";
+    in property <string> clear-hotkey-hint: "";
 
     callback send-clicked;
     callback toggle-auto-send;
     callback toggle-translate-en;
     callback toggle-translate-ja;
     callback toggle-translate-ko;
+    callback toggle-send-translation-only;
     callback clear-clicked;
     callback close-clicked;
     callback toggle-lock;
@@ -263,14 +285,51 @@ export component SpeakHud inherits Window {
                 background: Theme.card-bg;
                 border-width: 1px;
                 border-color: Theme.border-color;
+                clip: true;
 
-                Text {
+                if root.preview-text == "" : Text {
                     x: 16px;
                     y: 14px;
                     width: parent.width - 32px;
                     height: parent.height - 28px;
-                    text: root.preview-text == "" ? "等待语音输入..." : root.preview-text;
-                    color: root.preview-text == "" ? Theme.text-muted : Theme.text-primary;
+                    text: "等待语音输入...";
+                    color: Theme.text-muted;
+                    font-size: 24px;
+                    wrap: word-wrap;
+                }
+
+                if root.preview-text != "" && (root.preview-translation-text != "" || root.preview-original-text != "") : VerticalLayout {
+                    x: 16px;
+                    y: 14px;
+                    width: parent.width - 32px;
+                    height: parent.height - 28px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    if root.preview-translation-text != "" : Text {
+                        text: root.preview-translation-text;
+                        color: Theme.text-primary;
+                        font-size: 24px;
+                        wrap: word-wrap;
+                    }
+
+                    if root.preview-original-text != "" : Text {
+                        text: root.preview-original-text;
+                        color: (root.send-translation-only && (root.translate-en || root.translate-ja || root.translate-ko))
+                            ? Theme.text-secondary
+                            : Theme.text-primary;
+                        font-size: 24px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.preview-text != "" && root.preview-translation-text == "" && root.preview-original-text == "" : Text {
+                    x: 16px;
+                    y: 14px;
+                    width: parent.width - 32px;
+                    height: parent.height - 28px;
+                    text: root.preview-text;
+                    color: Theme.text-primary;
                     font-size: 24px;
                     wrap: word-wrap;
                 }
@@ -280,32 +339,43 @@ export component SpeakHud inherits Window {
             HorizontalLayout {
                 height: 34px;
                 spacing: 10px;
-                alignment: start;
+                alignment: space-between;
 
-                Text {
-                    text: "翻译：";
-                    color: Theme.text-secondary;
-                    font-size: 16px;
-                    font-weight: 600;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: "翻译：";
+                        color: Theme.text-secondary;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    LangCheckToggle {
+                        label: "英语";
+                        checked: root.translate-en;
+                        toggled => { root.toggle-translate-en(); }
+                    }
+
+                    LangCheckToggle {
+                        label: "日语";
+                        checked: root.translate-ja;
+                        toggled => { root.toggle-translate-ja(); }
+                    }
+
+                    LangCheckToggle {
+                        label: "韩语";
+                        checked: root.translate-ko;
+                        toggled => { root.toggle-translate-ko(); }
+                    }
                 }
 
                 LangCheckToggle {
-                    label: "英语";
-                    checked: root.translate-en;
-                    toggled => { root.toggle-translate-en(); }
-                }
-
-                LangCheckToggle {
-                    label: "日语";
-                    checked: root.translate-ja;
-                    toggled => { root.toggle-translate-ja(); }
-                }
-
-                LangCheckToggle {
-                    label: "韩语";
-                    checked: root.translate-ko;
-                    toggled => { root.toggle-translate-ko(); }
+                    label: "仅发送译文到VRC";
+                    checked: root.send-translation-only;
+                    toggled => { root.toggle-send-translation-only(); }
                 }
             }
 
@@ -316,6 +386,7 @@ export component SpeakHud inherits Window {
                 HudButton {
                     horizontal-stretch: 1.4;
                     label: "发送到 Chatbox";
+                    hotkey-hint: root.send-hotkey-hint;
                     base-color: Theme.accent-primary;
                     hover-color: Theme.accent-primary-hover;
                     enabled: root.preview-text != "";
@@ -383,6 +454,7 @@ export component SpeakHud inherits Window {
                 HudButton {
                     horizontal-stretch: 1.3;
                     label: "清空";
+                    hotkey-hint: root.clear-hotkey-hint;
                     clicked => { root.clear-clicked(); }
                 }
 

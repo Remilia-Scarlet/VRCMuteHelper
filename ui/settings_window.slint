@@ -342,7 +342,9 @@ export component SettingsWindow inherits Window {
     in property <string> desktop-hotkey-speak: "Alt + 1";
     in property <string> desktop-hotkey-translate: "Alt + 2";
     in property <string> desktop-hotkey-click-through: "Alt + 3";
-    in-out property <int> desktop-recording-slot: -1; // -1=idle, 0=speak, 1=translate, 2=click-through
+    in property <string> desktop-hotkey-send-chatbox: "Enter";
+    in property <string> desktop-hotkey-clear-draft: "Backspace";
+    in-out property <int> desktop-recording-slot: -1; // -1=idle, 0=speak, 1=translate, 2=click-through, 3=send, 4=clear
     in-out property <float> desktop-opacity: 0.90;
     in property <string> desktop-opacity-text: "90%";
     in-out property <bool> desktop-always-on-top: true;
@@ -2329,7 +2331,6 @@ export component SettingsWindow inherits Window {
                                     // Hotkey 0: Toggle Speak
                                     HorizontalLayout {
                                         spacing: 10px;
-                                        alignment: space-between;
 
                                         Text {
                                             width: 170px;
@@ -2386,7 +2387,6 @@ export component SettingsWindow inherits Window {
                                     // Hotkey 1: Toggle Translate
                                     HorizontalLayout {
                                         spacing: 10px;
-                                        alignment: space-between;
 
                                         Text {
                                             width: 170px;
@@ -2443,7 +2443,6 @@ export component SettingsWindow inherits Window {
                                     // Hotkey 2: Toggle Click-Through / Lock
                                     HorizontalLayout {
                                         spacing: 10px;
-                                        alignment: space-between;
 
                                         Text {
                                             width: 170px;
@@ -2494,11 +2493,123 @@ export component SettingsWindow inherits Window {
                                             clicked => { root.clear-desktop-hotkey(2); }
                                         }
                                     }
+
+                                    Rectangle { height: 1px; background: #1c2638; }
+
+                                    // Hotkey 3: Send to Chatbox (contextual in VRChat manual mode)
+                                    HorizontalLayout {
+                                        spacing: 10px;
+
+                                        Text {
+                                            width: 170px;
+                                            text: "发送到 Chatbox";
+                                            color: Theme.text-secondary;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: 7px;
+                                            background: root.desktop-recording-slot == 3 ? #1c324a : #141c2c;
+                                            border-width: 1px;
+                                            border-color: root.desktop-recording-slot == 3 ? Theme.accent-primary : Theme.border-color;
+
+                                            Text {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text: root.desktop-recording-slot == 3 ? "请按下快捷键... (Esc 取消)" : root.desktop-hotkey-send-chatbox;
+                                                color: root.desktop-recording-slot == 3 ? #7dd3fc
+                                                    : (root.desktop-hotkey-send-chatbox == "未设置" ? Theme.text-muted : Theme.accent-primary);
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 82px;
+                                            height: 32px;
+                                            label: root.desktop-recording-slot == 3 ? "取消录制" : "录制按键";
+                                            base-color: root.desktop-recording-slot == 3 ? Theme.accent-primary : #1c324a;
+                                            hover-color: root.desktop-recording-slot == 3 ? Theme.accent-primary-hover : #254466;
+                                            label-color: root.desktop-recording-slot == 3 ? #09101a : #7dd3fc;
+                                            clicked => {
+                                                root.start-hotkey-record(root.desktop-recording-slot == 3 ? -1 : 3);
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 54px;
+                                            height: 32px;
+                                            label: "清除";
+                                            clicked => { root.clear-desktop-hotkey(3); }
+                                        }
+                                    }
+
+                                    Rectangle { height: 1px; background: #1c2638; }
+
+                                    // Hotkey 4: Clear Draft (contextual in VRChat manual mode)
+                                    HorizontalLayout {
+                                        spacing: 10px;
+
+                                        Text {
+                                            width: 170px;
+                                            text: "清空";
+                                            color: Theme.text-secondary;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: 7px;
+                                            background: root.desktop-recording-slot == 4 ? #1c324a : #141c2c;
+                                            border-width: 1px;
+                                            border-color: root.desktop-recording-slot == 4 ? Theme.accent-primary : Theme.border-color;
+
+                                            Text {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text: root.desktop-recording-slot == 4 ? "请按下快捷键... (Esc 取消)" : root.desktop-hotkey-clear-draft;
+                                                color: root.desktop-recording-slot == 4 ? #7dd3fc
+                                                    : (root.desktop-hotkey-clear-draft == "未设置" ? Theme.text-muted : Theme.accent-primary);
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 82px;
+                                            height: 32px;
+                                            label: root.desktop-recording-slot == 4 ? "取消录制" : "录制按键";
+                                            base-color: root.desktop-recording-slot == 4 ? Theme.accent-primary : #1c324a;
+                                            hover-color: root.desktop-recording-slot == 4 ? Theme.accent-primary-hover : #254466;
+                                            label-color: root.desktop-recording-slot == 4 ? #09101a : #7dd3fc;
+                                            clicked => {
+                                                root.start-hotkey-record(root.desktop-recording-slot == 4 ? -1 : 4);
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 54px;
+                                            height: 32px;
+                                            label: "清除";
+                                            clicked => { root.clear-desktop-hotkey(4); }
+                                        }
+                                    }
                                 }
                             }
 
                             Text {
-                                text: "点击「录制按键」后按下想要的组合键（普通按键需搭配 Ctrl / Alt / Shift，F1~F12 可单键绑定），按 Esc 取消；在 VRChat 画面内同样全局生效。";
+                                text: "点击「录制按键」后按下想要的快捷键，按 Esc 取消；清除按键即禁用。「发送到 Chatbox」与「清空」支持单键 Enter / Backspace / Delete，仅在 VRChat 或语音窗口处于焦点、未开启自动发送且有待发草稿时生效。";
                                 color: Theme.text-muted;
                                 font-size: 12px;
                                 wrap: word-wrap;

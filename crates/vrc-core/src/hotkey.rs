@@ -12,10 +12,20 @@ pub struct HotkeySpec {
 }
 
 impl HotkeySpec {
-    /// Parse a canonical or human-typed hotkey string such as `"Alt+1"`, `"Ctrl+Shift+S"`, `"F8"`.
+    /// Parse a canonical or human-typed global hotkey string such as `"Alt+1"`, `"Ctrl+Shift+S"`, `"F8"`.
     ///
     /// Returns `Ok(None)` when the input is empty or `"未设置"` / `"None"` / `"无"` (disabled).
     pub fn parse(raw: &str) -> Result<Option<Self>, String> {
+        Self::parse_with_mode(raw, false)
+    }
+
+    /// Parse a contextual desktop hotkey (e.g. Send / Clear in VRChat manual mode) which also
+    /// allows bare `Enter`, `Backspace`, and `Delete` in addition to all global hotkey forms.
+    pub fn parse_contextual(raw: &str) -> Result<Option<Self>, String> {
+        Self::parse_with_mode(raw, true)
+    }
+
+    fn parse_with_mode(raw: &str, allow_contextual_bare: bool) -> Result<Option<Self>, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("none")
@@ -57,8 +67,18 @@ impl HotkeySpec {
             win,
             vk,
         };
-        if !spec.is_valid_global_hotkey() {
-            return Err("普通按键必须搭配 Ctrl / Alt / Shift（或单独使用 F1~F12）".to_string());
+        let valid = if allow_contextual_bare {
+            spec.is_valid_contextual_hotkey()
+        } else {
+            spec.is_valid_global_hotkey()
+        };
+        if !valid {
+            return Err(if allow_contextual_bare {
+                "普通按键必须搭配 Ctrl / Alt / Shift（或单独使用 Enter / Backspace / Delete / F1~F12）"
+                    .to_string()
+            } else {
+                "普通按键必须搭配 Ctrl / Alt / Shift（或单独使用 F1~F12）".to_string()
+            });
         }
         Ok(Some(spec))
     }
@@ -66,6 +86,28 @@ impl HotkeySpec {
     /// Construct a `HotkeySpec` from live keyboard capture `(ctrl, alt, shift, win, vk)`.
     /// Returns `None` if `vk` is a standalone modifier or not a supported global hotkey.
     pub fn from_capture(ctrl: bool, alt: bool, shift: bool, win: bool, vk: u32) -> Option<Self> {
+        Self::from_capture_with_mode(ctrl, alt, shift, win, vk, false)
+    }
+
+    /// Construct a contextual `HotkeySpec` (allowing bare `Enter`, `Backspace`, and `Delete`).
+    pub fn from_capture_contextual(
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        vk: u32,
+    ) -> Option<Self> {
+        Self::from_capture_with_mode(ctrl, alt, shift, win, vk, true)
+    }
+
+    fn from_capture_with_mode(
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        vk: u32,
+        allow_contextual_bare: bool,
+    ) -> Option<Self> {
         if is_modifier_vk(vk) || vk_to_label(vk).is_none() {
             return None;
         }
@@ -76,7 +118,12 @@ impl HotkeySpec {
             win,
             vk,
         };
-        if spec.is_valid_global_hotkey() {
+        let valid = if allow_contextual_bare {
+            spec.is_valid_contextual_hotkey()
+        } else {
+            spec.is_valid_global_hotkey()
+        };
+        if valid {
             Some(spec)
         } else {
             None
@@ -91,6 +138,12 @@ impl HotkeySpec {
         let is_function_key = (0x70..=0x7B).contains(&self.vk); // VK_F1..=VK_F12
         let is_special_bare = matches!(self.vk, 0x13 | 0x2D | 0x24 | 0x23 | 0x21 | 0x22); // Pause, Ins, Home, End, PgUp, PgDn
         has_mod || is_function_key || is_special_bare
+    }
+
+    /// Contextual hotkeys (active only in VRChat manual mode when draft text exists) additionally
+    /// allow bare `Enter`, `Backspace`, and `Delete`.
+    pub fn is_valid_contextual_hotkey(&self) -> bool {
+        self.is_valid_global_hotkey() || matches!(self.vk, 0x08 | 0x0D | 0x2E)
     }
 
     /// Format compactly for `config.json`, e.g. `"Alt+1"` or `"Ctrl+Shift+F9"`.
@@ -128,7 +181,7 @@ impl fmt::Display for HotkeySpec {
 
 /// Convert a saved config hotkey string to a pretty UI badge string (`"未设置"` when empty).
 pub fn format_hotkey_display(raw: &str) -> String {
-    match HotkeySpec::parse(raw) {
+    match HotkeySpec::parse_contextual(raw) {
         Ok(Some(spec)) => spec.to_display_string(),
         Ok(None) => "未设置".to_string(),
         Err(_) => {
@@ -139,6 +192,15 @@ pub fn format_hotkey_display(raw: &str) -> String {
                 trimmed.to_string()
             }
         }
+    }
+}
+
+/// Compact hint appended to Speak HUD action buttons (e.g. `Enter`, `Backspace`, `Alt+S`).
+/// Returns an empty string when the hotkey is unset or invalid.
+pub fn format_hotkey_button_badge(raw: &str) -> String {
+    match HotkeySpec::parse_contextual(raw) {
+        Ok(Some(spec)) => spec.to_config_string(),
+        _ => String::new(),
     }
 }
 
@@ -172,6 +234,8 @@ fn parse_vk_token(token: &str) -> Option<u32> {
         }
     }
     match upper.as_str() {
+        "ENTER" | "RETURN" => Some(0x0D),
+        "BACKSPACE" | "BACK" | "BS" => Some(0x08),
         "SPACE" => Some(0x20),
         "TAB" => Some(0x09),
         "INSERT" | "INS" => Some(0x2D),
@@ -205,6 +269,8 @@ pub fn vk_to_label(vk: u32) -> Option<String> {
         0x30..=0x39 | 0x41..=0x5A => Some((vk as u8 as char).to_string()),
         0x70..=0x7B => Some(format!("F{}", vk - 0x6F)),
         0x60..=0x69 => Some(format!("Num{}", vk - 0x60)),
+        0x0D => Some("Enter".to_string()),
+        0x08 => Some("Backspace".to_string()),
         0x20 => Some("Space".to_string()),
         0x09 => Some("Tab".to_string()),
         0x2D => Some("Insert".to_string()),
@@ -267,5 +333,28 @@ mod tests {
         assert_eq!(HotkeySpec::parse("未设置").unwrap(), None);
         assert_eq!(format_hotkey_display(""), "未设置");
         assert_eq!(format_hotkey_display("Alt+2"), "Alt + 2");
+    }
+
+    #[test]
+    fn contextual_hotkeys_allow_bare_enter_and_backspace_and_format_badges() {
+        assert!(HotkeySpec::parse("Enter").is_err());
+        assert!(HotkeySpec::parse("Backspace").is_err());
+
+        let enter = HotkeySpec::parse_contextual("Enter").unwrap().unwrap();
+        assert_eq!(enter.vk, 0x0D);
+        assert_eq!(enter.to_config_string(), "Enter");
+        assert_eq!(format_hotkey_display("Enter"), "Enter");
+        assert_eq!(format_hotkey_button_badge("Enter"), "Enter");
+
+        let bs = HotkeySpec::parse_contextual("Backspace").unwrap().unwrap();
+        assert_eq!(bs.vk, 0x08);
+        assert_eq!(bs.to_config_string(), "Backspace");
+        assert_eq!(format_hotkey_display("Backspace"), "Backspace");
+        assert_eq!(format_hotkey_button_badge("Backspace"), "Backspace");
+
+        assert_eq!(format_hotkey_button_badge("Alt+Enter"), "Alt+Enter");
+        assert_eq!(format_hotkey_button_badge("F9"), "F9");
+        assert_eq!(format_hotkey_button_badge(""), "");
+        assert!(HotkeySpec::parse_contextual("W").is_err());
     }
 }

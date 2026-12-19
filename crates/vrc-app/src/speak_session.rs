@@ -154,6 +154,52 @@ fn format_grouped_utterances(utterances: &[ChatboxUtterance]) -> String {
     lines.join("\n")
 }
 
+/// Format only the translation lines of one or more utterances aggregated by language.
+fn format_grouped_translations_only(utterances: &[ChatboxUtterance]) -> String {
+    let mut lang_codes: Vec<&'static str> = Vec::new();
+    for &code in TRANSLATION_LANG_ORDER {
+        if utterances.iter().any(|u| {
+            u.translations
+                .iter()
+                .any(|(c, t)| *c == code && !t.trim().is_empty())
+        }) {
+            lang_codes.push(code);
+        }
+    }
+    for u in utterances {
+        for (code, text) in &u.translations {
+            if !text.trim().is_empty() && !lang_codes.contains(code) {
+                lang_codes.push(*code);
+            }
+        }
+    }
+
+    let mut lines: Vec<&str> = Vec::new();
+    for code in lang_codes {
+        for u in utterances {
+            for (c, text) in &u.translations {
+                if *c == code {
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        lines.push(t);
+                    }
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Format only the original Chinese lines of one or more utterances.
+fn format_grouped_orig_only(utterances: &[ChatboxUtterance]) -> String {
+    let lines: Vec<&str> = utterances
+        .iter()
+        .map(|u| u.orig.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    lines.join("\n")
+}
+
 /// Format a single utterance within `max_chars`, prioritizing dropping the Chinese original if
 /// `translations + "\n" + orig` exceeds `max_chars`.
 /// Returns both the rendered text and the fitted `ChatboxUtterance` to retain in history.
@@ -450,6 +496,7 @@ pub enum SpeakCommand {
     SendText(String),
     SetAutoSend(bool),
     SetTranslateTargets(SpeakTranslateTargets),
+    SetSendTranslationOnly(bool),
     UpdateProviderConfig(SpeakProviderConfig),
     UpdateAudioConfig(AudioConfig),
     ResetUsage,
@@ -472,6 +519,9 @@ pub enum SpeakUiUpdate {
     Transcript {
         generation: u64,
         text: String,
+        translation_text: String,
+        original_text: String,
+        char_count: usize,
     },
     ChatboxSent(String),
     ChatboxTyping(bool),
@@ -520,11 +570,16 @@ impl PreviewUtterance {
 /// Build the rendered text and aggregated `ChatboxUtterance` for committed manual-mode preview
 /// utterances (+ optional streaming partial) within `max_chars`, grouped by language
 /// (translations above Chinese) and dropping oldest sentences first, then Chinese if still over.
+///
+/// When `translation_only` is `true`, `max_chars` is budgeted strictly against the translated
+/// lines while keeping the original Chinese lines in the returned `ChatboxUtterance` for dimmed
+/// preview display.
 fn compose_manual_preview_utterance(
     utterances: &[PreviewUtterance],
     active_partial: &str,
     targets: SpeakTranslateTargets,
     max_chars: usize,
+    translation_only: bool,
 ) -> (String, ChatboxUtterance) {
     let active_trimmed = active_partial.trim();
     if utterances.is_empty() {
@@ -542,8 +597,13 @@ fn compose_manual_preview_utterance(
         if !active_trimmed.is_empty() {
             group.push(ChatboxUtterance::new(active_trimmed, &[]));
         }
-        let joined = format_grouped_utterances(&group);
-        if joined.chars().count() <= max_chars {
+        let budget_len = if translation_only {
+            format_grouped_translations_only(&group).chars().count()
+        } else {
+            format_grouped_utterances(&group).chars().count()
+        };
+        if budget_len <= max_chars {
+            let joined = format_grouped_utterances(&group);
             let mut orig_lines: Vec<&str> = Vec::new();
             let mut trans_merged: Vec<(&'static str, String)> = Vec::new();
             for u in &group {
@@ -571,19 +631,26 @@ fn compose_manual_preview_utterance(
 
     // Even the single latest utterance exceeds `max_chars` -> prioritize removing Chinese.
     let last = structured.last().expect("non-empty utterances");
+    if translation_only && !last.translations.is_empty() {
+        let (_, mut fitted) = fit_single_utterance(last, max_chars);
+        fitted.orig = last.orig.clone();
+        let joined = format_grouped_utterances(std::slice::from_ref(&fitted));
+        return (joined, fitted);
+    }
     fit_single_utterance(last, max_chars)
 }
 
 /// Render committed manual-mode preview utterances (+ optional streaming partial) within `max_chars`,
 /// aggregated by language (translations above Chinese) and dropping oldest sentences first, then
 /// Chinese if still over.
+#[cfg(test)]
 fn compose_manual_preview(
     utterances: &[PreviewUtterance],
     active_partial: &str,
     targets: SpeakTranslateTargets,
     max_chars: usize,
 ) -> String {
-    compose_manual_preview_utterance(utterances, active_partial, targets, max_chars).0
+    compose_manual_preview_utterance(utterances, active_partial, targets, max_chars, false).0
 }
 
 struct SpeakTranslateOutcome {
@@ -603,6 +670,7 @@ pub struct SpeakSessionManager {
     max_chars: usize,
     auto_send: bool,
     translate_targets: SpeakTranslateTargets,
+    send_translation_only: bool,
     translator: Option<DashScopeTextTranslator>,
     chatbox_merger: ChatboxHistoryMerger,
     provider: Arc<dyn SpeechToTextProvider>,
@@ -658,6 +726,7 @@ impl SpeakSessionManager {
         let (translate_tx, translate_rx) = mpsc::unbounded_channel();
         let clamped_max = max_chars.max(1);
         let translate_targets = SpeakTranslateTargets::from_config(&speak_cfg);
+        let send_translation_only = speak_cfg.send_translation_only;
         let translator = DashScopeTextTranslator::from_speak_config(&speak_cfg).ok();
         Self {
             audio_cfg,
@@ -665,6 +734,7 @@ impl SpeakSessionManager {
             max_chars: clamped_max,
             auto_send,
             translate_targets,
+            send_translation_only,
             translator,
             chatbox_merger: ChatboxHistoryMerger::new(clamped_max, CHATBOX_PREV_RETENTION),
             provider,
@@ -734,6 +804,15 @@ impl SpeakSessionManager {
                         Some(SpeakCommand::SetTranslateTargets(targets)) => {
                             self.handle_set_translate_targets(targets);
                         }
+                        Some(SpeakCommand::SetSendTranslationOnly(enabled)) => {
+                            self.send_translation_only = enabled;
+                            self.speak_cfg.send_translation_only = enabled;
+                            info!(
+                                send_translation_only = enabled,
+                                "Updated Speak send-translation-only mode"
+                            );
+                            self.emit_transcript();
+                        }
                         Some(SpeakCommand::UpdateProviderConfig(new_cfg)) => {
                             self.handle_update_provider_config(new_cfg);
                         }
@@ -792,20 +871,38 @@ impl SpeakSessionManager {
         });
     }
 
+    fn is_translation_only_active(&self) -> bool {
+        self.send_translation_only && self.translate_targets.any()
+    }
+
     fn emit_transcript(&self) {
-        let text = if self.preview_utterances.is_empty() {
-            self.transcript.full_text()
+        let translation_only = self.is_translation_only_active();
+        let (text, translation_text, original_text) = if self.preview_utterances.is_empty() {
+            let raw = self.transcript.full_text();
+            (raw.clone(), String::new(), raw)
         } else {
-            compose_manual_preview(
+            let (joined, agg) = compose_manual_preview_utterance(
                 &self.preview_utterances,
                 &self.transcript.full_text(),
                 self.translate_targets,
                 self.max_chars,
-            )
+                translation_only,
+            );
+            let trans = format_grouped_translations_only(std::slice::from_ref(&agg));
+            let orig = format_grouped_orig_only(std::slice::from_ref(&agg));
+            (joined, trans, orig)
+        };
+        let char_count = if translation_only {
+            translation_text.chars().count()
+        } else {
+            text.chars().count()
         };
         let _ = self.ui_tx.send(SpeakUiUpdate::Transcript {
             generation: self.generation,
             text,
+            translation_text,
+            original_text,
+            char_count,
         });
     }
 
@@ -932,10 +1029,16 @@ impl SpeakSessionManager {
         orig: &str,
         translations: &[(&'static str, String)],
     ) {
-        if let Some(payload) =
-            self.chatbox_merger
-                .compose_with_translations_at(orig, translations, Instant::now())
-        {
+        let effective_orig = if self.send_translation_only && !translations.is_empty() {
+            ""
+        } else {
+            orig
+        };
+        if let Some(payload) = self.chatbox_merger.compose_with_translations_at(
+            effective_orig,
+            translations,
+            Instant::now(),
+        ) {
             let _ = self.ui_tx.send(SpeakUiUpdate::ChatboxSent(payload.clone()));
             let _ = self.osc_tx.send(OscTaskMsg::SendText(payload));
         }
@@ -1044,6 +1147,7 @@ impl SpeakSessionManager {
                     "",
                     self.translate_targets,
                     self.max_chars,
+                    self.is_translation_only_active(),
                 );
                 self.send_chatbox_utterance_with_translations(
                     &aggregated.orig,
@@ -1125,6 +1229,7 @@ impl SpeakSessionManager {
     fn handle_update_provider_config(&mut self, new_cfg: SpeakProviderConfig) {
         self.speak_cfg = new_cfg.clone();
         self.translate_targets = SpeakTranslateTargets::from_config(&self.speak_cfg);
+        self.send_translation_only = self.speak_cfg.send_translation_only;
         self.translator = DashScopeTextTranslator::from_speak_config(&self.speak_cfg).ok();
         self.provider = Arc::new(DashScopeParaformerProvider::new(new_cfg));
         self.advance_generation_and_hard_cancel(false);
@@ -1566,7 +1671,7 @@ impl SpeakSessionManager {
                     self.emit_transcript();
                 } else {
                     let full = self.transcript.full_text();
-                    if full.chars().count() >= self.max_chars {
+                    if !self.is_translation_only_active() && full.chars().count() >= self.max_chars {
                         let truncated: String = full.chars().take(self.max_chars).collect();
                         self.transcript.set_final_exact(truncated);
                         self.limit_reached = true;
@@ -1807,6 +1912,8 @@ impl SpeakController {
         self.listening_requested = enabled;
         if enabled {
             speak_hud.ui.set_preview_text("".into());
+            speak_hud.ui.set_preview_translation_text("".into());
+            speak_hud.ui.set_preview_original_text("".into());
             speak_hud.ui.set_char_count(0);
         }
         let cmd = if enabled {
@@ -1860,13 +1967,22 @@ impl SpeakController {
                         changed = true;
                     }
                 }
-                SpeakUiUpdate::Transcript { generation, text } => {
+                SpeakUiUpdate::Transcript {
+                    generation,
+                    text,
+                    translation_text,
+                    original_text,
+                    char_count,
+                } => {
                     if generation < self.ui_generation {
                         continue;
                     }
-                    let count = text.chars().count() as i32;
                     speak_hud.ui.set_preview_text(text.into());
-                    speak_hud.ui.set_char_count(count);
+                    speak_hud
+                        .ui
+                        .set_preview_translation_text(translation_text.into());
+                    speak_hud.ui.set_preview_original_text(original_text.into());
+                    speak_hud.ui.set_char_count(char_count as i32);
                     changed = true;
                 }
                 SpeakUiUpdate::ChatboxSent(text) => {
@@ -2610,5 +2726,62 @@ mod tests {
             compose_manual_preview(&[u1, u2], "", targets, 20),
             "Let's take photos."
         );
+    }
+
+    #[test]
+    fn translation_only_mode_budgets_chars_by_translation_and_strips_chinese_on_send() {
+        let targets = SpeakTranslateTargets {
+            en: true,
+            ja: false,
+            ko: false,
+        };
+        let u1 = PreviewUtterance {
+            id: 1,
+            orig: "今天晚上我们一起去拍照吧。".into(),
+            translations: vec![("en", "Let's take photos.".into())],
+        };
+
+        // Combined is 18 + 1 + 13 = 32 chars (> 20), but translation alone is 18 <= 20.
+        // In translation_only mode, u1 fits and keeps orig for dimmed preview display.
+        let (_, agg) = compose_manual_preview_utterance(&[u1], "", targets, 20, true);
+        assert_eq!(
+            format_grouped_translations_only(std::slice::from_ref(&agg)),
+            "Let's take photos."
+        );
+        assert_eq!(
+            format_grouped_orig_only(std::slice::from_ref(&agg)),
+            "今天晚上我们一起去拍照吧。"
+        );
+
+        // Sending in send_translation_only mode emits ONLY the translation to OSC.
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (osc_tx, mut osc_rx) = mpsc::unbounded_channel();
+        let mut speak_cfg = SpeakProviderConfig::default();
+        speak_cfg.translate_en = true;
+        speak_cfg.send_translation_only = true;
+        let mut mgr = SpeakSessionManager::new(
+            AudioConfig::default(),
+            speak_cfg,
+            144,
+            true,
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            None,
+            cmd_rx,
+            ui_tx,
+            osc_tx,
+        );
+        let _ = cmd_tx;
+
+        mgr.send_chatbox_utterance_with_translations(
+            "你好。",
+            &[("en", "Hello!".to_string())],
+        );
+        match osc_rx.try_recv().expect("osc payload") {
+            OscTaskMsg::SendText(t) => assert_eq!(t, "Hello!"),
+            _ => panic!("expected SendText"),
+        }
     }
 }

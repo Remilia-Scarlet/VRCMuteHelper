@@ -126,6 +126,7 @@ pub struct SpeakProviderConfig {
     pub translate_en: bool,
     pub translate_ja: bool,
     pub translate_ko: bool,
+    pub send_translation_only: bool,
     pub language_hints: Vec<String>,
     pub semantic_punctuation_enabled: bool,
     pub max_sentence_silence_ms: u32,
@@ -144,6 +145,7 @@ impl Default for SpeakProviderConfig {
             translate_en: false,
             translate_ja: false,
             translate_ko: false,
+            send_translation_only: false,
             language_hints: vec!["zh".to_string(), "en".to_string()],
             semantic_punctuation_enabled: false,
             max_sentence_silence_ms: 600,
@@ -425,6 +427,10 @@ pub struct DesktopModeConfig {
     pub hotkey_toggle_translate: String,
     /// Global hotkey to toggle mouse click-through / lock on desktop overlays (empty string disables).
     pub hotkey_toggle_click_through: String,
+    /// Contextual hotkey to send current Speak draft to Chatbox in manual desktop mode (empty string disables).
+    pub hotkey_send_chatbox: String,
+    /// Contextual hotkey to clear current Speak draft in manual desktop mode (empty string disables).
+    pub hotkey_clear_draft: String,
     /// Master opacity (0.30..=1.0) applied to desktop layered overlays.
     pub opacity: f32,
     /// Keep desktop overlays always-on-top (`HWND_TOPMOST`).
@@ -439,6 +445,8 @@ impl Default for DesktopModeConfig {
             hotkey_toggle_speak: "Alt+1".to_string(),
             hotkey_toggle_translate: "Alt+2".to_string(),
             hotkey_toggle_click_through: "Alt+3".to_string(),
+            hotkey_send_chatbox: "Enter".to_string(),
+            hotkey_clear_draft: "Backspace".to_string(),
             opacity: 0.90,
             always_on_top: true,
             speak: DesktopWindowRect::speak_default(),
