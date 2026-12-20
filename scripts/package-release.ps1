@@ -68,6 +68,23 @@ try {
 
     Copy-Item $exePath (Join-Path $stageDir "VRCMuteHelper.exe")
 
+    # Include project license and generated third-party license notices
+    $licensePath = Join-Path $RepoRoot "LICENSE"
+    if (-not (Test-Path $licensePath)) {
+        throw "Missing project LICENSE file: $licensePath"
+    }
+    Copy-Item $licensePath (Join-Path $stageDir "LICENSE")
+
+    $genLicensesScript = Join-Path $PSScriptRoot "generate-third-party-licenses.ps1"
+    if (-not (Test-Path $genLicensesScript)) {
+        throw "Missing license generator script: $genLicensesScript"
+    }
+    Write-Host "==> Generating THIRD_PARTY_LICENSES.txt..." -ForegroundColor Cyan
+    & $genLicensesScript -OutputPath (Join-Path $stageDir "THIRD_PARTY_LICENSES.txt")
+    if ($LASTEXITCODE -ne 0) {
+        throw "generate-third-party-licenses.ps1 failed with exit code $LASTEXITCODE"
+    }
+
     $openvrFiles = @(
         "actions.json",
         "default_bindings_oculus_touch.json",
@@ -80,12 +97,6 @@ try {
             throw "Missing required OpenVR asset: $src"
         }
         Copy-Item $src (Join-Path $stageOpenVr $f)
-    }
-
-    # Bundle openvr_api.dll if present in assets/openvr/
-    $localDll = Join-Path $RepoRoot "assets\openvr\openvr_api.dll"
-    if (Test-Path $localDll) {
-        Copy-Item $localDll (Join-Path $stageOpenVr "openvr_api.dll")
     }
 
     Write-Host "==> Creating zip archive: $zipPath" -ForegroundColor Cyan

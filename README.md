@@ -1,5 +1,7 @@
 # VRCMuteHelper
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 VRChat 用的悬浮窗小工具：说话转文字发头顶聊天框（顺带翻译成外语），也能把房里别人说的外语实时翻成中文字幕。**VR模式** 和 **桌面模式** 都能用，适合无言势和经常逛外语房的玩家。
 
 - **不抢显卡**：单文件绿色运行，纯 CPU 按需渲染，平时几乎零占用，不拖低游戏帧数。
@@ -111,3 +113,21 @@ VRChat 用的悬浮窗小工具：说话转文字发头顶聊天框（顺带翻�
 - [04. 音频捕获与前置 VAD 管线设计](doc/04-audio-and-vad.md)
 - [05. AI 语音识别、说话人分离与翻译抽象层](doc/05-speech-and-translation.md)
 - [06. VRChat OSC 协议、持久化配置与异常边界](doc/06-osc-and-config.md)
+
+---
+
+## 许可证（License）
+
+本项目自有代码与文档采用 **[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）发布。除明确排除的 Anthropic, PBC 及其关联方与相关自动化系统外，其他用户可按类似 MIT 的条款自由使用、修改和分发。
+
+> 注：`MITNC-1.0` 仅适用于本项目自有内容，不影响各第三方依赖原有的开源/免版税许可证。
+
+### 第三方组件署名
+
+本项目的桌面/VR 界面基于 [Slint](https://slint.dev) 构建，并依据 **Slint Royalty-free Desktop, Mobile, and Web Applications License v2.0** 分发：
+
+<p>
+  <a href="https://slint.dev">
+    <img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="200" />
+  </a>
+</p>
