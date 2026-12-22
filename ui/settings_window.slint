@@ -348,6 +348,7 @@ export component SettingsWindow inherits Window {
     in-out property <float> desktop-opacity: 0.90;
     in property <string> desktop-opacity-text: "90%";
     in-out property <bool> desktop-always-on-top: true;
+    in-out property <int> desktop-edit-translate-mode: 0; // 0=停手自动重译(实时预览), 1=仅在发送时翻译
 
     callback save-models-clicked;
     callback open-bailian-console;
@@ -373,6 +374,7 @@ export component SettingsWindow inherits Window {
     callback reset-desktop-hotkeys;
     callback desktop-opacity-changed(float);
     callback toggle-desktop-always-on-top;
+    callback desktop-edit-translate-mode-changed(int);
     callback reset-desktop-window(int);
     callback close-vr-overlay;
     callback drag-surface-pressed;
@@ -2674,6 +2676,55 @@ export component SettingsWindow inherits Window {
                                 maximum: 1.00;
                                 step: 0.05;
                                 value-changed(v) => { root.desktop-opacity-changed(v); }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #253044;
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+
+                                Text {
+                                    text: "Speak 手动编辑时的翻译时机（未勾选自动发送时生效）";
+                                    color: Theme.text-primary;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+
+                                    ActionButton {
+                                        horizontal-stretch: 1;
+                                        height: 36px;
+                                        label: "停手自动重译（实时预览）";
+                                        base-color: root.desktop-edit-translate-mode == 0 ? Theme.accent-primary : Theme.accent-neutral;
+                                        hover-color: root.desktop-edit-translate-mode == 0 ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                        label-color: root.desktop-edit-translate-mode == 0 ? #09101a : Theme.text-primary;
+                                        clicked => { root.desktop-edit-translate-mode-changed(0); }
+                                    }
+
+                                    ActionButton {
+                                        horizontal-stretch: 1;
+                                        height: 36px;
+                                        label: "仅在发送时翻译（省 Token）";
+                                        base-color: root.desktop-edit-translate-mode == 1 ? Theme.accent-primary : Theme.accent-neutral;
+                                        hover-color: root.desktop-edit-translate-mode == 1 ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                        label-color: root.desktop-edit-translate-mode == 1 ? #09101a : Theme.text-primary;
+                                        clicked => { root.desktop-edit-translate-mode-changed(1); }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.desktop-edit-translate-mode == 0
+                                        ? "停手约 0.6 秒后自动重译草稿并实时更新上方译文预览；按 Enter 发送时直接发出最新译文。"
+                                        : "编辑与语音插入期间不额外调用翻译接口，按 Enter 或点击发送时按最新原文一次性翻译并发送。";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
                             }
 
                             Rectangle {

@@ -7,8 +7,8 @@ use tracing::{info, warn};
 use vrc_audio::{list_input_devices, list_output_devices};
 use vrc_core::{
     format_cny, format_hotkey_display, format_model_price_rate, format_tokens_compact,
-    is_modifier_vk, model_price_tooltip, AppConfig,
-    AudioConfig, DesktopModeConfig, HotkeySpec, HudKind, SpeakProviderConfig, TranslateCaptureMode,
+    is_modifier_vk, model_price_tooltip, AppConfig, AudioConfig, DesktopEditTranslateMode,
+    DesktopModeConfig, HotkeySpec, HudKind, SpeakProviderConfig, TranslateCaptureMode,
     TranslateMode, TranslateProviderConfig, UsageSnapshot, UsageStats, WindowAnchorMode,
 };
 use vrc_openvr::SteamVrBindingSnapshot;
@@ -46,6 +46,7 @@ pub enum SettingsAction {
     DesktopHotkeysChanged,
     DesktopOpacityChanged(f32),
     DesktopAlwaysOnTopChanged(bool),
+    DesktopEditTranslateModeChanged(DesktopEditTranslateMode),
     ResetDesktopWindow(HudKind),
     CloseVrOverlay,
     QuitForUpdate,
@@ -611,6 +612,10 @@ fn populate_desktop_ui(
     ui.set_desktop_opacity(opacity);
     ui.set_desktop_opacity_text(format!("{}%", (opacity * 100.0).round() as i32).into());
     ui.set_desktop_always_on_top(cfg.desktop.always_on_top);
+    ui.set_desktop_edit_translate_mode(match cfg.desktop.edit_translate_mode {
+        DesktopEditTranslateMode::AutoDebounce => 0,
+        DesktopEditTranslateMode::OnSendOnly => 1,
+    });
 }
 
 fn hotkey_slot_label(slot: i32) -> &'static str {
@@ -1392,6 +1397,30 @@ impl DesktopSettingsHost {
                 }
                 acts.borrow_mut()
                     .push(SettingsAction::DesktopAlwaysOnTopChanged(next));
+            });
+        }
+
+        // Callback: Desktop manual Speak edit translation timing mode
+        {
+            let ui_weak = host.ui.as_weak();
+            let cfg_rc = Rc::clone(&config);
+            let acts = Rc::clone(&actions);
+            host.ui.on_desktop_edit_translate_mode_changed(move |idx| {
+                let mode = if idx == 1 {
+                    DesktopEditTranslateMode::OnSendOnly
+                } else {
+                    DesktopEditTranslateMode::AutoDebounce
+                };
+                cfg_rc.borrow_mut().desktop.edit_translate_mode = mode;
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_desktop_edit_translate_mode(if mode == DesktopEditTranslateMode::OnSendOnly {
+                        1
+                    } else {
+                        0
+                    });
+                }
+                acts.borrow_mut()
+                    .push(SettingsAction::DesktopEditTranslateModeChanged(mode));
             });
         }
 

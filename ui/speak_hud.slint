@@ -117,6 +117,10 @@ export component SpeakHud inherits Window {
     in property <string> preview-text: "";
     in property <string> preview-translation-text: "";
     in property <string> preview-original-text: "";
+    in-out property <string> draft-text: "";
+    in property <string> translation-hint: "";
+    in property <bool> editable-mode: false;
+    in property <bool> editor-focused: false;
     in property <int> char-count: 0;
     in property <int> max-chars: 144;
     in property <bool> auto-send: true;
@@ -129,6 +133,17 @@ export component SpeakHud inherits Window {
     in property <string> send-hotkey-hint: "";
     in property <string> clear-hotkey-hint: "";
 
+    property <bool> has-translation-target: root.translate-en || root.translate-ja || root.translate-ko;
+    property <bool> auto-send-armed: root.editable-mode && root.auto-send && !root.locked && root.preview-text == "";
+    property <bool> is-editable: root.editable-mode && !root.locked && (!root.auto-send || root.preview-text == "");
+    property <bool> show-edit-translation-pane: root.is-editable && !root.auto-send && root.has-translation-target
+        && (root.preview-translation-text != "" || root.translation-hint != "");
+
+    out property <length> edit-area-x: draft-area.absolute-position.x;
+    out property <length> edit-area-y: draft-area.absolute-position.y;
+    out property <length> edit-area-width: draft-area.width;
+    out property <length> edit-area-height: draft-area.height;
+
     callback send-clicked;
     callback toggle-auto-send;
     callback toggle-translate-en;
@@ -140,6 +155,24 @@ export component SpeakHud inherits Window {
     callback toggle-lock;
     callback settings-clicked;
     callback drag-surface-pressed;
+    callback draft-edited(string);
+    callback draft-cursor-changed(length, length);
+
+    public function focus-draft() {
+        draft-input.focus();
+    }
+
+    public function clear-draft-focus() {
+        draft-input.clear-focus();
+    }
+
+    public function set-draft-selection(start: int, end: int) {
+        draft-input.set-selection-offsets(start, end);
+    }
+
+    public function draft-has-focus() -> bool {
+        return draft-input.has-focus;
+    }
 
     Rectangle {
         width: 100%;
@@ -278,16 +311,17 @@ export component SpeakHud inherits Window {
                 }
             }
 
-            // Preview area
+            // Preview / Editable Draft area
             Rectangle {
                 vertical-stretch: 1;
                 border-radius: 12px;
                 background: Theme.card-bg;
-                border-width: 1px;
-                border-color: Theme.border-color;
+                border-width: root.is-editable && root.editor-focused ? 1.5px : 1px;
+                border-color: root.is-editable && root.editor-focused ? Theme.border-active : Theme.border-color;
                 clip: true;
 
-                if root.preview-text == "" : Text {
+                // Read-only preview mode (VR mode, auto-send mode, or locked click-through mode)
+                if !root.is-editable && root.preview-text == "" : Text {
                     x: 16px;
                     y: 14px;
                     width: parent.width - 32px;
@@ -298,7 +332,7 @@ export component SpeakHud inherits Window {
                     wrap: word-wrap;
                 }
 
-                if root.preview-text != "" && (root.preview-translation-text != "" || root.preview-original-text != "") : VerticalLayout {
+                if !root.is-editable && root.preview-text != "" && (root.preview-translation-text != "" || root.preview-original-text != "") : VerticalLayout {
                     x: 16px;
                     y: 14px;
                     width: parent.width - 32px;
@@ -315,7 +349,7 @@ export component SpeakHud inherits Window {
 
                     if root.preview-original-text != "" : Text {
                         text: root.preview-original-text;
-                        color: (root.send-translation-only && (root.translate-en || root.translate-ja || root.translate-ko))
+                        color: (root.send-translation-only && root.has-translation-target)
                             ? Theme.text-secondary
                             : Theme.text-primary;
                         font-size: 24px;
@@ -323,7 +357,7 @@ export component SpeakHud inherits Window {
                     }
                 }
 
-                if root.preview-text != "" && root.preview-translation-text == "" && root.preview-original-text == "" : Text {
+                if !root.is-editable && root.preview-text != "" && root.preview-translation-text == "" && root.preview-original-text == "" : Text {
                     x: 16px;
                     y: 14px;
                     width: parent.width - 32px;
@@ -332,6 +366,134 @@ export component SpeakHud inherits Window {
                     color: Theme.text-primary;
                     font-size: 24px;
                     wrap: word-wrap;
+                }
+
+                // Editable draft layout (PC Desktop Mode when auto-send is OFF and unlocked)
+                VerticalLayout {
+                    visible: root.is-editable;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 6px;
+
+                    // Upper read-only translation preview pane (only when translation target enabled & non-empty)
+                    if root.show-edit-translation-pane : Rectangle {
+                        max-height: Math.max(44px, parent.height * 0.44);
+                        border-radius: 8px;
+                        background: #0d1526cc;
+                        border-width: 1px;
+                        border-color: #25344d;
+                        clip: true;
+
+                        trans-flick := Flickable {
+                            x: 10px;
+                            y: 6px;
+                            width: parent.width - 20px;
+                            height: parent.height - 12px;
+                            interactive: false;
+                            content-width: self.width;
+                            content-height: trans-col.preferred-height;
+
+                            trans-col := VerticalLayout {
+                                width: trans-flick.width;
+                                spacing: 2px;
+                                alignment: start;
+
+                                if root.preview-translation-text != "" : Text {
+                                    text: root.preview-translation-text;
+                                    color: Theme.text-primary;
+                                    font-size: 20px;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.translation-hint != "" : Text {
+                                    text: root.translation-hint;
+                                    color: Theme.text-muted;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    // Lower editable original-text input area (fills entire preview box when translation is off)
+                    draft-area := Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 44px;
+                        clip: true;
+
+                        // Consume clicks inside the editable area so they focus the editor instead of dragging the window.
+                        draft-bg-touch := TouchArea {
+                            enabled: root.is-editable;
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                    draft-input.focus();
+                                }
+                            }
+                        }
+
+                        if root.draft-text == "" : Text {
+                            x: 2px;
+                            y: 2px;
+                            width: parent.width - 4px;
+                            height: parent.height - 4px;
+                            text: root.editor-focused
+                                ? (root.auto-send-armed
+                                    ? "直接打字将自动关闭「自动发送」并进入编辑（Esc 退出）..."
+                                    : "输入文字（Enter 发送 / Shift+Enter 换行 / Esc 退出）...")
+                                : "等待语音输入，或点击此处直接打字...";
+                            color: Theme.text-muted;
+                            font-size: root.show-edit-translation-pane ? 20px : 22px;
+                            wrap: word-wrap;
+                        }
+
+                        draft-flick := Flickable {
+                            x: 2px;
+                            y: 2px;
+                            width: parent.width - 4px;
+                            height: parent.height - 4px;
+                            interactive: false;
+                            content-width: self.width;
+                            content-height: Math.max(self.height, draft-input.preferred-height + 8px);
+
+                            draft-input := TextInput {
+                                x: 0px;
+                                y: 0px;
+                                width: draft-flick.width;
+                                height: Math.max(draft-flick.height, self.preferred-height + 8px);
+                                enabled: root.is-editable;
+                                text <=> root.draft-text;
+                                color: (root.send-translation-only && root.has-translation-target)
+                                    ? Theme.text-secondary
+                                    : Theme.text-primary;
+                                font-size: root.show-edit-translation-pane ? 21px : 24px;
+                                single-line: false;
+                                wrap: word-wrap;
+                                selection-background-color: #38bdf866;
+                                selection-foreground-color: Theme.text-primary;
+                                edited => {
+                                    root.draft-edited(self.text);
+                                }
+                                cursor-position-changed(pos) => {
+                                    // Keep cursor scrolled inside viewport for multi-line drafts.
+                                    if (pos.y + draft-flick.content-y < 0px) {
+                                        draft-flick.content-y = -pos.y;
+                                    } else if (pos.y + 32px + draft-flick.content-y > draft-flick.height) {
+                                        draft-flick.content-y = Math.min(0px, draft-flick.height - pos.y - 32px);
+                                    }
+                                    root.draft-cursor-changed(
+                                        draft-flick.absolute-position.x + pos.x,
+                                        draft-flick.absolute-position.y + draft-flick.content-y + pos.y
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -389,7 +551,7 @@ export component SpeakHud inherits Window {
                     hotkey-hint: root.send-hotkey-hint;
                     base-color: Theme.accent-primary;
                     hover-color: Theme.accent-primary-hover;
-                    enabled: root.preview-text != "";
+                    enabled: root.is-editable ? (root.draft-text != "") : (root.preview-text != "");
                     clicked => { root.send-clicked(); }
                 }
 

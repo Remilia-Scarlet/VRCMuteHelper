@@ -22,31 +22,41 @@ use windows::Win32::Foundation::{
     CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC, HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, ScreenToClient, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
+    ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT,
+    COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING,
+    ISC_SHOWUICOMPOSITIONWINDOW, NI_COMPOSITIONSTR,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, TME_LEAVE,
-    TRACKMOUSEEVENT,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LEFT, VK_MENU, VK_PROCESSKEY, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, LoadCursorW, RegisterClassExW,
-    SetCursor, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT,
-    HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, HWND_MESSAGE,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, MA_ACTIVATE, MA_NOACTIVATE, SPI_GETWORKAREA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -142,6 +152,7 @@ impl EdgeFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CursorKind {
     Arrow,
+    IBeam,
     SizeAll,
     SizeWE,
     SizeNS,
@@ -184,6 +195,31 @@ fn is_in_header_drag_zone(hud: HudKind, lx: f32, ly: f32, w: f32) -> bool {
     }
 }
 
+/// High-level text editing, keyboard, and IME events produced by a focusable desktop overlay
+/// in strict Win32 arrival (FIFO) order so rapid IME commits followed by punctuation/navigation
+/// keys never reorder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayTextEvent {
+    FocusChanged(bool),
+    SubmitRequested,
+    EscapeRequested,
+    NewlineRequested,
+    KeyDown {
+        vk: u16,
+        ctrl_down: bool,
+    },
+    KeyUp {
+        vk: u16,
+        ctrl_down: bool,
+    },
+    CharInput(char),
+    ImeStart,
+    ImePreedit(String),
+    ImeCommit(String),
+    ImeEnd,
+    EditorPointerDown,
+}
+
 #[derive(Debug, Clone)]
 enum OverlayEvent {
     MouseMoved(f32, f32),
@@ -193,6 +229,25 @@ enum OverlayEvent {
     MouseRightUp,
     MouseLeave,
     MouseWheel(f32, f32, i32),
+    FocusChanged(bool),
+    KeyDown {
+        vk: u16,
+        ctrl_down: bool,
+        alt_down: bool,
+        shift_down: bool,
+    },
+    KeyUp {
+        vk: u16,
+        ctrl_down: bool,
+    },
+    CharInput {
+        ch: char,
+        ctrl_down: bool,
+    },
+    ImeStart,
+    ImePreedit(String),
+    ImeCommit(String),
+    ImeEnd,
 }
 
 struct OverlayWndState {
@@ -200,22 +255,134 @@ struct OverlayWndState {
     last_mouse: (f32, f32),
     tracking_leave: bool,
     cursor: CursorKind,
+    width: u32,
+    height: u32,
+    allow_text_edit: bool,
+    /// Client-area rectangle `(x, y, w, h)` of the editable text input box.
+    edit_rect: (f32, f32, f32, f32),
+    /// Caret top-left coordinate `(x, y)` in client pixels for positioning the Windows IME candidate box.
+    ime_caret_pos: (i32, i32),
+    has_focus: bool,
+    ime_composing: bool,
+    prev_foreground: isize,
+    pending_high_surrogate: Option<u16>,
 }
 
 impl OverlayWndState {
-    fn new() -> Self {
+    fn new(width: u32, height: u32) -> Self {
         Self {
             events: Vec::with_capacity(32),
             last_mouse: (0.0, 0.0),
             tracking_leave: false,
             cursor: CursorKind::Arrow,
+            width,
+            height,
+            allow_text_edit: false,
+            edit_rect: (0.0, 0.0, 0.0, 0.0),
+            ime_caret_pos: (24, 96),
+            has_focus: false,
+            ime_composing: false,
+            prev_foreground: 0,
+            pending_high_surrogate: None,
         }
+    }
+
+    fn point_in_edit_rect(&self, x: f32, y: f32) -> bool {
+        if !self.allow_text_edit {
+            return false;
+        }
+        let (rx, ry, rw, rh) = self.edit_rect;
+        if rw <= 0.0 || rh <= 0.0 {
+            return false;
+        }
+        x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
+    }
+}
+
+fn is_vk_down(vk: i32) -> bool {
+    unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+fn is_ctrl_down() -> bool {
+    is_vk_down(VK_CONTROL.0 as i32)
+}
+
+fn is_alt_down() -> bool {
+    is_vk_down(VK_MENU.0 as i32)
+}
+
+fn is_shift_down() -> bool {
+    is_vk_down(VK_SHIFT.0 as i32)
+}
+
+unsafe fn update_ime_window_pos(hwnd: HWND, caret: (i32, i32)) {
+    let himc = ImmGetContext(hwnd);
+    if himc.is_invalid() {
+        return;
+    }
+    let comp = COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT {
+            x: caret.0,
+            y: caret.1,
+        },
+        rcArea: RECT::default(),
+    };
+    let _ = ImmSetCompositionWindow(himc, &comp);
+
+    let cand = CANDIDATEFORM {
+        dwIndex: 0,
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: POINT {
+            x: caret.0,
+            y: caret.1 + 26,
+        },
+        rcArea: RECT {
+            left: caret.0,
+            top: caret.1,
+            right: caret.0 + 2,
+            bottom: caret.1 + 28,
+        },
+    };
+    let _ = ImmSetCandidateWindow(himc, &cand);
+    let _ = ImmReleaseContext(hwnd, himc);
+}
+
+unsafe fn read_ime_comp_string(himc: HIMC, index: IME_COMPOSITION_STRING) -> Option<String> {
+    let byte_len = ImmGetCompositionStringW(himc, index, None, 0);
+    if byte_len < 0 {
+        return None;
+    }
+    if byte_len == 0 {
+        return Some(String::new());
+    }
+    let u16_cap = (byte_len as usize + 1) / 2;
+    let mut buf = vec![0u16; u16_cap];
+    let copied = ImmGetCompositionStringW(
+        himc,
+        index,
+        Some(buf.as_mut_ptr().cast::<c_void>()),
+        byte_len as u32,
+    );
+    if copied < 0 {
+        return None;
+    }
+    let u16_len = (copied as usize / 2).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..u16_len]))
+}
+
+unsafe fn cancel_active_ime(hwnd: HWND) {
+    let himc = ImmGetContext(hwnd);
+    if !himc.is_invalid() {
+        let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        let _ = ImmReleaseContext(hwnd, himc);
     }
 }
 
 unsafe fn set_win32_cursor(kind: CursorKind) {
     let id = match kind {
         CursorKind::Arrow => IDC_ARROW,
+        CursorKind::IBeam => IDC_IBEAM,
         CursorKind::SizeAll => IDC_SIZEALL,
         CursorKind::SizeWE => IDC_SIZEWE,
         CursorKind::SizeNS => IDC_SIZENS,
@@ -240,7 +407,150 @@ unsafe extern "system" fn overlay_wnd_proc(
     let state = &mut *ptr;
 
     match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            if state.allow_text_edit {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                    let cx = pt.x as f32;
+                    let cy = pt.y as f32;
+                    let edges =
+                        classify_edges(cx, cy, state.width as f32, state.height as f32);
+                    if !edges.any() && state.point_in_edit_rect(cx, cy) {
+                        if !state.has_focus {
+                            let fg = GetForegroundWindow();
+                            let fg_raw = fg.0 as isize;
+                            if fg_raw != 0 && fg_raw != hwnd.0 as isize {
+                                state.prev_foreground = fg_raw;
+                            }
+                        }
+                        return LRESULT(MA_ACTIVATE as isize);
+                    }
+                }
+            }
+            LRESULT(MA_NOACTIVATE as isize)
+        }
+        WM_SETFOCUS => {
+            state.has_focus = true;
+            state.pending_high_surrogate = None;
+            update_ime_window_pos(hwnd, state.ime_caret_pos);
+            state.events.push(OverlayEvent::FocusChanged(true));
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            state.has_focus = false;
+            state.ime_composing = false;
+            state.pending_high_surrogate = None;
+            state.events.push(OverlayEvent::FocusChanged(false));
+            LRESULT(0)
+        }
+        WM_IME_SETCONTEXT => {
+            // Suppress legacy OS floating composition window so preedit renders inline in Slint,
+            // while keeping the native IME candidate list popup positioned next to the caret.
+            let filtered = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
+            DefWindowProcW(hwnd, msg, wparam, filtered)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            if !state.allow_text_edit {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            state.ime_composing = true;
+            update_ime_window_pos(hwnd, state.ime_caret_pos);
+            state.events.push(OverlayEvent::ImeStart);
+            LRESULT(0)
+        }
+        WM_IME_COMPOSITION => {
+            if !state.allow_text_edit {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            update_ime_window_pos(hwnd, state.ime_caret_pos);
+            let flags = lparam.0 as u32;
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() {
+                if (flags & GCS_RESULTSTR.0) != 0 {
+                    if let Some(committed) = read_ime_comp_string(himc, GCS_RESULTSTR) {
+                        if !committed.is_empty() {
+                            state.events.push(OverlayEvent::ImeCommit(committed));
+                        }
+                    }
+                }
+                if (flags & GCS_COMPSTR.0) != 0 {
+                    if let Some(preedit) = read_ime_comp_string(himc, GCS_COMPSTR) {
+                        state.events.push(OverlayEvent::ImePreedit(preedit));
+                    }
+                } else if flags == 0 {
+                    state.events.push(OverlayEvent::ImePreedit(String::new()));
+                }
+                let _ = ImmReleaseContext(hwnd, himc);
+            }
+            LRESULT(0)
+        }
+        WM_IME_ENDCOMPOSITION => {
+            state.ime_composing = false;
+            if state.allow_text_edit {
+                state.events.push(OverlayEvent::ImeEnd);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN => {
+            if !state.has_focus || !state.allow_text_edit {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let vk = wparam.0 as u16;
+            if vk == VK_PROCESSKEY.0 || state.ime_composing {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            state.events.push(OverlayEvent::KeyDown {
+                vk,
+                ctrl_down: is_ctrl_down(),
+                alt_down: is_alt_down(),
+                shift_down: is_shift_down(),
+            });
+            LRESULT(0)
+        }
+        WM_KEYUP => {
+            if !state.has_focus || !state.allow_text_edit {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let vk = wparam.0 as u16;
+            if vk == VK_PROCESSKEY.0 || state.ime_composing {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            state.events.push(OverlayEvent::KeyUp {
+                vk,
+                ctrl_down: is_ctrl_down(),
+            });
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if !state.has_focus || !state.allow_text_edit || state.ime_composing {
+                return LRESULT(0);
+            }
+            let code = wparam.0 as u32;
+            // Recombine UTF-16 surrogate pairs (e.g. Win+. emoji picker).
+            if (0xD800..=0xDBFF).contains(&code) {
+                state.pending_high_surrogate = Some(code as u16);
+                return LRESULT(0);
+            }
+            let decoded_char = if (0xDC00..=0xDFFF).contains(&code) {
+                if let Some(hi) = state.pending_high_surrogate.take() {
+                    let pair = [hi, code as u16];
+                    char::decode_utf16(pair.into_iter()).next().and_then(Result::ok)
+                } else {
+                    None
+                }
+            } else {
+                state.pending_high_surrogate = None;
+                char::from_u32(code)
+            };
+            if let Some(ch) = decoded_char {
+                state.events.push(OverlayEvent::CharInput {
+                    ch,
+                    ctrl_down: is_ctrl_down(),
+                });
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => LRESULT(0),
         WM_DESTROY => LRESULT(0),
         WM_SETCURSOR => {
@@ -335,6 +645,8 @@ pub struct OverlayTickResult {
     pub committed_rect: Option<(i32, i32, u32, u32)>,
     /// Current resize-border highlight state (`true` when hovering or dragging a resize edge).
     pub resize_highlight: bool,
+    /// Ordered text-editing / IME / focus events captured during this tick.
+    pub text_events: Vec<OverlayTextEvent>,
 }
 
 /// A borderless, per-pixel alpha transparent floating Win32 window hosting a Slint HUD.
@@ -416,7 +728,7 @@ impl LayeredHudWindow {
                 return Err(anyhow!("CreateWindowExW returned null HWND for desktop overlay"));
             }
 
-            let mut state = Box::new(OverlayWndState::new());
+            let mut state = Box::new(OverlayWndState::new(width, height));
             let state_ptr = (&mut *state) as *mut OverlayWndState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
@@ -470,6 +782,9 @@ impl LayeredHudWindow {
             } else {
                 self.drag = None;
                 self.state.tracking_leave = false;
+                if self.state.has_focus {
+                    self.exit_text_edit_and_restore_focus();
+                }
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
@@ -511,12 +826,101 @@ impl LayeredHudWindow {
         self.visible && !self.click_through && self.state.tracking_leave
     }
 
+    /// Returns `true` when this desktop overlay currently owns Win32 keyboard focus.
+    pub fn has_focus(&self) -> bool {
+        self.visible && !self.click_through && self.state.has_focus
+    }
+
+    /// Enable or disable click-to-activate text editing on this overlay (used by desktop Speak HUD
+    /// when `auto_send` is off and the window is unlocked).
+    pub fn set_text_edit_enabled(&mut self, enabled: bool) {
+        let effective = enabled && self.hud == HudKind::Speak && !self.click_through;
+        if self.state.allow_text_edit == effective {
+            return;
+        }
+        if !effective && self.state.has_focus {
+            self.exit_text_edit_and_restore_focus();
+        }
+        self.state.allow_text_edit = effective;
+        unsafe {
+            let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
+            let next = if effective {
+                cur & !(WS_EX_NOACTIVATE.0 as i32)
+            } else {
+                cur | (WS_EX_NOACTIVATE.0 as i32)
+            };
+            if next != cur {
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, next);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    /// Update the client-area rectangle `(x, y, w, h)` of the editable text box so only clicks
+    /// inside this region activate the overlay and display an I-beam cursor.
+    pub fn set_edit_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.state.edit_rect = (x, y, w, h);
+    }
+
+    /// Update the caret position in client-area logical pixels for positioning the Windows IME
+    /// composition/candidate popup next to the active text cursor.
+    pub fn set_ime_caret_pos(&mut self, x: i32, y: i32) {
+        let clamped_x = x.clamp(8, (self.width as i32 - 16).max(8));
+        let clamped_y = y.clamp(8, (self.height as i32 - 16).max(8));
+        if self.state.ime_caret_pos == (clamped_x, clamped_y) {
+            return;
+        }
+        self.state.ime_caret_pos = (clamped_x, clamped_y);
+        if self.state.has_focus {
+            unsafe {
+                update_ime_window_pos(self.hwnd, self.state.ime_caret_pos);
+            }
+        }
+    }
+
+    /// Exit text editing cleanly, cancel any active IME composition, and return foreground focus
+    /// to the previously active application window (typically VRChat).
+    pub fn exit_text_edit_and_restore_focus(&mut self) {
+        unsafe {
+            cancel_active_ime(self.hwnd);
+            self.state.ime_composing = false;
+            self.state.pending_high_surrogate = None;
+            let prev_raw = self.state.prev_foreground;
+            self.state.prev_foreground = 0;
+            if prev_raw != 0 && prev_raw != self.hwnd.0 as isize {
+                let prev = HWND(prev_raw as *mut c_void);
+                if IsWindow(Some(prev)).as_bool() && IsWindowVisible(prev).as_bool() {
+                    let _ = SetForegroundWindow(prev);
+                    return;
+                }
+            }
+            if self.state.has_focus {
+                // Fallback when no previous foreground window is available: release Win32 keyboard
+                // focus explicitly so WM_KILLFOCUS fires and subsequent clicks trigger WM_SETFOCUS.
+                let _ = SetFocus(None);
+                self.state.has_focus = false;
+            }
+        }
+    }
+
     pub fn set_click_through(&mut self, click_through: bool, surface: &OffscreenSurface) {
         if self.click_through == click_through {
             return;
         }
         self.click_through = click_through;
         if click_through {
+            if self.state.has_focus {
+                self.exit_text_edit_and_restore_focus();
+            }
+            self.state.allow_text_edit = false;
             self.drag = None;
             self.resize_highlight = false;
             self.state.cursor = CursorKind::Arrow;
@@ -526,7 +930,7 @@ impl LayeredHudWindow {
         unsafe {
             let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
             let next = if click_through {
-                cur | (WS_EX_TRANSPARENT.0 as i32)
+                cur | (WS_EX_TRANSPARENT.0 as i32) | (WS_EX_NOACTIVATE.0 as i32)
             } else {
                 cur & !(WS_EX_TRANSPARENT.0 as i32)
             };
@@ -557,6 +961,8 @@ impl LayeredHudWindow {
         self.y = y;
         self.width = width.clamp(min_w, MAX_OVERLAY_W);
         self.height = height.clamp(min_h, MAX_OVERLAY_H);
+        self.state.width = self.width;
+        self.state.height = self.height;
         surface.resize(self.width, self.height);
         self.force_present = true;
         unsafe {
@@ -586,6 +992,7 @@ impl LayeredHudWindow {
         let mut out = OverlayTickResult {
             committed_rect: None,
             resize_highlight: self.resize_highlight,
+            text_events: Vec::new(),
         };
 
         let events = std::mem::take(&mut self.state.events);
@@ -607,6 +1014,9 @@ impl LayeredHudWindow {
                                 self.resize_highlight = true;
                             } else if is_in_header_drag_zone(self.hud, lx, ly, self.width as f32) {
                                 self.state.cursor = CursorKind::SizeAll;
+                                self.resize_highlight = false;
+                            } else if self.state.point_in_edit_rect(lx, ly) {
+                                self.state.cursor = CursorKind::IBeam;
                                 self.resize_highlight = false;
                             } else {
                                 self.state.cursor = CursorKind::Arrow;
@@ -631,6 +1041,9 @@ impl LayeredHudWindow {
                                 surface.inject_pointer_exited();
                             }
                         } else {
+                            if self.state.point_in_edit_rect(lx, ly) {
+                                out.text_events.push(OverlayTextEvent::EditorPointerDown);
+                            }
                             drag_surface_flag.set(false);
                             surface.inject_pointer_moved(lx, ly);
                             surface.inject_pointer_pressed(lx, ly);
@@ -683,6 +1096,58 @@ impl LayeredHudWindow {
                             surface.inject_pointer_scrolled(lx, ly, 0.0, steps as f32 * 40.0);
                         }
                     }
+                    OverlayEvent::FocusChanged(active) => {
+                        surface.inject_window_active(active);
+                        if !active {
+                            surface.inject_key_released(vrc_render::SharedString::from(
+                                vrc_render::Key::Control,
+                            ));
+                            surface.inject_key_released(vrc_render::SharedString::from(
+                                vrc_render::Key::Shift,
+                            ));
+                        }
+                        out.text_events.push(OverlayTextEvent::FocusChanged(active));
+                    }
+                    OverlayEvent::KeyDown {
+                        vk,
+                        ctrl_down,
+                        alt_down,
+                        shift_down,
+                    } => {
+                        if vk == VK_ESCAPE.0 && !ctrl_down && !alt_down {
+                            out.text_events.push(OverlayTextEvent::EscapeRequested);
+                        } else if vk == VK_RETURN.0 && !ctrl_down && !alt_down {
+                            if shift_down {
+                                out.text_events.push(OverlayTextEvent::NewlineRequested);
+                            } else {
+                                out.text_events.push(OverlayTextEvent::SubmitRequested);
+                            }
+                        } else {
+                            out.text_events.push(OverlayTextEvent::KeyDown { vk, ctrl_down });
+                        }
+                    }
+                    OverlayEvent::KeyUp { vk, ctrl_down } => {
+                        if vk != VK_RETURN.0 && vk != VK_ESCAPE.0 {
+                            out.text_events.push(OverlayTextEvent::KeyUp { vk, ctrl_down });
+                        }
+                    }
+                    OverlayEvent::CharInput { ch, ctrl_down } => {
+                        if !ctrl_down && !ch.is_control() {
+                            out.text_events.push(OverlayTextEvent::CharInput(ch));
+                        }
+                    }
+                    OverlayEvent::ImeStart => {
+                        out.text_events.push(OverlayTextEvent::ImeStart);
+                    }
+                    OverlayEvent::ImePreedit(text) => {
+                        out.text_events.push(OverlayTextEvent::ImePreedit(text));
+                    }
+                    OverlayEvent::ImeCommit(text) => {
+                        out.text_events.push(OverlayTextEvent::ImeCommit(text));
+                    }
+                    OverlayEvent::ImeEnd => {
+                        out.text_events.push(OverlayTextEvent::ImeEnd);
+                    }
                 }
             }
         }
@@ -700,6 +1165,19 @@ impl LayeredHudWindow {
 
         out.resize_highlight = self.resize_highlight;
         out
+    }
+
+    /// Re-render and upload the layered window immediately if post-tick UI updates (such as
+    /// inline IME preedit/commit or speech insertion) marked the Slint surface dirty.
+    pub fn present_if_dirty(&mut self, surface: &mut OffscreenSurface) {
+        if !self.visible {
+            return;
+        }
+        let (sw, sh) = (surface.width(), surface.height());
+        if let Some(rgba) = surface.render_if_needed() {
+            self.present_rgba(sw, sh, rgba);
+            self.force_present = false;
+        }
     }
 
     fn update_drag(&mut self, drag: ActiveDrag, surface: &mut OffscreenSurface) {
@@ -773,6 +1251,8 @@ impl LayeredHudWindow {
                 self.y = ny;
                 self.width = nw;
                 self.height = nh;
+                self.state.width = nw;
+                self.state.height = nh;
 
                 if self.last_live_resize.elapsed() >= OVERLAY_LIVE_RESIZE_INTERVAL {
                     surface.resize(nw, nh);
@@ -913,6 +1393,49 @@ impl Drop for LayeredHudWindow {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+pub fn map_vk_to_slint_key(vk: u16, ctrl_down: bool) -> Option<vrc_render::SharedString> {
+    use vrc_render::{Key, SharedString};
+
+    let special = match vk {
+        x if x == VK_CONTROL.0 => Some(Key::Control),
+        x if x == VK_SHIFT.0 => Some(Key::Shift),
+        x if x == VK_BACK.0 => Some(Key::Backspace),
+        x if x == VK_DELETE.0 => Some(Key::Delete),
+        x if x == VK_RETURN.0 => Some(Key::Return),
+        x if x == VK_ESCAPE.0 => Some(Key::Escape),
+        x if x == VK_TAB.0 => Some(Key::Tab),
+        x if x == VK_LEFT.0 => Some(Key::LeftArrow),
+        x if x == VK_RIGHT.0 => Some(Key::RightArrow),
+        x if x == VK_UP.0 => Some(Key::UpArrow),
+        x if x == VK_DOWN.0 => Some(Key::DownArrow),
+        x if x == VK_HOME.0 => Some(Key::Home),
+        x if x == VK_END.0 => Some(Key::End),
+        _ => None,
+    };
+    if let Some(k) = special {
+        return Some(SharedString::from(k));
+    }
+    if ctrl_down && (0x41..=0x5A).contains(&vk) {
+        let lower = (vk as u8 + 32) as char;
+        return Some(SharedString::from(lower.to_string()));
+    }
+    None
+}
+
+pub fn is_nav_or_edit_vk(vk: u16, ctrl_down: bool) -> bool {
+    matches!(
+        vk,
+        x if x == VK_BACK.0
+            || x == VK_DELETE.0
+            || x == VK_LEFT.0
+            || x == VK_RIGHT.0
+            || x == VK_UP.0
+            || x == VK_DOWN.0
+            || x == VK_HOME.0
+            || x == VK_END.0
+    ) || (ctrl_down && matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x5A | 0x59))
 }
 
 fn cursor_screen_pos() -> Option<(i32, i32)> {

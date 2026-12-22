@@ -417,6 +417,22 @@ impl DesktopWindowRect {
     }
 }
 
+/// Controls when manual Speak draft edits in Desktop Mode trigger translation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopEditTranslateMode {
+    /// Automatically re-translate the edited draft after a short typing pause (~600ms) for live preview.
+    AutoDebounce,
+    /// Skip live re-translation while editing and translate once when sending to Chatbox.
+    OnSendOnly,
+}
+
+impl Default for DesktopEditTranslateMode {
+    fn default() -> Self {
+        Self::AutoDebounce
+    }
+}
+
 /// Configuration for VRChat Desktop Mode (non-VR floating layered overlays + global hotkeys).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -435,6 +451,8 @@ pub struct DesktopModeConfig {
     pub opacity: f32,
     /// Keep desktop overlays always-on-top (`HWND_TOPMOST`).
     pub always_on_top: bool,
+    /// When to re-translate manual Speak draft edits in Desktop Mode (`auto_debounce` or `on_send_only`).
+    pub edit_translate_mode: DesktopEditTranslateMode,
     pub speak: DesktopWindowRect,
     pub translate: DesktopWindowRect,
 }
@@ -449,6 +467,7 @@ impl Default for DesktopModeConfig {
             hotkey_clear_draft: "Backspace".to_string(),
             opacity: 0.90,
             always_on_top: true,
+            edit_translate_mode: DesktopEditTranslateMode::default(),
             speak: DesktopWindowRect::speak_default(),
             translate: DesktopWindowRect::translate_default(),
         }
@@ -590,6 +609,10 @@ mod tests {
         assert_eq!(cfg.desktop.hotkey_toggle_translate, "Alt+2");
         assert_eq!(cfg.desktop.hotkey_toggle_click_through, "Alt+3");
         assert!(cfg.desktop.always_on_top);
+        assert_eq!(
+            cfg.desktop.edit_translate_mode,
+            DesktopEditTranslateMode::AutoDebounce
+        );
         assert!((cfg.desktop.opacity - 0.90).abs() < 1e-6);
         assert!(!cfg.desktop.speak.locked);
         assert!(!cfg.desktop.translate.locked);

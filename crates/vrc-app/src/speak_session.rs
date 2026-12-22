@@ -8,8 +8,8 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use vrc_audio::{start_mic_capture, AudioEvent, MicCaptureHandle};
 use vrc_core::{
-    AppConfig, AudioConfig, OscClient, OscConfig, SharedUsageStore, SpeakProviderConfig,
-    UsageSnapshot,
+    AppConfig, AudioConfig, DesktopEditTranslateMode, OscClient, OscConfig, SharedUsageStore,
+    SpeakProviderConfig, UsageSnapshot,
 };
 use vrc_render::{Model, ModelRc, SpeakHudHost, VecModel};
 use vrc_speech::{
@@ -23,6 +23,8 @@ pub const WAVEFORM_BAR_COUNT: usize = 14;
 const PCM_AGGREGATE_BYTES: usize = 2048;
 /// Maximum transient reconnect attempts before resting until next speech onset.
 const MAX_RECONNECT_ATTEMPTS: u32 = 4;
+/// Debounce delay after manual typing stops before triggering live re-translation preview.
+const MANUAL_EDIT_TRANSLATE_DEBOUNCE: Duration = Duration::from_millis(600);
 /// Retention window during which the previous utterance stays on line 1 (`prev\ncurr`)
 /// so a short follow-up utterance does not immediately wipe it out in VRChat's Chatbox.
 pub const CHATBOX_PREV_RETENTION: Duration = Duration::from_secs(10);
@@ -497,6 +499,17 @@ pub enum SpeakCommand {
     SetAutoSend(bool),
     SetTranslateTargets(SpeakTranslateTargets),
     SetSendTranslationOnly(bool),
+    SetManualEditMode {
+        enabled: bool,
+        translate_mode: DesktopEditTranslateMode,
+    },
+    SyncManualDraft {
+        text: String,
+        translate_now: bool,
+        translate_debounced: bool,
+    },
+    SetManualLimitReached(bool),
+    SendManualDraft(String),
     UpdateProviderConfig(SpeakProviderConfig),
     UpdateAudioConfig(AudioConfig),
     ResetUsage,
@@ -521,6 +534,20 @@ pub enum SpeakUiUpdate {
         text: String,
         translation_text: String,
         original_text: String,
+        char_count: usize,
+    },
+    /// Fine-grained speech delta for desktop manual editable input (inserted at active caret).
+    SpeechChunk {
+        generation: u64,
+        session_id: u64,
+        text: String,
+        is_final: bool,
+    },
+    /// Live translation preview / hint update for desktop manual editable mode without clobbering draft text.
+    ManualTranslationPreview {
+        generation: u64,
+        translation_text: String,
+        hint: String,
         char_count: usize,
     },
     ChatboxSent(String),
@@ -697,6 +724,15 @@ pub struct SpeakSessionManager {
 
     transcript: SpeakTranscriptBuffer,
     preview_utterances: Vec<PreviewUtterance>,
+    manual_edit_mode: bool,
+    edit_translate_mode: DesktopEditTranslateMode,
+    manual_draft_text: String,
+    manual_cached_orig: String,
+    manual_cached_translations: Vec<(&'static str, String)>,
+    manual_translation_dirty: bool,
+    manual_latest_translate_job_id: Option<u64>,
+    manual_translate_deadline: Option<Instant>,
+    manual_active_partials: Vec<(u64, String)>,
     speech_open: bool,
     limit_reached: bool,
     idle_sleep_deadline: Option<Instant>,
@@ -759,6 +795,15 @@ impl SpeakSessionManager {
             translate_cancels: Vec::new(),
             transcript: SpeakTranscriptBuffer::default(),
             preview_utterances: Vec::new(),
+            manual_edit_mode: false,
+            edit_translate_mode: DesktopEditTranslateMode::default(),
+            manual_draft_text: String::new(),
+            manual_cached_orig: String::new(),
+            manual_cached_translations: Vec::new(),
+            manual_translation_dirty: false,
+            manual_latest_translate_job_id: None,
+            manual_translate_deadline: None,
+            manual_active_partials: Vec::new(),
             speech_open: false,
             limit_reached: false,
             idle_sleep_deadline: None,
@@ -782,6 +827,12 @@ impl SpeakSessionManager {
                     None => std::future::pending::<()>().await,
                 }
             };
+            let manual_translate_sleep = async {
+                match self.manual_translate_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             let recv_audio = async {
                 match self.audio_rx.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -799,6 +850,14 @@ impl SpeakSessionManager {
                         Some(SpeakCommand::SendText(text)) => self.handle_send_text(text),
                         Some(SpeakCommand::SetAutoSend(enabled)) => {
                             self.auto_send = enabled;
+                            if enabled {
+                                self.clear_manual_draft_state();
+                            } else if self.manual_edit_mode {
+                                // Clear legacy read-only transcript/preview buffers so desktop
+                                // manual SpeechChunk updates start cleanly without duplication.
+                                self.transcript.clear();
+                                self.preview_utterances.clear();
+                            }
                             info!(auto_send = enabled, "Updated Speak auto-send mode");
                         }
                         Some(SpeakCommand::SetTranslateTargets(targets)) => {
@@ -811,7 +870,30 @@ impl SpeakSessionManager {
                                 send_translation_only = enabled,
                                 "Updated Speak send-translation-only mode"
                             );
-                            self.emit_transcript();
+                            if self.is_desktop_manual_edit_active() {
+                                self.emit_manual_translation_preview(self.current_manual_hint());
+                            } else {
+                                self.emit_transcript();
+                            }
+                        }
+                        Some(SpeakCommand::SetManualEditMode {
+                            enabled,
+                            translate_mode,
+                        }) => {
+                            self.handle_set_manual_edit_mode(enabled, translate_mode);
+                        }
+                        Some(SpeakCommand::SyncManualDraft {
+                            text,
+                            translate_now,
+                            translate_debounced,
+                        }) => {
+                            self.handle_sync_manual_draft(text, translate_now, translate_debounced);
+                        }
+                        Some(SpeakCommand::SetManualLimitReached(reached)) => {
+                            self.handle_set_manual_limit_reached(reached);
+                        }
+                        Some(SpeakCommand::SendManualDraft(text)) => {
+                            self.handle_send_manual_draft(text);
                         }
                         Some(SpeakCommand::UpdateProviderConfig(new_cfg)) => {
                             self.handle_update_provider_config(new_cfg);
@@ -858,6 +940,10 @@ impl SpeakSessionManager {
                         self.spawn_stt_session();
                     }
                 }
+                _ = manual_translate_sleep => {
+                    self.manual_translate_deadline = None;
+                    self.trigger_manual_draft_translation_preview();
+                }
             }
         }
     }
@@ -873,6 +959,271 @@ impl SpeakSessionManager {
 
     fn is_translation_only_active(&self) -> bool {
         self.send_translation_only && self.translate_targets.any()
+    }
+
+    fn is_desktop_manual_edit_active(&self) -> bool {
+        self.manual_edit_mode && !self.auto_send
+    }
+
+    fn clear_manual_draft_state(&mut self) {
+        self.manual_draft_text.clear();
+        self.manual_cached_orig.clear();
+        self.manual_cached_translations.clear();
+        self.manual_translation_dirty = false;
+        self.manual_latest_translate_job_id = None;
+        self.manual_translate_deadline = None;
+        self.manual_active_partials.clear();
+    }
+
+    fn cancel_in_flight_preview_translations(&mut self) {
+        for (_, cancel_tx) in self.translate_cancels.drain(..) {
+            let _ = cancel_tx.send(true);
+        }
+        self.manual_latest_translate_job_id = None;
+    }
+
+    fn ordered_manual_cached_translations(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for code in self.translate_targets.enabled_codes() {
+            if let Some((_, text)) = self.manual_cached_translations.iter().find(|(c, _)| *c == code)
+            {
+                let t = text.trim();
+                if !t.is_empty() {
+                    out.push((code, t.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    fn manual_cached_covers_all_targets(&self, orig_trimmed: &str) -> bool {
+        if self.manual_translation_dirty || self.manual_cached_orig != orig_trimmed {
+            return false;
+        }
+        self.translate_targets.enabled_codes().iter().all(|code| {
+            self.manual_cached_translations
+                .iter()
+                .any(|(c, t)| c == code && !t.trim().is_empty())
+        })
+    }
+
+    fn compute_manual_char_count(&self, translation_text: &str) -> usize {
+        if self.is_translation_only_active() {
+            translation_text.chars().count()
+        } else if !translation_text.is_empty() && !self.manual_draft_text.is_empty() {
+            translation_text.chars().count() + 1 + self.manual_draft_text.chars().count()
+        } else if !translation_text.is_empty() {
+            translation_text.chars().count()
+        } else {
+            self.manual_draft_text.chars().count()
+        }
+    }
+
+    fn current_manual_hint(&self) -> String {
+        if !self.translate_targets.any() || self.manual_draft_text.trim().is_empty() {
+            return String::new();
+        }
+        if self.edit_translate_mode == DesktopEditTranslateMode::OnSendOnly {
+            return "已开启「仅在发送时翻译」，发送时将自动翻译".to_string();
+        }
+        if self.manual_latest_translate_job_id.is_some() {
+            return "正在翻译...".to_string();
+        }
+        if self.manual_translate_deadline.is_some() {
+            return "停手后将自动重译...".to_string();
+        }
+        String::new()
+    }
+
+    fn emit_manual_translation_preview(&self, hint: String) {
+        let ordered = self.ordered_manual_cached_translations();
+        let trans_u = ChatboxUtterance::new("", &ordered);
+        let translation_text = format_grouped_translations_only(std::slice::from_ref(&trans_u));
+        let char_count = self.compute_manual_char_count(&translation_text);
+        let _ = self.ui_tx.send(SpeakUiUpdate::ManualTranslationPreview {
+            generation: self.generation,
+            translation_text,
+            hint,
+            char_count,
+        });
+    }
+
+    fn handle_set_manual_edit_mode(
+        &mut self,
+        enabled: bool,
+        translate_mode: DesktopEditTranslateMode,
+    ) {
+        let prev_mode = self.edit_translate_mode;
+        self.manual_edit_mode = enabled;
+        self.edit_translate_mode = translate_mode;
+        info!(
+            manual_edit_mode = enabled,
+            ?translate_mode,
+            "Updated desktop Speak manual edit mode"
+        );
+        if !enabled {
+            self.clear_manual_draft_state();
+            return;
+        }
+        if !self.is_desktop_manual_edit_active() {
+            return;
+        }
+        if prev_mode != translate_mode && self.translate_targets.any() && !self.manual_draft_text.trim().is_empty() {
+            match translate_mode {
+                DesktopEditTranslateMode::OnSendOnly => {
+                    self.manual_translate_deadline = None;
+                    self.cancel_in_flight_preview_translations();
+                    self.manual_cached_translations.clear();
+                    self.manual_translation_dirty = true;
+                    self.emit_manual_translation_preview(
+                        "已开启「仅在发送时翻译」，发送时将自动翻译".to_string(),
+                    );
+                }
+                DesktopEditTranslateMode::AutoDebounce => {
+                    self.manual_translation_dirty = true;
+                    self.trigger_manual_draft_translation_preview();
+                }
+            }
+        }
+    }
+
+    fn handle_sync_manual_draft(
+        &mut self,
+        text: String,
+        translate_now: bool,
+        translate_debounced: bool,
+    ) {
+        self.manual_draft_text = text;
+        let trimmed = self.manual_draft_text.trim().to_string();
+
+        if self.limit_reached
+            && (self.is_translation_only_active()
+                || self.manual_draft_text.chars().count() < self.max_chars)
+        {
+            self.limit_reached = false;
+            if self.listening && self.mic.is_some() && !self.fatal_error_latched {
+                self.emit_status("待命", 0, false);
+            }
+        }
+
+        if !self.is_desktop_manual_edit_active() {
+            return;
+        }
+
+        if !self.translate_targets.any() || trimmed.is_empty() {
+            self.manual_translate_deadline = None;
+            self.cancel_in_flight_preview_translations();
+            self.manual_cached_orig.clear();
+            self.manual_cached_translations.clear();
+            self.manual_translation_dirty = false;
+            self.emit_manual_translation_preview(String::new());
+            return;
+        }
+
+        if self.edit_translate_mode == DesktopEditTranslateMode::OnSendOnly {
+            self.manual_translate_deadline = None;
+            self.cancel_in_flight_preview_translations();
+            self.manual_cached_translations.clear();
+            self.manual_translation_dirty = true;
+            self.emit_manual_translation_preview(
+                "已开启「仅在发送时翻译」，发送时将自动翻译".to_string(),
+            );
+            return;
+        }
+
+        if self.manual_cached_covers_all_targets(&trimmed) {
+            self.manual_translate_deadline = None;
+            self.emit_manual_translation_preview(String::new());
+            return;
+        }
+
+        self.manual_translation_dirty = true;
+        if translate_now {
+            self.manual_translate_deadline = None;
+            self.trigger_manual_draft_translation_preview();
+        } else if translate_debounced {
+            self.cancel_in_flight_preview_translations();
+            self.manual_translate_deadline = Some(Instant::now() + MANUAL_EDIT_TRANSLATE_DEBOUNCE);
+            self.emit_manual_translation_preview("停手后将自动重译...".to_string());
+        }
+    }
+
+    fn handle_set_manual_limit_reached(&mut self, reached: bool) {
+        if reached {
+            if self.limit_reached {
+                return;
+            }
+            self.limit_reached = true;
+            self.advance_generation_and_hard_cancel(false);
+            self.flush_usage_to_disk(false);
+            self.emit_status("字数已满", 2, false);
+            info!(
+                max_chars = self.max_chars,
+                "Desktop manual draft hit character cap during voice input; paused recognition"
+            );
+        } else if self.limit_reached {
+            self.limit_reached = false;
+            if self.listening && self.mic.is_some() && !self.fatal_error_latched {
+                self.emit_status("待命", 0, false);
+            }
+            info!("Desktop manual draft dropped below character cap; resumed recognition");
+        }
+    }
+
+    fn trigger_manual_draft_translation_preview(&mut self) {
+        if !self.is_desktop_manual_edit_active()
+            || !self.translate_targets.any()
+            || self.edit_translate_mode != DesktopEditTranslateMode::AutoDebounce
+        {
+            return;
+        }
+        let orig = self.manual_draft_text.trim().to_string();
+        if orig.is_empty() {
+            return;
+        }
+        if self.translator.is_none() {
+            self.emit_manual_translation_preview("未配置翻译 API Key".to_string());
+            return;
+        }
+        self.cancel_in_flight_preview_translations();
+        let job_id = self.alloc_translate_job_id();
+        self.manual_latest_translate_job_id = Some(job_id);
+        let codes = self.translate_targets.enabled_codes();
+        self.emit_manual_translation_preview("正在翻译...".to_string());
+        self.spawn_translation_job(job_id, orig, codes, false);
+    }
+
+    fn handle_send_manual_draft(&mut self, text: String) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        if self.translate_targets.any() && self.translator.is_some() {
+            if self.manual_cached_covers_all_targets(&trimmed) {
+                let ordered = self.ordered_manual_cached_translations();
+                self.send_chatbox_utterance_with_translations(&trimmed, &ordered);
+                self.advance_generation_and_hard_cancel(true);
+                self.flush_usage_to_disk(false);
+                if self.listening && self.mic.is_some() {
+                    self.emit_status("待命", 0, false);
+                }
+                return;
+            }
+            let codes = self.translate_targets.enabled_codes();
+            self.advance_generation_and_hard_cancel(true);
+            let job_id = self.alloc_translate_job_id();
+            self.spawn_translation_job(job_id, trimmed, codes, true);
+            self.flush_usage_to_disk(false);
+            return;
+        }
+
+        self.send_chatbox_utterance(&trimmed);
+        self.advance_generation_and_hard_cancel(true);
+        self.flush_usage_to_disk(false);
+        if self.listening && self.mic.is_some() {
+            self.emit_status("待命", 0, false);
+        }
     }
 
     fn emit_transcript(&self) {
@@ -1016,7 +1367,12 @@ impl SpeakSessionManager {
             self.limit_reached = false;
             self.transcript.clear();
             self.preview_utterances.clear();
-            self.emit_transcript();
+            self.clear_manual_draft_state();
+            if !self.is_desktop_manual_edit_active() {
+                self.emit_transcript();
+            } else {
+                self.emit_manual_translation_preview(String::new());
+            }
         }
     }
 
@@ -1058,10 +1414,15 @@ impl SpeakSessionManager {
         self.limit_reached = false;
         self.transcript.clear();
         self.preview_utterances.clear();
+        self.clear_manual_draft_state();
         for (_, cancel_tx) in self.translate_cancels.drain(..) {
             let _ = cancel_tx.send(true);
         }
-        self.emit_transcript();
+        if !self.is_desktop_manual_edit_active() {
+            self.emit_transcript();
+        } else {
+            self.emit_manual_translation_preview(String::new());
+        }
 
         self.fatal_error_latched = false;
         self.reconnect_attempts = 0;
@@ -1191,6 +1552,27 @@ impl SpeakSessionManager {
             ko = targets.ko,
             "Updated Speak HUD translation target languages"
         );
+
+        if self.is_desktop_manual_edit_active() {
+            self.manual_translation_dirty = true;
+            if !targets.any() || self.manual_draft_text.trim().is_empty() {
+                self.manual_translate_deadline = None;
+                self.cancel_in_flight_preview_translations();
+                self.manual_cached_translations.clear();
+                self.emit_manual_translation_preview(String::new());
+            } else if self.edit_translate_mode == DesktopEditTranslateMode::OnSendOnly {
+                self.manual_translate_deadline = None;
+                self.cancel_in_flight_preview_translations();
+                self.manual_cached_translations.clear();
+                self.emit_manual_translation_preview(
+                    "已开启「仅在发送时翻译」，发送时将自动翻译".to_string(),
+                );
+            } else {
+                self.manual_translate_deadline = None;
+                self.trigger_manual_draft_translation_preview();
+            }
+            return;
+        }
 
         if targets.any() && !self.auto_send {
             // Promote any committed raw Chinese text into `preview_utterances` so it can be translated.
@@ -1361,6 +1743,14 @@ impl SpeakSessionManager {
 
         if outcome.auto_send {
             self.send_chatbox_utterance_with_translations(&outcome.orig, &outcome.translations);
+        } else if self.is_desktop_manual_edit_active() {
+            if self.manual_latest_translate_job_id == Some(outcome.job_id) {
+                self.manual_latest_translate_job_id = None;
+                self.manual_cached_orig = outcome.orig;
+                self.manual_cached_translations = outcome.translations;
+                self.manual_translation_dirty = false;
+                self.emit_manual_translation_preview(String::new());
+            }
         } else if let Some(u) = self
             .preview_utterances
             .iter_mut()
@@ -1661,6 +2051,32 @@ impl SpeakSessionManager {
                 }
             }
             SttProviderEvent::Transcript(stt) => {
+                if self.is_desktop_manual_edit_active() {
+                    let trimmed = stt.text.trim().to_string();
+                    if stt.is_final {
+                        self.manual_active_partials
+                            .retain(|(sid, _)| *sid != ev_session_id);
+                    } else if !trimmed.is_empty() {
+                        if let Some((_, existing)) = self
+                            .manual_active_partials
+                            .iter_mut()
+                            .find(|(sid, _)| *sid == ev_session_id)
+                        {
+                            *existing = trimmed.clone();
+                        } else {
+                            self.manual_active_partials
+                                .push((ev_session_id, trimmed.clone()));
+                        }
+                    }
+                    let _ = self.ui_tx.send(SpeakUiUpdate::SpeechChunk {
+                        generation: self.generation,
+                        session_id: ev_session_id,
+                        text: trimmed,
+                        is_final: stt.is_final,
+                    });
+                    return;
+                }
+
                 let is_final = stt.is_final;
                 self.transcript.apply_session_event(ev_session_id, stt);
                 if self.auto_send && is_final {
@@ -1691,7 +2107,23 @@ impl SpeakSessionManager {
             }
             SttProviderEvent::Finished => {
                 self.flush_usage_to_disk(false);
-                if self.transcript.commit_session_active(ev_session_id) {
+                if self.is_desktop_manual_edit_active() {
+                    if let Some(pos) = self
+                        .manual_active_partials
+                        .iter()
+                        .position(|(sid, _)| *sid == ev_session_id)
+                    {
+                        let (_, residual) = self.manual_active_partials.remove(pos);
+                        if !residual.trim().is_empty() {
+                            let _ = self.ui_tx.send(SpeakUiUpdate::SpeechChunk {
+                                generation: self.generation,
+                                session_id: ev_session_id,
+                                text: residual,
+                                is_final: true,
+                            });
+                        }
+                    }
+                } else if self.transcript.commit_session_active(ev_session_id) {
                     if self.auto_send {
                         self.auto_send_committed_if_nonempty();
                     } else if self.translate_targets.any() {
@@ -1744,7 +2176,23 @@ impl SpeakSessionManager {
                     // Transient error on an already-finishing session: flush any partial text so it
                     // isn't stranded, without disturbing a newly opened active session.
                     warn!(%err, session_id = ev_session_id, "Transient STT error on finishing session");
-                    if self.transcript.commit_session_active(ev_session_id) {
+                    if self.is_desktop_manual_edit_active() {
+                        if let Some(pos) = self
+                            .manual_active_partials
+                            .iter()
+                            .position(|(sid, _)| *sid == ev_session_id)
+                        {
+                            let (_, residual) = self.manual_active_partials.remove(pos);
+                            if !residual.trim().is_empty() {
+                                let _ = self.ui_tx.send(SpeakUiUpdate::SpeechChunk {
+                                    generation: self.generation,
+                                    session_id: ev_session_id,
+                                    text: residual,
+                                    is_final: true,
+                                });
+                            }
+                        }
+                    } else if self.transcript.commit_session_active(ev_session_id) {
                         if self.auto_send {
                             self.auto_send_committed_if_nonempty();
                         } else if self.translate_targets.any() {
@@ -1812,6 +2260,8 @@ pub struct SpeakController {
     pending_usage: Option<UsageSnapshot>,
     pending_chatbox_sent: Option<String>,
     pending_chatbox_typing: Option<bool>,
+    pending_speech_chunks: Vec<(u64, String, bool)>,
+    pending_manual_translation: Option<String>,
 }
 
 impl SpeakController {
@@ -1862,6 +2312,8 @@ impl SpeakController {
             pending_usage: None,
             pending_chatbox_sent: None,
             pending_chatbox_typing: None,
+            pending_speech_chunks: Vec::new(),
+            pending_manual_translation: None,
         })
     }
 
@@ -1885,6 +2337,18 @@ impl SpeakController {
     #[cfg(windows)]
     pub fn take_chatbox_typing(&mut self) -> Option<bool> {
         self.pending_chatbox_typing.take()
+    }
+
+    /// Drain pending fine-grained speech chunks emitted for desktop manual editable mode.
+    #[cfg(windows)]
+    pub fn take_speech_chunks(&mut self) -> Vec<(u64, String, bool)> {
+        std::mem::take(&mut self.pending_speech_chunks)
+    }
+
+    /// Take the latest manual-mode translation preview text (for syncing local editor counters).
+    #[cfg(windows)]
+    pub fn take_manual_translation_text(&mut self) -> Option<String> {
+        self.pending_manual_translation.take()
     }
 
     /// Bind the shared waveform `VecModel` to the Slint `SpeakHud` once after creation.
@@ -1911,10 +2375,14 @@ impl SpeakController {
         }
         self.listening_requested = enabled;
         if enabled {
+            speak_hud.ui.set_draft_text("".into());
             speak_hud.ui.set_preview_text("".into());
             speak_hud.ui.set_preview_translation_text("".into());
             speak_hud.ui.set_preview_original_text("".into());
+            speak_hud.ui.set_translation_hint("".into());
             speak_hud.ui.set_char_count(0);
+            self.pending_speech_chunks.clear();
+            self.pending_manual_translation = Some(String::new());
         }
         let cmd = if enabled {
             SpeakCommand::StartListening
@@ -1933,6 +2401,7 @@ impl SpeakController {
                 SpeakUiUpdate::GenerationAdvanced(gen) => {
                     if gen > self.ui_generation {
                         self.ui_generation = gen;
+                        self.pending_speech_chunks.clear();
                     }
                     if let Some(bars) = self.wave_ring.clear() {
                         for (i, v) in bars.into_iter().enumerate() {
@@ -1977,12 +2446,48 @@ impl SpeakController {
                     if generation < self.ui_generation {
                         continue;
                     }
+                    // In desktop manual edit mode, draft text and translation previews are driven
+                    // exclusively by `SpeechChunk` + `ManualTranslationPreview`; ignore any in-flight
+                    // legacy `Transcript` left over from a just-disabled auto-send transition.
+                    if speak_hud.ui.get_editable_mode() && !speak_hud.ui.get_auto_send() {
+                        continue;
+                    }
                     speak_hud.ui.set_preview_text(text.into());
                     speak_hud
                         .ui
                         .set_preview_translation_text(translation_text.into());
                     speak_hud.ui.set_preview_original_text(original_text.into());
                     speak_hud.ui.set_char_count(char_count as i32);
+                    changed = true;
+                }
+                SpeakUiUpdate::SpeechChunk {
+                    generation,
+                    session_id,
+                    text,
+                    is_final,
+                } => {
+                    if generation < self.ui_generation {
+                        continue;
+                    }
+                    self.pending_speech_chunks
+                        .push((session_id, text, is_final));
+                    changed = true;
+                }
+                SpeakUiUpdate::ManualTranslationPreview {
+                    generation,
+                    translation_text,
+                    hint,
+                    char_count,
+                } => {
+                    if generation < self.ui_generation {
+                        continue;
+                    }
+                    speak_hud
+                        .ui
+                        .set_preview_translation_text(translation_text.clone().into());
+                    speak_hud.ui.set_translation_hint(hint.into());
+                    speak_hud.ui.set_char_count(char_count as i32);
+                    self.pending_manual_translation = Some(translation_text);
                     changed = true;
                 }
                 SpeakUiUpdate::ChatboxSent(text) => {
@@ -2783,5 +3288,168 @@ mod tests {
             OscTaskMsg::SendText(t) => assert_eq!(t, "Hello!"),
             _ => panic!("expected SendText"),
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_manual_mode_emits_speech_chunks_and_flushes_residual_on_finish() {
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let (osc_tx, _osc_rx) = mpsc::unbounded_channel();
+        let mut mgr = SpeakSessionManager::new(
+            AudioConfig::default(),
+            SpeakProviderConfig::default(),
+            144,
+            false,
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            None,
+            cmd_rx,
+            ui_tx,
+            osc_tx,
+        );
+        mgr.handle_set_manual_edit_mode(true, DesktopEditTranslateMode::AutoDebounce);
+
+        mgr.handle_stt_event(
+            0,
+            7,
+            SttProviderEvent::Transcript(SttEvent {
+                sentence_id: "s1".into(),
+                text: "测试语音插入".into(),
+                is_final: false,
+            }),
+        );
+        mgr.handle_stt_event(0, 7, SttProviderEvent::Finished);
+
+        let mut chunks = Vec::new();
+        while let Ok(ev) = ui_rx.try_recv() {
+            if let SpeakUiUpdate::SpeechChunk {
+                session_id,
+                text,
+                is_final,
+                ..
+            } = ev
+            {
+                chunks.push((session_id, text, is_final));
+            }
+        }
+        assert_eq!(
+            chunks,
+            vec![
+                (7, "测试语音插入".to_string(), false),
+                (7, "测试语音插入".to_string(), true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_manual_mode_on_send_only_skips_debounce_and_emits_hint() {
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let (osc_tx, _osc_rx) = mpsc::unbounded_channel();
+        let mut speak_cfg = SpeakProviderConfig::default();
+        speak_cfg.api_key = "sk-dummy".to_string();
+        speak_cfg.translate_en = true;
+        let mut mgr = SpeakSessionManager::new(
+            AudioConfig::default(),
+            speak_cfg,
+            144,
+            false,
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            None,
+            cmd_rx,
+            ui_tx,
+            osc_tx,
+        );
+        mgr.handle_set_manual_edit_mode(true, DesktopEditTranslateMode::OnSendOnly);
+        mgr.handle_sync_manual_draft("你好世界".to_string(), false, true);
+
+        assert!(
+            mgr.manual_translate_deadline.is_none(),
+            "OnSendOnly mode must not schedule debounced preview translation"
+        );
+        let mut hints = Vec::new();
+        while let Ok(ev) = ui_rx.try_recv() {
+            if let SpeakUiUpdate::ManualTranslationPreview { hint, .. } = ev {
+                hints.push(hint);
+            }
+        }
+        assert!(
+            hints.iter().any(|h| h.contains("仅在发送时翻译")),
+            "expected OnSendOnly hint, got {:?}",
+            hints
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_manual_mode_auto_debounce_and_cached_send_reuse_translations() {
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let (osc_tx, mut osc_rx) = mpsc::unbounded_channel();
+        let mut speak_cfg = SpeakProviderConfig::default();
+        speak_cfg.api_key = "sk-dummy".to_string();
+        speak_cfg.translate_en = true;
+        let mut mgr = SpeakSessionManager::new(
+            AudioConfig::default(),
+            speak_cfg,
+            144,
+            false,
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            None,
+            cmd_rx,
+            ui_tx,
+            osc_tx,
+        );
+        mgr.handle_set_manual_edit_mode(true, DesktopEditTranslateMode::AutoDebounce);
+
+        // User edits text -> schedules debounce deadline
+        mgr.handle_sync_manual_draft("今晚一起玩吗".to_string(), false, true);
+        assert!(mgr.manual_translate_deadline.is_some());
+
+        // Simulate translation outcome completing for latest job
+        mgr.manual_latest_translate_job_id = Some(42);
+        mgr.handle_translate_outcome(SpeakTranslateOutcome {
+            generation: mgr.generation,
+            job_id: 42,
+            orig: "今晚一起玩吗".to_string(),
+            translations: vec![("en", "Want to play together tonight?".to_string())],
+            usage: Vec::new(),
+            auto_send: false,
+        });
+        assert!(!mgr.manual_translation_dirty);
+
+        // Drain preview event and verify translation text arrived
+        let mut saw_preview = false;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if let SpeakUiUpdate::ManualTranslationPreview {
+                translation_text, ..
+            } = ev
+            {
+                if translation_text == "Want to play together tonight?" {
+                    saw_preview = true;
+                }
+            }
+        }
+        assert!(saw_preview);
+
+        // Sending matching draft reuses cached translation immediately without spawning a new job
+        mgr.handle_send_manual_draft("今晚一起玩吗".to_string());
+        let mut sent = Vec::new();
+        while let Ok(msg) = osc_rx.try_recv() {
+            if let OscTaskMsg::SendText(t) = msg {
+                sent.push(t);
+            }
+        }
+        assert_eq!(sent, vec!["Want to play together tonight?\n今晚一起玩吗"]);
+
+        // Limit reached can be toggled on & cleared when user deletes text below cap
+        mgr.handle_set_manual_limit_reached(true);
+        assert!(mgr.limit_reached);
+        mgr.handle_set_manual_limit_reached(false);
+        assert!(!mgr.limit_reached);
     }
 }

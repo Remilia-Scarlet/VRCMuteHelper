@@ -6,9 +6,10 @@ pub mod osc;
 pub mod usage;
 
 pub use config::{
-    AppConfig, AudioConfig, ConfigError, DesktopModeConfig, DesktopWindowRect, OscConfig,
-    SettingsVrWindowConfig, SpeakProviderConfig, SpeakWindowConfig, TranslateCaptureMode,
-    TranslateMode, TranslateProviderConfig, TranslateWindowConfig, WindowAnchorMode, WindowsConfig,
+    AppConfig, AudioConfig, ConfigError, DesktopEditTranslateMode, DesktopModeConfig,
+    DesktopWindowRect, OscConfig, SettingsVrWindowConfig, SpeakProviderConfig, SpeakWindowConfig,
+    TranslateCaptureMode, TranslateMode, TranslateProviderConfig, TranslateWindowConfig,
+    WindowAnchorMode, WindowsConfig,
 };
 pub use events::{AppEvent, HudKind, WindowPose};
 pub use hotkey::{

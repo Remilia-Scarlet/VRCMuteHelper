@@ -1129,7 +1129,8 @@ pub fn run_desktop_preview(
                 SettingsAction::DesktopHotkeyRecordingChanged(_) => {}
                 SettingsAction::DesktopHotkeysChanged
                 | SettingsAction::DesktopOpacityChanged(_)
-                | SettingsAction::DesktopAlwaysOnTopChanged(_) => {
+                | SettingsAction::DesktopAlwaysOnTopChanged(_)
+                | SettingsAction::DesktopEditTranslateModeChanged(_) => {
                     *config_dirty_since.borrow_mut() = Some(Instant::now());
                 }
                 SettingsAction::ResetDesktopWindow(hud) => {

@@ -5,6 +5,8 @@ mod desktop_overlay;
 mod preview;
 #[cfg(windows)]
 mod settings_desktop;
+#[cfg(windows)]
+mod speak_editor;
 mod speak_session;
 mod translate_session;
 mod updater;
@@ -19,8 +21,9 @@ use anyhow::Result;
 use glam::Mat4;
 use tracing::{debug, info, warn};
 use vrc_core::{
-    format_hotkey_button_badge, format_hotkey_display, logging, AppConfig, DesktopWindowRect,
-    HudKind, SharedUsageStore, UsageStats, WindowAnchorMode, WindowPose,
+    format_hotkey_button_badge, format_hotkey_display, logging, AppConfig,
+    DesktopEditTranslateMode, DesktopWindowRect, HudKind, SharedUsageStore, UsageStats,
+    WindowAnchorMode, WindowPose,
 };
 use vrc_openvr::math::{
     clamp_pose, level_world_anchor, pose_to_hmd_matrix34, pose_to_world_matrix34,
@@ -36,10 +39,13 @@ use vrc_render::{
 
 #[cfg(windows)]
 use crate::desktop_overlay::{
-    resolve_desktop_rect, DesktopHotkeyEvent, GlobalHotkeyHost, LayeredHudWindow,
+    is_nav_or_edit_vk, map_vk_to_slint_key, resolve_desktop_rect, DesktopHotkeyEvent,
+    GlobalHotkeyHost, LayeredHudWindow, OverlayTextEvent,
 };
 #[cfg(windows)]
 use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
+#[cfg(windows)]
+use crate::speak_editor::{DraftSyncHint, SpeakDraftEditor};
 use crate::speak_session::{SpeakCommand, SpeakController, SpeakTranslateTargets};
 use crate::translate_session::{TranslateCommand, TranslateController};
 
@@ -412,6 +418,16 @@ fn main() -> Result<()> {
     let speak_drag_pressed = Rc::new(Cell::new(false));
     let translate_drag_pressed = Rc::new(Cell::new(false));
     let is_desktop_mode = Rc::new(RefCell::new(false));
+    #[cfg(windows)]
+    let speak_send_requested = Rc::new(Cell::new(false));
+    #[cfg(windows)]
+    let speak_clear_requested = Rc::new(Cell::new(false));
+    #[cfg(windows)]
+    let speak_draft_edited = Rc::new(Cell::new(false));
+    #[cfg(windows)]
+    let suppress_draft_edit = Rc::new(Cell::new(false));
+    #[cfg(windows)]
+    let speak_cursor_pos: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
     let translate_items: Rc<VecModel<SubtitleItem>> = Rc::new(VecModel::default());
     translate_hud
         .ui
@@ -438,8 +454,16 @@ fn main() -> Result<()> {
     {
         let cmd_tx = speak_ctrl.command_sender();
         let ui_weak = speak_hud.ui.as_weak();
+        let desktop_flag = Rc::clone(&is_desktop_mode);
+        #[cfg(windows)]
+        let send_flag = Rc::clone(&speak_send_requested);
         speak_hud.ui.on_send_clicked(move || {
             info!("Slint callback fired: SpeakHud::send_clicked");
+            #[cfg(windows)]
+            if *desktop_flag.borrow() {
+                send_flag.set(true);
+                return;
+            }
             if let Some(ui) = ui_weak.upgrade() {
                 let text = ui.get_preview_text().to_string();
                 if !text.trim().is_empty() {
@@ -547,8 +571,16 @@ fn main() -> Result<()> {
     {
         let cmd_tx = speak_ctrl.command_sender();
         let ui_weak = speak_hud.ui.as_weak();
+        let desktop_flag = Rc::clone(&is_desktop_mode);
+        #[cfg(windows)]
+        let clear_flag = Rc::clone(&speak_clear_requested);
         speak_hud.ui.on_clear_clicked(move || {
             info!("Slint callback fired: SpeakHud::clear_clicked");
+            #[cfg(windows)]
+            if *desktop_flag.borrow() {
+                clear_flag.set(true);
+                return;
+            }
             let _ = cmd_tx.send(SpeakCommand::Clear);
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_preview_text("".into());
@@ -556,6 +588,23 @@ fn main() -> Result<()> {
                 ui.set_preview_original_text("".into());
                 ui.set_char_count(0);
             }
+        });
+    }
+    #[cfg(windows)]
+    {
+        let edited_flag = Rc::clone(&speak_draft_edited);
+        let suppress_flag = Rc::clone(&suppress_draft_edit);
+        speak_hud.ui.on_draft_edited(move |_text| {
+            if !suppress_flag.get() {
+                edited_flag.set(true);
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        let cursor_cell = Rc::clone(&speak_cursor_pos);
+        speak_hud.ui.on_draft_cursor_changed(move |x, y| {
+            cursor_cell.set(Some((x.round() as i32, y.round() as i32)));
         });
     }
     {
@@ -748,6 +797,7 @@ fn main() -> Result<()> {
             let (sw, sh) = speak_overlay.size();
             speak_hud.surface.resize(sw, sh);
             speak_hud.ui.set_locked(speak_rect_cfg.locked);
+            speak_hud.ui.set_editable_mode(true);
             let _ = speak_hud.surface.render_if_needed();
 
             let (tw, th) = translate_overlay.size();
@@ -791,12 +841,38 @@ fn main() -> Result<()> {
 
             let cmd_tx = speak_ctrl.command_sender();
             let tr_cmd_tx = translate_ctrl.command_sender();
+            let max_chars = config.borrow().osc.max_chars_per_message.max(1);
+            let mut speak_editor = SpeakDraftEditor::new(Rc::clone(&suppress_draft_edit));
+            let _ = cmd_tx.send(SpeakCommand::SetManualEditMode {
+                enabled: true,
+                translate_mode: config.borrow().desktop.edit_translate_mode,
+            });
+            speak_overlay.set_text_edit_enabled(
+                *speak_visible.borrow()
+                    && !speak_rect_cfg.locked
+                    && (!speak_hud.ui.get_auto_send()
+                        || speak_hud.ui.get_preview_text().is_empty()),
+            );
             let mut applied_speak_vis = false;
             let mut applied_translate_vis = false;
             let mut applied_speak_lock = speak_rect_cfg.locked;
             let mut applied_translate_lock = translate_rect_cfg.locked;
+            let mut applied_auto_send = speak_hud.ui.get_auto_send();
             let mut speak_resize_hl = false;
             let mut translate_resize_hl = false;
+
+            let dispatch_draft_sync = |hint: DraftSyncHint| {
+                if let Some(reached) = hint.limit_reached_changed {
+                    let _ = cmd_tx.send(SpeakCommand::SetManualLimitReached(reached));
+                }
+                if let Some(text) = hint.draft_text {
+                    let _ = cmd_tx.send(SpeakCommand::SyncManualDraft {
+                        text,
+                        translate_now: hint.translate_now,
+                        translate_debounced: hint.translate_debounced,
+                    });
+                }
+            };
 
             let mut quit_for_update = false;
             while !desktop_settings.is_closed() && !quit_for_update {
@@ -965,6 +1041,22 @@ fn main() -> Result<()> {
                                 1,
                             );
                         }
+                        SettingsAction::DesktopEditTranslateModeChanged(mode) => {
+                            let _ = cmd_tx.send(SpeakCommand::SetManualEditMode {
+                                enabled: true,
+                                translate_mode: mode,
+                            });
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                            let msg = match mode {
+                                DesktopEditTranslateMode::AutoDebounce => {
+                                    "Speak 手动编辑已切换为「停手自动重译（实时预览）」"
+                                }
+                                DesktopEditTranslateMode::OnSendOnly => {
+                                    "Speak 手动编辑已切换为「仅在发送时翻译（省 Token）」"
+                                }
+                            };
+                            desktop_settings.set_banner(msg, 1);
+                        }
                         SettingsAction::ResetDesktopWindow(hud) => {
                             let def_rect = match hud {
                                 HudKind::Speak => DesktopWindowRect::speak_default(),
@@ -1026,10 +1118,20 @@ fn main() -> Result<()> {
 
                 // Dynamically activate contextual Send / Clear hotkeys when VRChat or Speak HUD
                 // has focus (or cursor is interacting with the unlocked Speak overlay), Speak HUD
-                // is visible, auto-send is off, and a draft is waiting.
+                // is visible, auto-send is off, a draft is waiting, AND the user is NOT actively
+                // editing inside the Speak text input (so Backspace/Enter work normally while typing).
+                let cur_auto_send = speak_hud.ui.get_auto_send();
+                let speak_editing_focused =
+                    speak_overlay.has_focus() && !cur_auto_send && !speak_hud.ui.get_locked();
+                let has_pending_draft = if !cur_auto_send {
+                    !speak_editor.clean_draft_text(&speak_hud).trim().is_empty()
+                } else {
+                    !speak_hud.ui.get_preview_text().trim().is_empty()
+                };
                 let draft_hotkeys_active = *speak_visible.borrow()
-                    && !speak_hud.ui.get_auto_send()
-                    && !speak_hud.ui.get_preview_text().trim().is_empty()
+                    && !cur_auto_send
+                    && !speak_editing_focused
+                    && has_pending_draft
                     && (hotkeys.is_vrchat_or_hwnd_foreground(speak_overlay.hwnd_raw())
                         || speak_overlay.is_hovered());
                 hotkeys.sync_draft_hotkeys(draft_hotkeys_active);
@@ -1070,13 +1172,10 @@ fn main() -> Result<()> {
                         }
                         DesktopHotkeyEvent::SendChatbox => {
                             if *speak_visible.borrow() && !speak_hud.ui.get_auto_send() {
-                                let text = speak_hud.ui.get_preview_text().to_string();
+                                let text = speak_editor.clean_draft_text(&speak_hud);
                                 if !text.trim().is_empty() {
-                                    let _ = cmd_tx.send(SpeakCommand::SendText(text));
-                                    speak_hud.ui.set_preview_text("".into());
-                                    speak_hud.ui.set_preview_translation_text("".into());
-                                    speak_hud.ui.set_preview_original_text("".into());
-                                    speak_hud.ui.set_char_count(0);
+                                    let _ = cmd_tx.send(SpeakCommand::SendManualDraft(text));
+                                    speak_editor.clear_all(&speak_hud);
                                     hotkeys.sync_draft_hotkeys(false);
                                     info!("Contextual desktop hotkey sent Speak draft to Chatbox");
                                 }
@@ -1084,12 +1183,9 @@ fn main() -> Result<()> {
                         }
                         DesktopHotkeyEvent::ClearDraft => {
                             if *speak_visible.borrow() && !speak_hud.ui.get_auto_send() {
-                                if !speak_hud.ui.get_preview_text().trim().is_empty() {
+                                if !speak_editor.clean_draft_text(&speak_hud).trim().is_empty() {
                                     let _ = cmd_tx.send(SpeakCommand::Clear);
-                                    speak_hud.ui.set_preview_text("".into());
-                                    speak_hud.ui.set_preview_translation_text("".into());
-                                    speak_hud.ui.set_preview_original_text("".into());
-                                    speak_hud.ui.set_char_count(0);
+                                    speak_editor.clear_all(&speak_hud);
                                     hotkeys.sync_draft_hotkeys(false);
                                     info!("Contextual desktop hotkey cleared Speak draft");
                                 }
@@ -1103,6 +1199,13 @@ fn main() -> Result<()> {
                 let mut status_dirty = false;
 
                 if cur_speak != applied_speak_vis {
+                    if !cur_speak {
+                        speak_editor.cancel_ime_preedit(&speak_hud);
+                        speak_hud.ui.invoke_clear_draft_focus();
+                        speak_hud.ui.set_editor_focused(false);
+                    } else {
+                        speak_editor.clear_all(&speak_hud);
+                    }
                     speak_overlay.set_visible(cur_speak);
                     applied_speak_vis = cur_speak;
                     status_dirty = true;
@@ -1116,6 +1219,11 @@ fn main() -> Result<()> {
                 let cur_speak_lock = speak_hud.ui.get_locked();
                 if cur_speak_lock != applied_speak_lock {
                     applied_speak_lock = cur_speak_lock;
+                    if cur_speak_lock {
+                        speak_editor.cancel_ime_preedit(&speak_hud);
+                        speak_hud.ui.invoke_clear_draft_focus();
+                        speak_hud.ui.set_editor_focused(false);
+                    }
                     speak_overlay.set_click_through(cur_speak_lock, &speak_hud.surface);
                     status_dirty = true;
                     if cur_speak_lock {
@@ -1128,6 +1236,33 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+
+                let cur_auto_send_now = speak_hud.ui.get_auto_send();
+                if cur_auto_send_now != applied_auto_send {
+                    applied_auto_send = cur_auto_send_now;
+                    if cur_auto_send_now {
+                        // Switching to auto-send ON: leave edit mode and return focus to VRChat.
+                        speak_editor.cancel_ime_preedit(&speak_hud);
+                        speak_hud.ui.invoke_clear_draft_focus();
+                        speak_hud.ui.set_editor_focused(false);
+                        if speak_overlay.has_focus() {
+                            speak_overlay.exit_text_edit_and_restore_focus();
+                        }
+                        speak_editor.clear_all(&speak_hud);
+                    } else {
+                        // Switching to manual editable mode: seed draft from any visible preview.
+                        speak_editor.seed_from_preview(&speak_hud);
+                        let seed = speak_editor.clean_draft_text(&speak_hud);
+                        if !seed.trim().is_empty() {
+                            let _ = cmd_tx.send(SpeakCommand::SyncManualDraft {
+                                text: seed,
+                                translate_now: true,
+                                translate_debounced: false,
+                            });
+                        }
+                    }
+                }
+
                 let cur_translate_lock = translate_hud.ui.get_locked();
                 if cur_translate_lock != applied_translate_lock {
                     applied_translate_lock = cur_translate_lock;
@@ -1148,11 +1283,70 @@ fn main() -> Result<()> {
                     desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
                 }
 
-                // Drive live audio capture + Bailian STT / LiveTranslate sessions
+                // Drive live audio capture + Bailian STT / LiveTranslate sessions BEFORE overlay tick
+                // so any incoming auto-send speech immediately disarms an empty armed editor cursor.
                 speak_ctrl.set_listening(cur_speak, &speak_hud);
                 let _ = speak_ctrl.poll_ui(&speak_hud);
+                if let Some(tr_text) = speak_ctrl.take_manual_translation_text() {
+                    speak_editor.set_cached_translation(tr_text);
+                    if !cur_auto_send_now {
+                        speak_editor.sync_hud_counters(&speak_hud);
+                    }
+                }
+                let speech_chunks = speak_ctrl.take_speech_chunks();
+                if !cur_auto_send_now && !speech_chunks.is_empty() {
+                    let translation_only = speak_hud.ui.get_send_translation_only()
+                        && (speak_hud.ui.get_translate_en()
+                            || speak_hud.ui.get_translate_ja()
+                            || speak_hud.ui.get_translate_ko());
+                    for (sid, text, is_final) in speech_chunks {
+                        let hint = speak_editor.on_speech_chunk(
+                            &speak_hud,
+                            sid,
+                            &text,
+                            is_final,
+                            max_chars,
+                            translation_only,
+                        );
+                        dispatch_draft_sync(hint);
+                    }
+                }
                 if let Some(snap) = speak_ctrl.take_usage_update() {
                     desktop_settings.update_usage(&snap);
+                }
+
+                // When auto-send is ON and speech transcript enters the box, immediately disable
+                // the armed typing cursor so the user cannot edit text about to auto-send.
+                let auto_send_speech_active =
+                    cur_auto_send_now && !speak_hud.ui.get_preview_text().is_empty();
+                if auto_send_speech_active
+                    && (speak_overlay.has_focus()
+                        || speak_hud.ui.get_editor_focused()
+                        || speak_hud.ui.invoke_draft_has_focus())
+                {
+                    speak_editor.cancel_ime_preedit(&speak_hud);
+                    speak_hud.ui.invoke_clear_draft_focus();
+                    speak_hud.ui.set_editor_focused(false);
+                    speak_overlay.exit_text_edit_and_restore_focus();
+                    speak_draft_edited.set(false);
+                    debug!("Incoming auto-send speech disarmed empty Speak input cursor");
+                }
+
+                let text_edit_allowed =
+                    cur_speak && !cur_speak_lock && (!cur_auto_send_now || !auto_send_speech_active);
+                speak_overlay.set_text_edit_enabled(text_edit_allowed);
+                if text_edit_allowed {
+                    speak_overlay.set_edit_rect(
+                        speak_hud.ui.get_edit_area_x(),
+                        speak_hud.ui.get_edit_area_y(),
+                        speak_hud.ui.get_edit_area_width(),
+                        speak_hud.ui.get_edit_area_height(),
+                    );
+                } else {
+                    speak_overlay.set_edit_rect(0.0, 0.0, 0.0, 0.0);
+                }
+                if let Some((cx, cy)) = speak_cursor_pos.take() {
+                    speak_overlay.set_ime_caret_pos(cx, cy);
                 }
 
                 translate_ctrl.set_listening(cur_translate);
@@ -1175,6 +1369,169 @@ fn main() -> Result<()> {
                     cfg.desktop.speak.height = h;
                     *config_dirty_since.borrow_mut() = Some(Instant::now());
                 }
+
+                // Helper: when user starts typing in an empty box while auto-send is ON,
+                // seamlessly uncheck auto-send and transition into manual edit mode without
+                // losing the first keystroke or IME composition.
+                let cur_auto_send_eff = Cell::new(cur_auto_send_now);
+                let mut auto_uncheck_for_typing = |ui: &vrc_render::SpeakHud| {
+                    if cur_auto_send_eff.get() {
+                        cur_auto_send_eff.set(false);
+                        applied_auto_send = false;
+                        ui.set_auto_send(false);
+                        config.borrow_mut().osc.auto_send = false;
+                        *config_dirty_since.borrow_mut() = Some(Instant::now());
+                        let _ = cmd_tx.send(SpeakCommand::SetAutoSend(false));
+                        info!("User started typing in empty Speak box; automatically disabled auto-send and entered edit mode");
+                    }
+                };
+
+                // Process desktop Speak text-editing, keyboard, & IMM32 IME events in strict FIFO order
+                let mut submit_manual_draft = speak_send_requested.replace(false);
+                let clear_manual_draft = speak_clear_requested.replace(false);
+                for tev in s_res.text_events {
+                    match tev {
+                        OverlayTextEvent::FocusChanged(active) => {
+                            speak_hud.ui.set_editor_focused(active);
+                            if active {
+                                speak_hud.ui.invoke_focus_draft();
+                            } else {
+                                speak_editor.cancel_ime_preedit(&speak_hud);
+                                speak_hud.ui.invoke_clear_draft_focus();
+                            }
+                        }
+                        OverlayTextEvent::EditorPointerDown => {
+                            speak_editor.detach_voice_anchor();
+                            speak_hud.ui.invoke_focus_draft();
+                        }
+                        OverlayTextEvent::KeyDown { vk, ctrl_down } => {
+                            if !auto_send_speech_active {
+                                if let Some(key) = map_vk_to_slint_key(vk, ctrl_down) {
+                                    speak_hud.surface.inject_key_pressed(key);
+                                    if is_nav_or_edit_vk(vk, ctrl_down) {
+                                        speak_editor.detach_voice_anchor();
+                                    }
+                                }
+                            }
+                        }
+                        OverlayTextEvent::KeyUp { vk, ctrl_down } => {
+                            if !auto_send_speech_active {
+                                if let Some(key) = map_vk_to_slint_key(vk, ctrl_down) {
+                                    speak_hud.surface.inject_key_released(key);
+                                }
+                            }
+                        }
+                        OverlayTextEvent::NewlineRequested => {
+                            if !auto_send_speech_active {
+                                speak_editor.detach_voice_anchor();
+                                let nl = vrc_render::SharedString::from("\n");
+                                speak_hud.surface.inject_key_pressed(nl.clone());
+                                speak_hud.surface.inject_key_released(nl);
+                                if !speak_hud.ui.get_draft_text().is_empty() {
+                                    auto_uncheck_for_typing(&speak_hud.ui);
+                                }
+                            }
+                        }
+                        OverlayTextEvent::CharInput(ch) => {
+                            if !auto_send_speech_active {
+                                speak_editor.detach_voice_anchor();
+                                let s = vrc_render::SharedString::from(ch.to_string());
+                                speak_hud.surface.inject_key_pressed(s.clone());
+                                speak_hud.surface.inject_key_released(s);
+                                if !speak_hud.ui.get_draft_text().is_empty() {
+                                    auto_uncheck_for_typing(&speak_hud.ui);
+                                }
+                            }
+                        }
+                        OverlayTextEvent::ImeStart => {
+                            if !auto_send_speech_active {
+                                auto_uncheck_for_typing(&speak_hud.ui);
+                                speak_editor.on_ime_start();
+                            }
+                        }
+                        OverlayTextEvent::ImePreedit(preedit) => {
+                            if !auto_send_speech_active {
+                                if !preedit.is_empty() {
+                                    auto_uncheck_for_typing(&speak_hud.ui);
+                                }
+                                speak_editor.on_ime_preedit(&speak_hud, &preedit);
+                            }
+                        }
+                        OverlayTextEvent::ImeCommit(committed) => {
+                            if !auto_send_speech_active {
+                                if !committed.is_empty() {
+                                    auto_uncheck_for_typing(&speak_hud.ui);
+                                }
+                                let hint =
+                                    speak_editor.on_ime_commit(&speak_hud, &committed, max_chars);
+                                dispatch_draft_sync(hint);
+                            }
+                        }
+                        OverlayTextEvent::ImeEnd => {
+                            if !auto_send_speech_active {
+                                let hint = speak_editor.on_ime_end(&speak_hud, max_chars);
+                                dispatch_draft_sync(hint);
+                            }
+                        }
+                        OverlayTextEvent::EscapeRequested => {
+                            speak_editor.cancel_ime_preedit(&speak_hud);
+                            speak_hud.ui.invoke_clear_draft_focus();
+                            speak_hud.ui.set_editor_focused(false);
+                            speak_overlay.exit_text_edit_and_restore_focus();
+                        }
+                        OverlayTextEvent::SubmitRequested => {
+                            if !cur_auto_send_eff.get() && !speak_editor.is_ime_composing() {
+                                submit_manual_draft = true;
+                            }
+                        }
+                    }
+                }
+
+                if speak_draft_edited.replace(false) && !auto_send_speech_active {
+                    if !speak_hud.ui.get_draft_text().is_empty() {
+                        auto_uncheck_for_typing(&speak_hud.ui);
+                    }
+                    if !cur_auto_send_eff.get() {
+                        let hint = speak_editor.on_user_edited(&speak_hud, max_chars);
+                        dispatch_draft_sync(hint);
+                    }
+                }
+
+                if submit_manual_draft {
+                    if cur_auto_send_eff.get() {
+                        let text = speak_hud.ui.get_preview_text().to_string();
+                        if !text.trim().is_empty() {
+                            let _ = cmd_tx.send(SpeakCommand::SendText(text));
+                            speak_editor.clear_all(&speak_hud);
+                        }
+                    } else {
+                        let clean = speak_editor.clean_draft_text(&speak_hud);
+                        if !clean.trim().is_empty() {
+                            let _ = cmd_tx.send(SpeakCommand::SendManualDraft(clean));
+                            speak_editor.clear_all(&speak_hud);
+                            hotkeys.sync_draft_hotkeys(false);
+                            // Keep focus in editor after send for continuous typing (Option B).
+                            if speak_overlay.has_focus() {
+                                speak_hud.ui.invoke_focus_draft();
+                                speak_hud.ui.set_editor_focused(true);
+                            }
+                            info!("Sent desktop manual Speak draft to Chatbox");
+                        }
+                    }
+                } else if clear_manual_draft {
+                    let _ = cmd_tx.send(SpeakCommand::Clear);
+                    speak_editor.clear_all(&speak_hud);
+                    hotkeys.sync_draft_hotkeys(false);
+                    if !cur_auto_send_eff.get() && speak_overlay.has_focus() {
+                        speak_hud.ui.invoke_focus_draft();
+                        speak_hud.ui.set_editor_focused(true);
+                    }
+                }
+
+                if let Some((cx, cy)) = speak_cursor_pos.take() {
+                    speak_overlay.set_ime_caret_pos(cx, cy);
+                }
+                speak_overlay.present_if_dirty(&mut speak_hud.surface);
 
                 let t_res =
                     translate_overlay.tick(&mut translate_hud.surface, &translate_drag_pressed);
@@ -1560,7 +1917,8 @@ fn main() -> Result<()> {
                     SettingsAction::DesktopHotkeyRecordingChanged(_) => {}
                     SettingsAction::DesktopHotkeysChanged
                     | SettingsAction::DesktopOpacityChanged(_)
-                    | SettingsAction::DesktopAlwaysOnTopChanged(_) => {
+                    | SettingsAction::DesktopAlwaysOnTopChanged(_)
+                    | SettingsAction::DesktopEditTranslateModeChanged(_) => {
                         *config_dirty_since.borrow_mut() = Some(Instant::now());
                     }
                     SettingsAction::ResetDesktopWindow(hud) => {
