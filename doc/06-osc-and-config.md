@@ -7,7 +7,7 @@
   - `/chatbox/input`（参数 `string text, bool immediate`）：自动发送或手动点击 Speak 窗口「发送到 Chatbox」后以 `immediate = true` 直发上屏，跳过 VRChat 内置键盘（[VRChat 2022.2.2p3](https://docs.vrchat.com/docs/vrchat-202222p3)）。
   - `/chatbox/typing`（参数 `bool typing`）：可选开关，在 Speak 窗口打开且本地 VAD 检测到人声时置 `true`，停止说话、发送后或关闭窗口时置 `false`。
 - **自动发送、多语种按语言聚合与 10 秒两句防覆盖（`ChatboxHistoryMerger`）**：
-  - Speak HUD 底栏提供「自动发送」勾选开关（默认勾选，`osc.auto_send = true`）以及 `翻译：英语 / 日语 / 韩语` 开关（持久化写回 `config.json`）。开启自动发送后，每当一句识别完成（并完成所选语种翻译）即自动发往 Chatbox 并清空预览框。
+  - Speak HUD 底栏提供「自动发送」勾选开关（默认不勾选，`osc.auto_send = false`）以及 `翻译：英语 / 日语 / 韩语` 开关（持久化写回 `config.json`）。开启自动发送后，每当一句识别完成（并完成所选语种翻译）即自动发往 Chatbox 并清空预览框。
   - 由于 VRChat `/chatbox/input` 没有消息队列，每次发送都会直接覆盖当前气泡（例如刚发完长句，接着一句「嗯。」就会瞬间冲掉上一句）；同时 VRChat 原生支持 `\n` 换行。因此**自动发送与手动点击发送共享同一套两句防覆盖与按语言聚合规则**：
     - 保留最近一次已发送句子的语言结构 **10 秒**；
     - 译文统一置于中文原文上方，多句合并时**按语言种类聚合**（`en → ja → ko → 中文原文`，例如 `EN1\nEN2\nZH1\nZH2`，同语种放一起而不是中英交错），最多保留两句；
@@ -28,7 +28,7 @@
     "host": "127.0.0.1",
     "port": 9000,
     "send_typing_indicator": true,
-    "auto_send": true,
+    "auto_send": false,
     "max_chars_per_message": 144,
     "min_send_interval_ms": 1500
   },
@@ -48,10 +48,11 @@
     "api_key": "",
     "model": "qwen-audio-3.1-asr-flash-streaming",
     "translate_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "translate_model": "qwen-mt-flash",
+    "translate_model": "deepseek-v4.1-flash",
     "translate_en": false,
     "translate_ja": false,
     "translate_ko": false,
+    "send_translation_only": false,
     "language_hints": ["zh", "en"],
     "semantic_punctuation_enabled": false,
     "max_sentence_silence_ms": 600,
@@ -59,14 +60,14 @@
   },
   "translate_provider": {
     "provider": "dashscope_live_translate",
-    "mode": "live_translate",
+    "mode": "cascade_asr_mt",
     "base_url": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
     "api_key": "",
     "model": "qwen3.8-livetranslate-flash-realtime",
     "cascade_asr_base_url": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
     "cascade_asr_model": "qwen-audio-3.1-asr-flash-streaming",
     "cascade_translate_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "cascade_translate_model": "qwen-mt-flash",
+    "cascade_translate_model": "deepseek-v4.1-flash",
     "target_language": "zh",
     "enable_speaker_diarization": true,
     "skip_chinese_translation": true,
@@ -75,6 +76,7 @@
   },
   "windows": {
     "anchor_mode": "world",
+    "vr_keyboard_default_open": false,
     "speak": {
       "offset_x": 0.0,
       "offset_y": -0.18,
@@ -114,8 +116,11 @@
     "hotkey_toggle_speak": "Alt+1",
     "hotkey_toggle_translate": "Alt+2",
     "hotkey_toggle_click_through": "Alt+3",
+    "hotkey_send_chatbox": "Enter",
+    "hotkey_clear_draft": "Backspace",
     "opacity": 0.9,
     "always_on_top": true,
+    "edit_translate_mode": "auto_debounce",
     "speak": {
       "x": null,
       "y": null,

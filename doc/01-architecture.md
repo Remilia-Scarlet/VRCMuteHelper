@@ -30,7 +30,7 @@ VRCMuteHelper 运行于 Windows 环境，同时支持 **PCVR（SteamVR）模式*
 - **`vrc-render`**（依赖 `vrc-core`、`ui/*.slint`）：基于 Slint [WindowAdapter / MinimalSoftwareWindow](https://docs.rs/slint/latest/slint/platform/trait.WindowAdapter.html) 构建双离屏 HUD 宿主与桌面设置宿主，内置 Windows 剪贴板桥接（`CF_UNICODETEXT`），负责注入指针/键盘事件、执行脏区光栅化并输出预乘 `RGBA8` 像素缓冲。
 - **`vrc-audio`**（依赖 `vrc-core`）：`cpal` 麦克风捕获、统一 `rubato` 16kHz / 16-bit / Mono PCM 重采样、`earshot` 前置神经网 VAD 门控（Pre-roll + Hangover + 电平表）与 `VRChat.exe` 进程/播放设备环回捕获（`loopback.rs`）。
 - **`vrc-speech`**（依赖 `vrc-core`）：`SpeechToTextProvider` 与 `LiveTranslateProvider` Trait 定义、阿里云百炼 Qwen-Audio 3.1 / Qwen3.8 LiveTranslate / 兼容模式 SSE 文本翻译客户端、累计 Token 差值去重统计与致命/瞬态错误分类。
-- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务与 `SpeakSessionManager` / `TranslateSessionManager`、按 SteamVR 运行态自动切换 VR Overlay 帧循环或桌面透明悬浮窗循环（`desktop_overlay.rs`，含 `RegisterHotKey` 全局热键与鼠标穿透），支持 `--preview` 3D 软合成预览与 `--desktop-overlay` 强制桌面模式，托管原生 Win32 桌面控制窗（`settings_desktop.rs`），内置后台自动更新器（`updater.rs`，通过 GitHub Releases 网页端探查避免 API 限流、自动读取 Windows 系统代理流式下载并在用户确认后自覆盖重启），并通过 `build.rs` / `app.rc` 注入 `Cargo.toml` 版本号与 `.exe`/窗口图标资源。
+- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务与 `SpeakSessionManager` / `TranslateSessionManager`、按 SteamVR 运行态自动切换 VR Overlay 帧循环或桌面透明悬浮窗循环（`desktop_overlay.rs`，含 `RegisterHotKey` 全局热键与鼠标穿透），通过 `speak_editor.rs` 统一管理手动草稿编辑、行内 IME 预编辑与光标处语音插入，通过 `vr_ime_bridge.rs` 承载 VR 模式离屏 TSF UILess + IMM32 系统输入法与虚拟键盘桥接，支持 `--preview` 3D 软合成预览与 `--desktop-overlay` 强制桌面模式，托管原生 Win32 桌面控制窗（`settings_desktop.rs`），内置后台自动更新器（`updater.rs`，通过 GitHub Releases 网页端探查避免 API 限流、自动读取 Windows 系统代理流式下载并在用户确认后自覆盖重启），并通过 `build.rs` / `app.rc` 注入 `Cargo.toml` 版本号与 `.exe`/窗口图标资源。
 
 ## 4. 核心数据流
 
@@ -38,9 +38,9 @@ VRCMuteHelper 运行于 Windows 环境，同时支持 **PCVR（SteamVR）模式*
 
 1. 用户在 VR 内按下 `ToggleSpeakWindow` 绑定键，或在桌面模式按下全局快捷键（默认 `Alt+1`）/ 控制台按钮（或在 `--preview` 下按 `1`）。
 2. 显示 Speak HUD（VR Overlay 或桌面透明悬浮窗）并清空上次残留字幕 → `vrc-audio` 启动独立 OS 线程麦克风采集 + `earshot` 本地 VAD，20Hz 电平推送至顶栏 14 柱波形图。
-3. 本地 VAD 检测到人声（`SpeechStart`）才懒建立阿里云百炼 WebSocket，附带 300ms Pre-roll 音频帧并置 `/chatbox/typing = true`；识别文本实时更新 `SpeakHud` 并触发脏区离屏重绘。
+3. 本地 VAD 检测到人声（`SpeechStart`）才懒建立阿里云百炼 WebSocket，附带 300ms Pre-roll 音频帧并置 `/chatbox/typing = true`；识别文本实时更新 `SpeakHud` 并触发脏区离屏重绘。在默认手动编辑模式下（`osc.auto_send = false`），用户可点击草稿区落光标实现**光标处实时语音插入**，并在桌面模式直接用系统输入法、或在 VR 模式下展开底部虚拟键盘抽屉（`vr_ime_bridge.rs` 桥接 Windows TSF UILess 候选词）混合打字编辑。
 4. 说完停顿超过 Hangover（默认 800ms）触发 `SpeechEnd` → 立即冲刷尾字节并发送 `finish-task`，云端数百毫秒内返回带标点的 `sentence_end: true`（同时以 `session_id` 隔离，若此时立刻开口说下一句不串句、不误杀新连接）。
-5. **自动发送（默认开启）** 在收到 `sentence_end: true` 时（或用户手动射线点击「发送到 Chatbox」时）：若勾选了 `翻译：英语 / 日语 / 韩语`，先并发调用文本翻译模型补齐各语种译文，再走同一套 `ChatboxHistoryMerger` 规则——距上一句 ≤ 10 秒且总字数 ≤ 144 字时**按语言种类聚合**（`en → ja → ko → 中文原文`，同语种两句放一起而非交错）；超长时优先丢弃上一句，单句仍超长则优先丢弃中文仅保留译文，经 `vrc-core` 限流发往 `127.0.0.1:9000`。若未启用翻译且手动预览字数触及 144 字上限，则立刻截断、硬取消识别并提示 `字数已满`。
+5. **自动发送（默认关闭）** 在收到 `sentence_end: true` 时（或用户手动射线点击「发送到 Chatbox」时）：若勾选了 `翻译：英语 / 日语 / 韩语`，先并发调用文本翻译模型补齐各语种译文，再走同一套 `ChatboxHistoryMerger` 规则——距上一句 ≤ 10 秒且总字数 ≤ 144 字时**按语言种类聚合**（`en → ja → ko → 中文原文`，同语种两句放一起而非交错）；超长时优先丢弃上一句，单句仍超长则优先丢弃中文仅保留译文，经 `vrc-core` 限流发往 `127.0.0.1:9000`。若未启用翻译且手动预览字数触及 144 字上限，则立刻截断、硬取消识别并提示 `字数已满`。
 6. 点击「清空」「关闭」或再次按键 → 递增 `generation` 毫秒级硬取消所有活跃/收尾中的 STT 会话、重置 VAD 缓冲、落盘 Token 用量并关闭麦克风。
 
 ### Translate 通道（独立开关）
@@ -64,7 +64,7 @@ VRCMuteHelper/
 │   └── 06-osc-and-config.md          # VRChat OSC 协议、config.json 规范与异常边界
 ├── ui/                               # 纯 Slint 声明式界面目录（speak_hud / translate_hud / settings）
 ├── crates/                           # Rust Cargo Workspace 各业务模块（逻辑归逻辑）
-│   ├── vrc-app/                      # 程序入口、tokio 运行时、Speak / Translate 会话编排、VR/桌面透明悬浮窗（desktop_overlay.rs）、后台更新器（updater.rs）、构建脚本（build.rs / app.rc）、3D 预览与桌面控制窗
+│   ├── vrc-app/                      # 程序入口、tokio 运行时、Speak / Translate 会话编排、草稿编辑（speak_editor.rs）、VR 输入法桥接（vr_ime_bridge.rs）、桌面透明悬浮窗（desktop_overlay.rs）、后台更新器（updater.rs）、构建脚本（build.rs / app.rc）、3D 预览与桌面控制窗
 │   ├── vrc-core/                     # 配置模型（含桌面模式）、全局热键解析（hotkey.rs）、共享 Token 计费统计（usage.json）、事件通道、OSC 客户端与日志
 │   ├── vrc-openvr/                   # vrserver.exe 检测、OpenVR 动态加载、Overlay/Input 封装、射线求交与拖拽缩放状态机
 │   ├── vrc-render/                   # Slint MinimalSoftwareWindow 离屏渲染器、Win32 剪贴板与纹理缓冲
@@ -102,6 +102,7 @@ VRCMuteHelper/
    - 落地双模式热切换：**同传模式**（`qwen3.8-livetranslate-flash-realtime` 强制纯文本输出、原生 `S1/S2/S3` 多人分离、会话累计 Token 差值精准计费）与**先转文字后翻译模式**（`qwen-audio-3.1-asr-flash-streaming` 原文下方秒出 + `"译文中…"` 上方占位流式补齐，支持 `qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`）。
    - 支持普通话单行直显原文（排除粤语）、字幕窗顶栏「原文 / 清空 / 锁定 / 关闭」控制，以及 Speak + Translate 共享 `SharedUsageStore` 统计。
    - 补齐 **VRChat Desktop 桌面模式**（`vrserver.exe` 前置检测避免误拉起 SteamVR、Win32 分层透明置顶不抢焦点悬浮窗、锁定鼠标穿透、`RegisterHotKey` 全局快捷键与在线录制、以及 VR 空间仪表盘打开 SteamVR 绑定页）。
+   - 补齐 **Speak 可编辑草稿与 VR 内置虚拟键盘**（桌面与 VR 共享 `SpeakDraftEditor` 光标处语音插入 + 行内 IME 组合 + 手动编辑翻译时机切换；VR 侧内置可折叠虚拟键盘抽屉与 Windows TSF UILess + IMM32 系统输入法候选词桥接，默认关闭自动发送并默认采用级联先转文字后翻译模式）。
 5. **Phase 5 — 系统托盘与体验打磨** 🔜：补齐 Windows 系统托盘最小化常驻与右键菜单，并将字号配置接入 `config.json`。
 
 ### 后续 UI / 体验待办

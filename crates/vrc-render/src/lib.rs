@@ -467,4 +467,48 @@ mod tests {
             .expect("PointerScrolled must still scroll Flickable when interactive=false");
         assert_ne!(before_scroll.as_slice(), after_scroll);
     }
+
+    #[test]
+    fn vr_speak_keyboard_drawer_renders_candidates_and_does_not_trigger_drag() {
+        let _ = VrcSlintPlatform::install();
+        let mut speak = SpeakHudHost::new(840, 692).expect("create expanded VR SpeakHudHost");
+        speak.ui.set_vr_mode(true);
+        speak.ui.set_editable_mode(true);
+        speak.ui.set_vr_keyboard_open(true);
+        speak.ui.set_vr_ime_badge("中".into());
+        speak.ui.set_vr_ime_native(true);
+        let cands = Rc::new(VecModel::from(vec![
+            SharedString::from("你好"),
+            SharedString::from("拟好"),
+            SharedString::from("泥嚎"),
+        ]));
+        speak.ui.set_vr_candidates(ModelRc::from(cands));
+        speak.ui.set_vr_candidate_selected(0);
+
+        let drag_hits = Rc::new(std::cell::Cell::new(0usize));
+        {
+            let d = Rc::clone(&drag_hits);
+            speak.ui.on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+
+        let frame = speak
+            .surface
+            .render_if_needed()
+            .expect("expanded VR Speak HUD must render");
+        assert!(frame.iter().any(|&b| b != 0));
+
+        // Clicking inside the keyboard drawer region (lower half) must NEVER start dragging the window
+        speak.surface.inject_pointer_moved(420.0, 520.0);
+        speak.surface.inject_pointer_pressed(420.0, 520.0);
+        speak.surface.inject_pointer_released(420.0, 520.0);
+        assert_eq!(drag_hits.get(), 0, "VR keyboard drawer must absorb clicks and not drag HUD");
+
+        // Clicking on the symbol layer should also render cleanly
+        speak.ui.set_vr_kb_symbol_layer(true);
+        let sym_frame = speak
+            .surface
+            .render_if_needed()
+            .expect("VR symbol layer must redraw");
+        assert!(sym_frame.iter().any(|&b| b != 0));
+    }
 }

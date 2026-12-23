@@ -303,14 +303,17 @@ impl InteractionController {
                         let horiz = (to_eye.x * to_eye.x + to_eye.z * to_eye.z).sqrt().max(0.05);
                         let pitch_deg = (-to_eye.y).atan2(horiz).to_degrees().clamp(-35.0, 35.0);
 
-                        let next = clamp_pose(WindowPose {
+                        // Preserve `width_meters` and `aspect_ratio` verbatim during pure move so
+                        // expanded HUD layouts (e.g. VR keyboard drawer with aspect_ratio < 1.0)
+                        // are never inadvertently clamped/reshaped while dragging.
+                        let next = WindowPose {
                             offset_x: new_offset.x.clamp(-1.5, 1.5),
                             offset_y: new_offset.y.clamp(-1.0, 1.0),
-                            offset_z: new_offset.z,
+                            offset_z: new_offset.z.clamp(-2.5, -0.25),
                             pitch_deg,
                             yaw_deg,
                             ..*current_pose
-                        });
+                        };
                         *current_pose = next;
                         out.pose_update = Some((*hud, next));
                     }
@@ -364,6 +367,11 @@ impl InteractionController {
                         let has_horiz = edges.left || edges.right;
                         let has_vert = edges.top || edges.bottom;
 
+                        let min_aspect = if *hud == HudKind::Speak {
+                            0.45_f32.min(start_pose.aspect_ratio)
+                        } else {
+                            MIN_ASPECT_RATIO
+                        };
                         let (new_width, new_aspect) = if *hud == HudKind::Settings {
                             // Keep Settings panel aspect ratio locked to its desktop/VR surface;
                             // dragging any edge or corner scales width uniformly.
@@ -395,7 +403,7 @@ impl InteractionController {
                             // Left/right edge drag: change width only, keep physical height constant.
                             let signed_dx = if edges.right { dx } else { -dx };
                             let desired_width = start_width + signed_dx * 2.0;
-                            let min_w = MIN_WIDTH_METERS.max(start_height * MIN_ASPECT_RATIO);
+                            let min_w = MIN_WIDTH_METERS.max(start_height * min_aspect);
                             let max_w = MAX_WIDTH_METERS.min(start_height * MAX_ASPECT_RATIO);
                             let w = if min_w <= max_w {
                                 desired_width.clamp(min_w, max_w)
@@ -408,16 +416,25 @@ impl InteractionController {
                             let signed_dy = if edges.top { dy } else { -dy };
                             let desired_height = start_height + signed_dy * 2.0;
                             let min_h = (start_width / MAX_ASPECT_RATIO).max(0.05);
-                            let max_h = (start_width / MIN_ASPECT_RATIO).max(min_h);
+                            let max_h = (start_width / min_aspect).max(min_h);
                             let h = desired_height.clamp(min_h, max_h);
                             (start_width, start_width / h)
                         };
 
-                        let next = clamp_pose(WindowPose {
-                            width_meters: new_width,
-                            aspect_ratio: new_aspect,
-                            ..*start_pose
-                        });
+                        let next = if *hud == HudKind::Speak {
+                            WindowPose {
+                                width_meters: new_width.clamp(MIN_WIDTH_METERS, MAX_WIDTH_METERS),
+                                aspect_ratio: new_aspect.clamp(min_aspect, MAX_ASPECT_RATIO),
+                                offset_z: start_pose.offset_z.clamp(-2.5, -0.25),
+                                ..*start_pose
+                            }
+                        } else {
+                            clamp_pose(WindowPose {
+                                width_meters: new_width,
+                                aspect_ratio: new_aspect,
+                                ..*start_pose
+                            })
+                        };
                         *current_pose = next;
                         out.pose_update = Some((*hud, next));
                     }
@@ -757,5 +774,53 @@ mod tests {
         let (_, moved) = out.pose_update.expect("expected live pose update");
         assert!(moved.offset_x.abs() < 1e-4);
         assert!((moved.offset_z + 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn moving_expanded_speak_hud_preserves_sub_unit_aspect_ratio() {
+        let mut ctrl = InteractionController::new();
+        let expanded_pose = WindowPose {
+            offset_x: 0.0,
+            offset_y: -0.1,
+            offset_z: -1.0,
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            width_meters: 0.28,
+            aspect_ratio: 0.90, // tall expanded Speak + VR keyboard drawer
+        };
+        let hmd = Mat4::IDENTITY;
+        let mut input = InputFrame::default();
+        input.right = HandInputState {
+            ui_click: true,
+            ui_click_changed: false,
+            pose_valid: true,
+            origin: Vec3::ZERO,
+            forward: Vec3::new(0.15, 0.0, -1.0).normalize(),
+            ..Default::default()
+        };
+        let hit = IntersectionHit {
+            hud: HudKind::Speak,
+            hand: Hand::Right,
+            u: 0.5,
+            v: 0.9,
+            distance: 1.0,
+            world_point: Vec3::new(0.0, -0.1, -1.0),
+            world_normal: Vec3::Z,
+        };
+        assert!(ctrl.begin_move(&hit, Some(hmd), expanded_pose, false));
+        let out = ctrl.update(
+            &input,
+            None,
+            Some(hmd),
+            Some(hmd),
+            Some(hmd),
+            expanded_pose,
+            expanded_pose,
+            false,
+            false,
+        );
+        let (_, moved) = out.pose_update.expect("expected live move update");
+        assert!((moved.aspect_ratio - 0.90).abs() < 1e-5);
+        assert!((moved.width_meters - 0.28).abs() < 1e-5);
     }
 }

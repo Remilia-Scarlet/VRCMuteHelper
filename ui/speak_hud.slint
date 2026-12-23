@@ -103,6 +103,49 @@ component LangCheckToggle inherits Rectangle {
     }
 }
 
+component VrKeyButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> accent: false;
+    in property <bool> enabled: true;
+    in property <length> font-sz: 17px;
+    callback clicked;
+
+    height: 46px;
+    border-radius: 8px;
+    background: !root.enabled
+        ? #131b2b88
+        : (root.accent
+            ? (k-touch.pressed ? #0284c7 : (k-touch.has-hover ? Theme.accent-primary-hover : Theme.accent-primary))
+            : (root.active
+                ? (k-touch.has-hover ? #38bdf844 : #38bdf82e)
+                : (k-touch.pressed ? #334663 : (k-touch.has-hover ? #283750 : #1b2538))));
+    border-width: 1px;
+    border-color: !root.enabled
+        ? #25304466
+        : ((root.active || root.accent || k-touch.has-hover) ? Theme.border-active : #32415c);
+
+    k-touch := TouchArea {
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+
+    Text {
+        text: root.label;
+        color: !root.enabled
+            ? Theme.text-muted
+            : (root.accent ? #09101a : (root.active ? #e0f2fe : Theme.text-primary));
+        font-size: root.font-sz;
+        font-weight: root.accent || root.active ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 export component SpeakHud inherits Window {
     preferred-width: 840px;
     preferred-height: 350px;
@@ -121,9 +164,20 @@ export component SpeakHud inherits Window {
     in property <string> translation-hint: "";
     in property <bool> editable-mode: false;
     in property <bool> editor-focused: false;
+    in property <bool> vr-mode: false;
+    in-out property <bool> vr-keyboard-open: false;
+    in-out property <bool> vr-kb-shift: false;
+    in-out property <bool> vr-kb-symbol-layer: false;
+    in property <string> vr-ime-badge: "中";
+    in property <bool> vr-ime-native: true;
+    in property <string> vr-ime-reading: "";
+    in property <[string]> vr-candidates: [];
+    in property <int> vr-candidate-selected: -1;
+    in property <bool> vr-cand-has-prev: false;
+    in property <bool> vr-cand-has-next: false;
     in property <int> char-count: 0;
     in property <int> max-chars: 144;
-    in property <bool> auto-send: true;
+    in property <bool> auto-send: false;
     in property <bool> translate-en: false;
     in property <bool> translate-ja: false;
     in property <bool> translate-ko: false;
@@ -134,10 +188,12 @@ export component SpeakHud inherits Window {
     in property <string> clear-hotkey-hint: "";
 
     property <bool> has-translation-target: root.translate-en || root.translate-ja || root.translate-ko;
-    property <bool> auto-send-armed: root.editable-mode && root.auto-send && !root.locked && root.preview-text == "";
-    property <bool> is-editable: root.editable-mode && !root.locked && (!root.auto-send || root.preview-text == "");
+    property <bool> edit-blocked-by-lock: root.locked && !root.vr-mode;
+    property <bool> auto-send-armed: root.editable-mode && root.auto-send && !root.edit-blocked-by-lock && root.preview-text == "";
+    property <bool> is-editable: root.editable-mode && !root.edit-blocked-by-lock && (!root.auto-send || root.preview-text == "");
     property <bool> show-edit-translation-pane: root.is-editable && !root.auto-send && root.has-translation-target
         && (root.preview-translation-text != "" || root.translation-hint != "");
+    property <bool> vr-kb-input-ready: !root.auto-send || root.preview-text == "";
 
     out property <length> edit-area-x: draft-area.absolute-position.x;
     out property <length> edit-area-y: draft-area.absolute-position.y;
@@ -157,6 +213,15 @@ export component SpeakHud inherits Window {
     callback drag-surface-pressed;
     callback draft-edited(string);
     callback draft-cursor-changed(length, length);
+    callback draft-area-pressed;
+    callback toggle-vr-keyboard;
+    callback vr-kb-key-clicked(int, bool);      // (win32_vk, shift)
+    callback vr-kb-text-clicked(string);        // direct Unicode text (symbol layer)
+    callback vr-kb-newline-clicked;             // Shift+Enter newline
+    callback vr-kb-select-candidate(int);       // 0-based slot in current page
+    callback vr-kb-page-candidates(bool);       // true=next, false=prev
+    callback vr-kb-toggle-ime-mode;             // toggle native/alphanumeric mode
+    callback vr-kb-cycle-lang;                  // cycle system IME / language (Win+Space)
 
     public function focus-draft() {
         draft-input.focus();
@@ -433,6 +498,7 @@ export component SpeakHud inherits Window {
                             pointer-event(ev) => {
                                 if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                                     draft-input.focus();
+                                    root.draft-area-pressed();
                                 }
                             }
                         }
@@ -444,9 +510,13 @@ export component SpeakHud inherits Window {
                             height: parent.height - 4px;
                             text: root.editor-focused
                                 ? (root.auto-send-armed
-                                    ? "直接打字将自动关闭「自动发送」并进入编辑（Esc 退出）..."
-                                    : "输入文字（Enter 发送 / Shift+Enter 换行 / Esc 退出）...")
-                                : "等待语音输入，或点击此处直接打字...";
+                                    ? "直接打字将自动关闭「自动发送」并进入编辑..."
+                                    : (root.vr-mode
+                                        ? "可开口在光标处插入语音，或使用下方键盘输入..."
+                                        : "输入文字（Enter 发送 / Shift+Enter 换行 / Esc 退出）..."))
+                                : (root.vr-mode
+                                    ? "等待语音输入，点击此处落光标，或点下方「键盘」打字..."
+                                    : "等待语音输入，或点击此处直接打字...");
                             color: Theme.text-muted;
                             font-size: root.show-edit-translation-pane ? 20px : 22px;
                             wrap: word-wrap;
@@ -557,7 +627,7 @@ export component SpeakHud inherits Window {
 
                 // Auto-send checkbox toggle right beside Send
                 Rectangle {
-                    width: 132px;
+                    width: root.vr-mode ? 120px : 132px;
                     height: 46px;
                     border-radius: Theme.radius-button;
                     background: root.auto-send
@@ -577,9 +647,9 @@ export component SpeakHud inherits Window {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        spacing: 8px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 7px;
                         alignment: center;
 
                         Rectangle {
@@ -613,19 +683,350 @@ export component SpeakHud inherits Window {
                     }
                 }
 
+                // VR integrated keyboard drawer toggle button
+                if root.vr-mode : Rectangle {
+                    width: 104px;
+                    height: 46px;
+                    border-radius: Theme.radius-button;
+                    background: root.vr-keyboard-open
+                        ? (kb-toggle-touch.has-hover ? #38bdf838 : #38bdf824)
+                        : (kb-toggle-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+                    border-width: 1px;
+                    border-color: root.vr-keyboard-open || kb-toggle-touch.has-hover
+                        ? Theme.border-active
+                        : Theme.border-color;
+
+                    kb-toggle-touch := TouchArea {
+                        clicked => { root.toggle-vr-keyboard(); }
+                    }
+
+                    Text {
+                        text: root.vr-keyboard-open ? "收起键盘" : "键盘";
+                        color: root.vr-keyboard-open ? #e0f2fe : Theme.text-primary;
+                        font-size: 16px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
                 HudButton {
-                    horizontal-stretch: 1.3;
+                    horizontal-stretch: root.vr-mode ? 1.0 : 1.3;
                     label: "清空";
                     hotkey-hint: root.clear-hotkey-hint;
                     clicked => { root.clear-clicked(); }
                 }
 
                 HudButton {
-                    horizontal-stretch: 1.3;
+                    horizontal-stretch: root.vr-mode ? 1.0 : 1.3;
                     label: "关闭";
                     base-color: Theme.accent-danger;
                     hover-color: Theme.accent-danger-hover;
                     clicked => { root.close-clicked(); }
+                }
+            }
+
+            // Collapsible integrated VR virtual keyboard drawer (TSF UILess candidates + QWERTY/Symbols)
+            if root.vr-mode && root.vr-keyboard-open : Rectangle {
+                height: 332px;
+                border-radius: 12px;
+                background: #0d1424ee;
+                border-width: 1px;
+                border-color: #38bdf844;
+                clip: true;
+
+                // Absorb stray clicks in gaps between keys so they don't start dragging the HUD.
+                TouchArea {}
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 7px;
+
+                    // Row 0: IME language/mode controls + TSF candidate bar + paging
+                    HorizontalLayout {
+                        height: 42px;
+                        spacing: 6px;
+
+                        VrKeyButton {
+                            width: 48px;
+                            height: 42px;
+                            label: "切语";
+                            font-sz: 14px;
+                            clicked => { root.vr-kb-cycle-lang(); }
+                        }
+
+                        VrKeyButton {
+                            width: 50px;
+                            height: 42px;
+                            label: root.vr-ime-badge;
+                            active: root.vr-ime-native;
+                            font-sz: 16px;
+                            clicked => { root.vr-kb-toggle-ime-mode(); }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 42px;
+                            border-radius: 8px;
+                            background: #09101dcc;
+                            border-width: 1px;
+                            border-color: #24324a;
+                            clip: true;
+
+                            if root.vr-candidates.length > 0 : HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                spacing: 6px;
+
+                                for cand[idx] in root.vr-candidates : Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 64px;
+                                    height: 32px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 6px;
+                                    background: idx == root.vr-candidate-selected
+                                        ? (cand-touch.has-hover ? Theme.accent-primary-hover : Theme.accent-primary)
+                                        : (cand-touch.has-hover ? #283750 : #182336);
+                                    border-width: 1px;
+                                    border-color: idx == root.vr-candidate-selected || cand-touch.has-hover
+                                        ? Theme.border-active
+                                        : #2a3954;
+
+                                    cand-touch := TouchArea {
+                                        clicked => { root.vr-kb-select-candidate(idx); }
+                                    }
+
+                                    Text {
+                                        x: 6px;
+                                        width: parent.width - 12px;
+                                        height: parent.height;
+                                        text: cand;
+                                        color: idx == root.vr-candidate-selected ? #09101a : Theme.text-primary;
+                                        font-size: 16px;
+                                        font-weight: idx == root.vr-candidate-selected ? 700 : 500;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            if root.vr-candidates.length == 0 : Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: !root.vr-kb-input-ready
+                                    ? "自动发送语音识别中，本句发出后即可继续打字..."
+                                    : (root.vr-ime-reading != ""
+                                        ? root.vr-ime-reading
+                                        : "系统输入法就绪 · 支持手柄点按或实体键盘输入");
+                                color: root.vr-ime-reading != "" ? Theme.accent-primary : Theme.text-muted;
+                                font-size: 14px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        VrKeyButton {
+                            width: 38px;
+                            height: 42px;
+                            label: "<";
+                            font-sz: 17px;
+                            enabled: root.vr-cand-has-prev;
+                            clicked => { root.vr-kb-page-candidates(false); }
+                        }
+
+                        VrKeyButton {
+                            width: 38px;
+                            height: 42px;
+                            label: ">";
+                            font-sz: 17px;
+                            enabled: root.vr-cand-has-next;
+                            clicked => { root.vr-kb-page-candidates(true); }
+                        }
+                    }
+
+                    // Row 1: Digits / Symbols + Backspace
+                    if !root.vr-kb-symbol-layer : HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "!" : "1"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(49, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "@" : "2"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(50, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "#" : "3"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(51, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "$" : "4"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(52, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "%" : "5"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(53, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "^" : "6"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(54, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "&" : "7"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(55, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "*" : "8"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(56, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "(" : "9"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(57, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? ")" : "0"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(48, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "_" : "-"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(189, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1.7; label: "退格"; font-sz: 15px; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(8, false); } }
+                    }
+
+                    if root.vr-kb-symbol-layer : HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton { horizontal-stretch: 1; label: "！"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("！"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "？"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("？"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "，"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("，"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "。"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("。"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "、"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("、"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "："; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("："); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "；"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("；"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "…"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("……"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "～"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("～"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "—"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("——"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "·"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("·"); } }
+                        VrKeyButton { horizontal-stretch: 1.7; label: "退格"; font-sz: 15px; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(8, false); } }
+                    }
+
+                    // Row 2: Q..P + =
+                    if !root.vr-kb-symbol-layer : HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "Q" : "q"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(81, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "W" : "w"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(87, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "E" : "e"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(69, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "R" : "r"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(82, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "T" : "t"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(84, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "Y" : "y"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(89, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "U" : "u"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(85, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "I" : "i"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(73, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "O" : "o"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(79, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "P" : "p"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(80, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "+" : "="; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(187, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                    }
+
+                    if root.vr-kb-symbol-layer : HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton { horizontal-stretch: 1; label: "（"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("（"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "）"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("）"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "【"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("【"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "】"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("】"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "「"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("「"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "」"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("」"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "《"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("《"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "》"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("》"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "“"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("“"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "”"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("”"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "~"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("~"); } }
+                    }
+
+                    // Row 3: A..L + ; + Newline
+                    if !root.vr-kb-symbol-layer : HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "A" : "a"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(65, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "S" : "s"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(83, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "D" : "d"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(68, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "F" : "f"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(70, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "G" : "g"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(71, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "H" : "h"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(72, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "J" : "j"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(74, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "K" : "k"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(75, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "L" : "l"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(76, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? ":" : ";"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(186, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1.5; label: "换行"; font-sz: 15px; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-newline-clicked(); } }
+                    }
+
+                    if root.vr-kb-symbol-layer : HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton { horizontal-stretch: 1; label: "@"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("@"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "#"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("#"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "￥"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("￥"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "%"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("%"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "&"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("&"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "*"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("*"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "+"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("+"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "-"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("-"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "_"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("_"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "/"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("/"); } }
+                        VrKeyButton { horizontal-stretch: 1.5; label: "换行"; font-sz: 15px; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-newline-clicked(); } }
+                    }
+
+                    // Row 4: Shift + Z..M + , . /
+                    if !root.vr-kb-symbol-layer : HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton { horizontal-stretch: 1.5; label: "Shift"; font-sz: 15px; active: root.vr-kb-shift; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-shift = !root.vr-kb-shift; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "Z" : "z"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(90, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "X" : "x"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(88, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "C" : "c"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(67, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "V" : "v"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(86, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "B" : "b"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(66, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "N" : "n"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(78, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "M" : "m"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(77, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "<" : ","; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(188, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? ">" : "."; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(190, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: root.vr-kb-shift ? "?" : "/"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-key-clicked(191, root.vr-kb-shift); root.vr-kb-shift = false; } }
+                    }
+
+                    if root.vr-kb-symbol-layer : HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton { horizontal-stretch: 1.5; label: "返回"; font-sz: 15px; clicked => { root.vr-kb-symbol-layer = false; } }
+                        VrKeyButton { horizontal-stretch: 1; label: "("; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("("); } }
+                        VrKeyButton { horizontal-stretch: 1; label: ")"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked(")"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "["; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("["); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "]"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("]"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "<"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("<"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: ">"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked(">"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "="; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("="); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "!"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("!"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "?"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("?"); } }
+                        VrKeyButton { horizontal-stretch: 1; label: "w"; enabled: root.vr-kb-input-ready; clicked => { root.vr-kb-text-clicked("w"); } }
+                    }
+
+                    // Row 5: Symbol toggle + CN/EN + Space + Left/Right caret nudge + Enter
+                    HorizontalLayout {
+                        height: 46px;
+                        spacing: 5px;
+                        VrKeyButton {
+                            horizontal-stretch: 1.4;
+                            label: root.vr-kb-symbol-layer ? "ABC" : "符号";
+                            font-sz: 15px;
+                            active: root.vr-kb-symbol-layer;
+                            clicked => { root.vr-kb-symbol-layer = !root.vr-kb-symbol-layer; }
+                        }
+                        VrKeyButton {
+                            horizontal-stretch: 1.2;
+                            label: "中/英";
+                            font-sz: 15px;
+                            clicked => { root.vr-kb-toggle-ime-mode(); }
+                        }
+                        VrKeyButton {
+                            horizontal-stretch: 4.0;
+                            label: "空格";
+                            font-sz: 16px;
+                            enabled: root.vr-kb-input-ready;
+                            clicked => { root.vr-kb-key-clicked(32, false); }
+                        }
+                        VrKeyButton {
+                            horizontal-stretch: 1.0;
+                            label: "←";
+                            font-sz: 18px;
+                            enabled: root.vr-kb-input-ready;
+                            clicked => { root.vr-kb-key-clicked(37, false); }
+                        }
+                        VrKeyButton {
+                            horizontal-stretch: 1.0;
+                            label: "→";
+                            font-sz: 18px;
+                            enabled: root.vr-kb-input-ready;
+                            clicked => { root.vr-kb-key-clicked(39, false); }
+                        }
+                        VrKeyButton {
+                            horizontal-stretch: 1.8;
+                            label: "确认 / 发送";
+                            font-sz: 15px;
+                            accent: true;
+                            enabled: root.vr-kb-input-ready;
+                            clicked => { root.vr-kb-key-clicked(13, false); }
+                        }
+                    }
                 }
             }
         }

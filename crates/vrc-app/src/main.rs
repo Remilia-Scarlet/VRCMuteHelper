@@ -10,6 +10,8 @@ mod speak_editor;
 mod speak_session;
 mod translate_session;
 mod updater;
+#[cfg(windows)]
+mod vr_ime_bridge;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -33,8 +35,8 @@ use vrc_openvr::{
     SteamVrBindingSnapshot, SteamVrRuntime,
 };
 use vrc_render::{
-    ComponentHandle, ModelRc, OffscreenSurface, SpeakHudHost, SubtitleItem, TranslateHudHost,
-    VecModel, VrcSlintPlatform,
+    ComponentHandle, ModelRc, OffscreenSurface, SharedString, SpeakHudHost, SubtitleItem,
+    TranslateHudHost, VecModel, VrcSlintPlatform,
 };
 
 #[cfg(windows)]
@@ -48,15 +50,33 @@ use crate::settings_desktop::{DesktopSettingsHost, SettingsAction};
 use crate::speak_editor::{DraftSyncHint, SpeakDraftEditor};
 use crate::speak_session::{SpeakCommand, SpeakController, SpeakTranslateTargets};
 use crate::translate_session::{TranslateCommand, TranslateController};
+#[cfg(windows)]
+use crate::vr_ime_bridge::VrImeBridge;
 
 const HUD_PIXELS_PER_METER: f32 = 2000.0;
 const MIN_HUD_WIDTH_PX: f32 = 440.0;
 const MIN_HUD_HEIGHT_PX: f32 = 240.0;
 const MAX_HUD_WIDTH_PX: f32 = 1024.0;
 const MAX_HUD_PIXELS: f32 = 520_000.0; // ~2.08 MB RGBA8, safely within SteamVR SetOverlayRaw IPC limits
+/// Additional vertical pixel height appended below Speak HUD when the integrated VR virtual
+/// keyboard drawer is expanded (`332px` drawer panel + `10px` outer VerticalLayout spacing).
+const VR_KEYBOARD_DRAWER_PX: u32 = 342;
 pub(crate) const LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(80);
 pub(crate) const LIVE_RESIZE_MIN_DELTA_PX: u32 = 16;
 pub(crate) const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[cfg(windows)]
+pub(crate) enum VrKbAction {
+    ToggleDrawer,
+    DraftAreaPressed,
+    Key { vk: u16, shift: bool },
+    DirectText(String),
+    Newline,
+    SelectCandidate(usize),
+    PageCandidates(bool),
+    ToggleImeMode,
+    CycleLang,
+}
 
 #[derive(Default)]
 struct HudUploadState {
@@ -106,6 +126,105 @@ fn hud_pixel_size_for_pose(pose: &WindowPose) -> (u32, u32) {
     let w_px = ((w / 2.0).round() as u32 * 2).max(2);
     let h_px = ((h / 2.0).round() as u32 * 2).max(2).min(w_px);
     (w_px, h_px)
+}
+
+fn speak_drawer_local_up(pose: &WindowPose) -> glam::Vec3 {
+    let rot = glam::Quat::from_euler(
+        glam::EulerRot::YXZ,
+        pose.yaw_deg.to_radians(),
+        pose.pitch_deg.to_radians(),
+        0.0,
+    );
+    rot * glam::Vec3::Y
+}
+
+/// Convert the saved collapsed Speak `base_pose` into runtime `(surface_w, surface_h)` and
+/// `display_pose` when the integrated VR virtual keyboard drawer is open or closed.
+///
+/// Expanding appends `VR_KEYBOARD_DRAWER_PX` vertically while keeping `width_meters` fixed
+/// and shifts the overlay center downward along the HUD's local `-Y` axis by `ΔH / 2`, so the
+/// upper Speak panel stays locked in 3D space without jumping.
+pub(crate) fn speak_display_layout(base_pose: &WindowPose, kb_open: bool) -> ((u32, u32), WindowPose) {
+    let (base_w, base_h) = hud_pixel_size_for_pose(base_pose);
+    if !kb_open {
+        return ((base_w, base_h), *base_pose);
+    }
+    let exp_h = base_h + VR_KEYBOARD_DRAWER_PX;
+    let delta_h_m = base_pose.width_meters * (VR_KEYBOARD_DRAWER_PX as f32 / base_w as f32);
+    let shift = speak_drawer_local_up(base_pose) * (-0.5 * delta_h_m);
+    let mut display = *base_pose;
+    display.offset_x += shift.x;
+    display.offset_y += shift.y;
+    display.offset_z += shift.z;
+    display.aspect_ratio = base_w as f32 / exp_h as f32;
+    ((base_w, exp_h), display)
+}
+
+/// Recover the saved collapsed Speak `base_pose` from an interacted display pose (drag-move
+/// or edge-resize while the VR keyboard drawer is open or closed).
+pub(crate) fn recover_speak_base_pose(
+    prev_base_pose: &WindowPose,
+    display_pose: &WindowPose,
+    kb_open: bool,
+) -> WindowPose {
+    if !kb_open {
+        return clamp_pose(*display_pose);
+    }
+    let (_, prev_disp) = speak_display_layout(prev_base_pose, true);
+    let moved_only = (display_pose.width_meters - prev_disp.width_meters).abs() < 1e-4
+        && (display_pose.aspect_ratio - prev_disp.aspect_ratio).abs() < 1e-3;
+    let base_aspect = if moved_only {
+        prev_base_pose.aspect_ratio
+    } else {
+        let approx_base_w = (display_pose.width_meters * HUD_PIXELS_PER_METER)
+            .clamp(MIN_HUD_WIDTH_PX, MAX_HUD_WIDTH_PX);
+        let drawer_h_m =
+            display_pose.width_meters * (VR_KEYBOARD_DRAWER_PX as f32 / approx_base_w);
+        let disp_h_m = display_pose.width_meters / display_pose.aspect_ratio.max(0.5);
+        let base_h_m = (disp_h_m - drawer_h_m).max(display_pose.width_meters / 3.5);
+        (display_pose.width_meters / base_h_m).clamp(1.0, 3.5)
+    };
+    let (new_base_w, _) = hud_pixel_size_for_pose(&WindowPose {
+        width_meters: display_pose.width_meters,
+        aspect_ratio: base_aspect,
+        ..*display_pose
+    });
+    let delta_h_m = display_pose.width_meters * (VR_KEYBOARD_DRAWER_PX as f32 / new_base_w as f32);
+    let unshift = speak_drawer_local_up(display_pose) * (0.5 * delta_h_m);
+    clamp_pose(WindowPose {
+        offset_x: display_pose.offset_x + unshift.x,
+        offset_y: display_pose.offset_y + unshift.y,
+        offset_z: display_pose.offset_z + unshift.z,
+        pitch_deg: display_pose.pitch_deg,
+        yaw_deg: display_pose.yaw_deg,
+        width_meters: display_pose.width_meters,
+        aspect_ratio: base_aspect,
+    })
+}
+
+pub(crate) fn maybe_resize_speak_surface_for_layout(
+    surface: &mut OffscreenSurface,
+    base_pose: &WindowPose,
+    kb_open: bool,
+    min_delta_px: u32,
+) -> bool {
+    let ((target_w, target_h), _) = speak_display_layout(base_pose, kb_open);
+    let dw = surface.width().abs_diff(target_w);
+    let dh = surface.height().abs_diff(target_h);
+    if dw >= min_delta_px || dh >= min_delta_px {
+        debug!(
+            old_w = surface.width(),
+            old_h = surface.height(),
+            new_w = target_w,
+            new_h = target_h,
+            kb_open,
+            "Resizing Speak HUD offscreen buffer"
+        );
+        surface.resize(target_w, target_h);
+        true
+    } else {
+        false
+    }
 }
 
 pub(crate) fn speak_pose_from_cfg(cfg: &AppConfig) -> WindowPose {
@@ -428,6 +547,8 @@ fn main() -> Result<()> {
     let suppress_draft_edit = Rc::new(Cell::new(false));
     #[cfg(windows)]
     let speak_cursor_pos: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
+    #[cfg(windows)]
+    let vr_kb_actions: Rc<RefCell<Vec<VrKbAction>>> = Rc::new(RefCell::new(Vec::new()));
     let translate_items: Rc<VecModel<SubtitleItem>> = Rc::new(VecModel::default());
     translate_hud
         .ui
@@ -454,17 +575,16 @@ fn main() -> Result<()> {
     {
         let cmd_tx = speak_ctrl.command_sender();
         let ui_weak = speak_hud.ui.as_weak();
-        let desktop_flag = Rc::clone(&is_desktop_mode);
         #[cfg(windows)]
         let send_flag = Rc::clone(&speak_send_requested);
         speak_hud.ui.on_send_clicked(move || {
             info!("Slint callback fired: SpeakHud::send_clicked");
-            #[cfg(windows)]
-            if *desktop_flag.borrow() {
-                send_flag.set(true);
-                return;
-            }
             if let Some(ui) = ui_weak.upgrade() {
+                #[cfg(windows)]
+                if ui.get_editable_mode() {
+                    send_flag.set(true);
+                    return;
+                }
                 let text = ui.get_preview_text().to_string();
                 if !text.trim().is_empty() {
                     let _ = cmd_tx.send(SpeakCommand::SendText(text));
@@ -571,23 +691,67 @@ fn main() -> Result<()> {
     {
         let cmd_tx = speak_ctrl.command_sender();
         let ui_weak = speak_hud.ui.as_weak();
-        let desktop_flag = Rc::clone(&is_desktop_mode);
         #[cfg(windows)]
         let clear_flag = Rc::clone(&speak_clear_requested);
         speak_hud.ui.on_clear_clicked(move || {
             info!("Slint callback fired: SpeakHud::clear_clicked");
-            #[cfg(windows)]
-            if *desktop_flag.borrow() {
-                clear_flag.set(true);
-                return;
-            }
-            let _ = cmd_tx.send(SpeakCommand::Clear);
             if let Some(ui) = ui_weak.upgrade() {
+                #[cfg(windows)]
+                if ui.get_editable_mode() {
+                    clear_flag.set(true);
+                    return;
+                }
+                let _ = cmd_tx.send(SpeakCommand::Clear);
                 ui.set_preview_text("".into());
                 ui.set_preview_translation_text("".into());
                 ui.set_preview_original_text("".into());
                 ui.set_char_count(0);
             }
+        });
+    }
+    #[cfg(windows)]
+    {
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_toggle_vr_keyboard(move || {
+            q.borrow_mut().push(VrKbAction::ToggleDrawer);
+        });
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_draft_area_pressed(move || {
+            q.borrow_mut().push(VrKbAction::DraftAreaPressed);
+        });
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_vr_kb_key_clicked(move |vk, shift| {
+            q.borrow_mut().push(VrKbAction::Key {
+                vk: vk as u16,
+                shift,
+            });
+        });
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_vr_kb_text_clicked(move |text| {
+            q.borrow_mut().push(VrKbAction::DirectText(text.to_string()));
+        });
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_vr_kb_newline_clicked(move || {
+            q.borrow_mut().push(VrKbAction::Newline);
+        });
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_vr_kb_select_candidate(move |idx| {
+            if idx >= 0 {
+                q.borrow_mut()
+                    .push(VrKbAction::SelectCandidate(idx as usize));
+            }
+        });
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_vr_kb_page_candidates(move |next| {
+            q.borrow_mut().push(VrKbAction::PageCandidates(next));
+        });
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_vr_kb_toggle_ime_mode(move || {
+            q.borrow_mut().push(VrKbAction::ToggleImeMode);
+        });
+        let q = Rc::clone(&vr_kb_actions);
+        speak_hud.ui.on_vr_kb_cycle_lang(move || {
+            q.borrow_mut().push(VrKbAction::CycleLang);
         });
     }
     #[cfg(windows)]
@@ -730,6 +894,11 @@ fn main() -> Result<()> {
                 settings_btn_clicked,
                 speak_drag_pressed,
                 translate_drag_pressed,
+                speak_send_requested,
+                speak_clear_requested,
+                speak_draft_edited,
+                suppress_draft_edit,
+                vr_kb_actions,
                 &mut cur_speak_pose,
                 &mut cur_translate_pose,
                 &mut speak_ctrl,
@@ -924,6 +1093,17 @@ fn main() -> Result<()> {
                         }
                         SettingsAction::ToggleSteamVrAutoLaunch => {
                             desktop_settings.set_banner("未检测到 SteamVR，请先启动 SteamVR 再设置自动启动", 3);
+                        }
+                        SettingsAction::VrKeyboardDefaultOpenChanged(enabled) => {
+                            *config_dirty_since.borrow_mut() = Some(Instant::now());
+                            desktop_settings.set_banner(
+                                if enabled {
+                                    "已设置 VR 模式打开 Speak 窗口时默认展开虚拟键盘（启动 SteamVR 后生效）"
+                                } else {
+                                    "已设置 VR 模式打开 Speak 窗口时默认收起虚拟键盘（启动 SteamVR 后生效）"
+                                },
+                                1,
+                            );
                         }
                         SettingsAction::ModelsSaved { speak, translate } => {
                             let fallback_key = speak.api_key.clone();
@@ -1572,6 +1752,52 @@ fn main() -> Result<()> {
         desktop_settings.update_auto_launch(true, vr.get_auto_launch());
     }
 
+    let cmd_tx = speak_ctrl.command_sender();
+    let tr_cmd_tx = translate_ctrl.command_sender();
+
+    // Enable integrated VR editable Speak HUD + collapsible virtual keyboard drawer
+    speak_hud.ui.set_vr_mode(true);
+    #[cfg(windows)]
+    let max_chars = config.borrow().osc.max_chars_per_message.max(1);
+    #[cfg(windows)]
+    let mut speak_editor = SpeakDraftEditor::new(Rc::clone(&suppress_draft_edit));
+    #[cfg(windows)]
+    let mut vr_ime = match VrImeBridge::create() {
+        Ok(bridge) => Some(bridge),
+        Err(err) => {
+            warn!(%err, "Failed to initialize VR Windows TSF IME bridge; VR typing disabled");
+            None
+        }
+    };
+    #[cfg(windows)]
+    let vr_candidates_model: Rc<VecModel<SharedString>> = Rc::new(VecModel::default());
+    #[cfg(windows)]
+    {
+        speak_hud.ui.set_editable_mode(true);
+        speak_hud
+            .ui
+            .set_vr_candidates(ModelRc::from(Rc::clone(&vr_candidates_model)));
+        if let Some(ime) = vr_ime.as_ref() {
+            let (badge, native) = ime.ime_badge();
+            speak_hud.ui.set_vr_ime_badge(badge.into());
+            speak_hud.ui.set_vr_ime_native(native);
+        }
+        let _ = cmd_tx.send(SpeakCommand::SetManualEditMode {
+            enabled: true,
+            translate_mode: config.borrow().desktop.edit_translate_mode,
+        });
+    }
+
+    let mut vr_keyboard_open = config.borrow().windows.vr_keyboard_default_open;
+    let mut applied_vr_kb_open = vr_keyboard_open;
+    speak_hud.ui.set_vr_keyboard_open(vr_keyboard_open);
+    let _ = maybe_resize_speak_surface_for_layout(
+        &mut speak_hud.surface,
+        &cur_speak_pose,
+        vr_keyboard_open,
+        1,
+    );
+
     let mut speak_upload_state = HudUploadState::default();
     let mut translate_upload_state = HudUploadState::default();
     #[cfg(windows)]
@@ -1589,12 +1815,13 @@ fn main() -> Result<()> {
     let mut cur_settings_pose = settings_pose_from_cfg(&config.borrow(), 840.0 / 720.0);
 
     // Apply initial HUD transforms (HMD-relative or World-fixed) and upload initial frames
+    let (_, init_speak_display) = speak_display_layout(&cur_speak_pose, vr_keyboard_open);
     apply_hud_transform(
         &mut vr,
         HudKind::Speak,
         cur_anchor_mode,
         speak_world_anchor,
-        &cur_speak_pose,
+        &init_speak_display,
         config.borrow().windows.speak.opacity,
     )?;
     upload_if_dirty(
@@ -1624,6 +1851,7 @@ fn main() -> Result<()> {
     let mut applied_translate_vis = false;
     let mut settings_vr_visible = false;
     let mut applied_settings_vis = false;
+    let mut applied_auto_send = speak_hud.ui.get_auto_send();
     let mut hovered_hud: Option<HudKind> = None;
     let mut active_resize_highlight: Option<HudKind> = None;
     let mut last_live_resize = Instant::now() - LIVE_RESIZE_INTERVAL;
@@ -1632,8 +1860,19 @@ fn main() -> Result<()> {
     let mut last_bindings_snapshot: Option<SteamVrBindingSnapshot> = None;
     let mut initial_unbound_checked = false;
 
-    let cmd_tx = speak_ctrl.command_sender();
-    let tr_cmd_tx = translate_ctrl.command_sender();
+    #[cfg(windows)]
+    let dispatch_draft_sync = |hint: DraftSyncHint| {
+        if let Some(reached) = hint.limit_reached_changed {
+            let _ = cmd_tx.send(SpeakCommand::SetManualLimitReached(reached));
+        }
+        if let Some(text) = hint.draft_text {
+            let _ = cmd_tx.send(SpeakCommand::SyncManualDraft {
+                text,
+                translate_now: hint.translate_now,
+                translate_debounced: hint.translate_debounced,
+            });
+        }
+    };
 
     info!("Entering OpenVR overlay loop (press SteamVR bindings to toggle Speak / Translate HUD)");
 
@@ -1670,12 +1909,14 @@ fn main() -> Result<()> {
                                 cfg.windows.settings.opacity,
                             )
                         };
+                        let (_, speak_disp) =
+                            speak_display_layout(&cur_speak_pose, vr_keyboard_open);
                         if let Err(err) = apply_hud_transform(
                             &mut vr,
                             HudKind::Speak,
                             cur_anchor_mode,
                             speak_world_anchor,
-                            &cur_speak_pose,
+                            &speak_disp,
                             s_op,
                         ) {
                             warn!(?mode, %err, "Failed to switch Speak HUD anchor mode");
@@ -1725,12 +1966,14 @@ fn main() -> Result<()> {
                                         cfg.windows.settings.opacity,
                                     )
                                 };
+                                let (_, speak_disp) =
+                                    speak_display_layout(&cur_speak_pose, vr_keyboard_open);
                                 let _ = apply_hud_transform(
                                     &mut vr,
                                     HudKind::Speak,
                                     cur_anchor_mode,
                                     speak_world_anchor,
-                                    &cur_speak_pose,
+                                    &speak_disp,
                                     s_op,
                                 );
                                 let _ = apply_hud_transform(
@@ -1773,12 +2016,15 @@ fn main() -> Result<()> {
                                 HudKind::Speak => {
                                     cfg.windows.speak = def.windows.speak;
                                     cur_speak_pose = speak_pose_from_cfg(&cfg);
-                                    maybe_resize_surface_for_pose(
+                                    maybe_resize_speak_surface_for_layout(
                                         &mut speak_hud.surface,
                                         &cur_speak_pose,
+                                        vr_keyboard_open,
                                         1,
                                     );
-                                    (cur_speak_pose, cfg.windows.speak.opacity, speak_world_anchor)
+                                    let (_, speak_disp) =
+                                        speak_display_layout(&cur_speak_pose, vr_keyboard_open);
+                                    (speak_disp, cfg.windows.speak.opacity, speak_world_anchor)
                                 }
                                 HudKind::Translate => {
                                     cfg.windows.translate = def.windows.translate;
@@ -1869,6 +2115,20 @@ fn main() -> Result<()> {
                             }
                         }
                     }
+                    SettingsAction::VrKeyboardDefaultOpenChanged(enabled) => {
+                        *config_dirty_since.borrow_mut() = Some(Instant::now());
+                        if *speak_visible.borrow() {
+                            vr_keyboard_open = enabled;
+                        }
+                        desktop_settings.set_banner(
+                            if enabled {
+                                "已开启：打开 Speak 窗口时默认展开 VR 虚拟键盘"
+                            } else {
+                                "已关闭：打开 Speak 窗口时默认收起 VR 虚拟键盘"
+                            },
+                            1,
+                        );
+                    }
                     SettingsAction::ModelsSaved { speak, translate } => {
                         let fallback_key = speak.api_key.clone();
                         translate_hud
@@ -1917,9 +2177,24 @@ fn main() -> Result<()> {
                     SettingsAction::DesktopHotkeyRecordingChanged(_) => {}
                     SettingsAction::DesktopHotkeysChanged
                     | SettingsAction::DesktopOpacityChanged(_)
-                    | SettingsAction::DesktopAlwaysOnTopChanged(_)
-                    | SettingsAction::DesktopEditTranslateModeChanged(_) => {
+                    | SettingsAction::DesktopAlwaysOnTopChanged(_) => {
                         *config_dirty_since.borrow_mut() = Some(Instant::now());
+                    }
+                    SettingsAction::DesktopEditTranslateModeChanged(mode) => {
+                        let _ = cmd_tx.send(SpeakCommand::SetManualEditMode {
+                            enabled: true,
+                            translate_mode: mode,
+                        });
+                        *config_dirty_since.borrow_mut() = Some(Instant::now());
+                        let msg = match mode {
+                            DesktopEditTranslateMode::AutoDebounce => {
+                                "Speak 手动编辑已切换为「停手自动重译（实时预览）」"
+                            }
+                            DesktopEditTranslateMode::OnSendOnly => {
+                                "Speak 手动编辑已切换为「仅在发送时翻译（省 Token）」"
+                            }
+                        };
+                        desktop_settings.set_banner(msg, 1);
                     }
                     SettingsAction::ResetDesktopWindow(hud) => {
                         {
@@ -2019,21 +2294,50 @@ fn main() -> Result<()> {
         let cur_translate = *translate_visible.borrow();
 
         if cur_speak != applied_speak_vis {
-            if cur_anchor_mode == WindowAnchorMode::World {
-                if cur_speak {
+            if cur_speak {
+                vr_keyboard_open = config.borrow().windows.vr_keyboard_default_open;
+                applied_vr_kb_open = vr_keyboard_open;
+                speak_hud.ui.set_vr_keyboard_open(vr_keyboard_open);
+                #[cfg(windows)]
+                {
+                    speak_editor.clear_all(&speak_hud);
+                    speak_hud.surface.inject_window_active(true);
+                }
+                let _ = maybe_resize_speak_surface_for_layout(
+                    &mut speak_hud.surface,
+                    &cur_speak_pose,
+                    vr_keyboard_open,
+                    1,
+                );
+                let (_, speak_disp) = speak_display_layout(&cur_speak_pose, vr_keyboard_open);
+                if cur_anchor_mode == WindowAnchorMode::World {
                     speak_world_anchor = vr.get_hmd_world_pose().map(level_world_anchor);
-                    if speak_world_anchor.is_some() {
-                        let opacity = config.borrow().windows.speak.opacity;
-                        let _ = apply_hud_transform(
-                            &mut vr,
-                            HudKind::Speak,
-                            cur_anchor_mode,
-                            speak_world_anchor,
-                            &cur_speak_pose,
-                            opacity,
-                        );
+                }
+                let opacity = config.borrow().windows.speak.opacity;
+                let _ = apply_hud_transform(
+                    &mut vr,
+                    HudKind::Speak,
+                    cur_anchor_mode,
+                    speak_world_anchor,
+                    &speak_disp,
+                    opacity,
+                );
+            } else {
+                #[cfg(windows)]
+                {
+                    speak_editor.cancel_ime_preedit(&speak_hud);
+                    speak_hud.ui.invoke_clear_draft_focus();
+                    speak_hud.ui.set_editor_focused(false);
+                    if let Some(ime) = vr_ime.as_mut() {
+                        ime.set_active(false);
                     }
-                } else {
+                    vr_candidates_model.set_vec(Vec::new());
+                    speak_hud.ui.set_vr_candidate_selected(-1);
+                    speak_hud.ui.set_vr_cand_has_prev(false);
+                    speak_hud.ui.set_vr_cand_has_next(false);
+                    speak_hud.ui.set_vr_ime_reading("".into());
+                }
+                if cur_anchor_mode == WindowAnchorMode::World {
                     speak_world_anchor = None;
                 }
             }
@@ -2042,11 +2346,88 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
         }
+
+        // Handle auto-send toggle transitions in VR mode (preserving vr_keyboard_open state)
+        let cur_auto_send_now = speak_hud.ui.get_auto_send();
+        if cur_auto_send_now != applied_auto_send {
+            applied_auto_send = cur_auto_send_now;
+            #[cfg(windows)]
+            {
+                if cur_auto_send_now {
+                    speak_editor.cancel_ime_preedit(&speak_hud);
+                    speak_hud.ui.invoke_clear_draft_focus();
+                    speak_hud.ui.set_editor_focused(false);
+                    if let Some(ime) = vr_ime.as_mut() {
+                        ime.cancel_composition();
+                    }
+                    speak_editor.clear_all(&speak_hud);
+                } else {
+                    speak_editor.seed_from_preview(&speak_hud);
+                    let seeded = speak_editor.clean_draft_text(&speak_hud);
+                    if !seeded.trim().is_empty() {
+                        let _ = cmd_tx.send(SpeakCommand::SyncManualDraft {
+                            text: seeded,
+                            translate_now: true,
+                            translate_debounced: false,
+                        });
+                    }
+                    if cur_speak && vr_keyboard_open {
+                        speak_hud.surface.inject_window_active(true);
+                        speak_hud.ui.invoke_focus_draft();
+                        speak_hud.ui.set_editor_focused(true);
+                    }
+                }
+            }
+        }
+
         speak_ctrl.set_listening(cur_speak, &speak_hud);
         speak_ctrl.poll_ui(&speak_hud);
         #[cfg(windows)]
-        if let Some(snap) = speak_ctrl.take_usage_update() {
-            desktop_settings.update_usage(&snap);
+        {
+            if let Some(tr_text) = speak_ctrl.take_manual_translation_text() {
+                speak_editor.set_cached_translation(tr_text);
+                if !cur_auto_send_now {
+                    speak_editor.sync_hud_counters(&speak_hud);
+                }
+            }
+            let speech_chunks = speak_ctrl.take_speech_chunks();
+            if !cur_auto_send_now && !speech_chunks.is_empty() {
+                let translation_only = speak_hud.ui.get_send_translation_only()
+                    && (speak_hud.ui.get_translate_en()
+                        || speak_hud.ui.get_translate_ja()
+                        || speak_hud.ui.get_translate_ko());
+                for (sid, text, is_final) in speech_chunks {
+                    let hint = speak_editor.on_speech_chunk(
+                        &speak_hud,
+                        sid,
+                        &text,
+                        is_final,
+                        max_chars,
+                        translation_only,
+                    );
+                    dispatch_draft_sync(hint);
+                }
+            }
+            if let Some(snap) = speak_ctrl.take_usage_update() {
+                desktop_settings.update_usage(&snap);
+            }
+        }
+        let auto_send_speech_active =
+            cur_auto_send_now && !speak_hud.ui.get_preview_text().is_empty();
+        #[cfg(windows)]
+        if auto_send_speech_active
+            && (speak_hud.ui.get_editor_focused()
+                || speak_hud.ui.invoke_draft_has_focus()
+                || vr_ime.as_ref().is_some_and(|i| i.is_ime_composing()))
+        {
+            speak_editor.cancel_ime_preedit(&speak_hud);
+            speak_hud.ui.invoke_clear_draft_focus();
+            speak_hud.ui.set_editor_focused(false);
+            if let Some(ime) = vr_ime.as_mut() {
+                ime.cancel_composition();
+            }
+            speak_draft_edited.set(false);
+            debug!("Incoming auto-send speech disarmed empty VR Speak input cursor");
         }
         if cur_translate != applied_translate_vis {
             if cur_anchor_mode == WindowAnchorMode::World {
@@ -2124,6 +2505,8 @@ fn main() -> Result<()> {
         let any_visible = cur_speak || cur_translate || settings_vr_visible;
         if any_visible {
             let hmd_world = vr.get_hmd_world_pose();
+            let (_, mut speak_display_pose) =
+                speak_display_layout(&cur_speak_pose, vr_keyboard_open);
             if cur_anchor_mode == WindowAnchorMode::World {
                 if cur_speak && speak_world_anchor.is_none() {
                     if let Some(hmd) = hmd_world.map(level_world_anchor) {
@@ -2134,7 +2517,7 @@ fn main() -> Result<()> {
                             HudKind::Speak,
                             cur_anchor_mode,
                             speak_world_anchor,
-                            &cur_speak_pose,
+                            &speak_display_pose,
                             opacity,
                         );
                     }
@@ -2188,7 +2571,7 @@ fn main() -> Result<()> {
                 cur_speak,
                 cur_translate,
                 settings_vr_visible,
-                &cur_speak_pose,
+                &speak_display_pose,
                 &cur_translate_pose,
                 &cur_settings_pose,
             );
@@ -2249,7 +2632,7 @@ fn main() -> Result<()> {
                 speak_anchor,
                 translate_anchor,
                 settings_anchor,
-                cur_speak_pose,
+                speak_display_pose,
                 cur_translate_pose,
                 Some(cur_settings_pose),
                 speak_locked,
@@ -2258,14 +2641,23 @@ fn main() -> Result<()> {
 
             // Apply live drag-move / edge-resize transform immediately
             if let Some((hud, new_pose)) = inter.pose_update {
-                let (opacity, world_anchor) = match hud {
+                let (applied_pose, opacity, world_anchor) = match hud {
                     HudKind::Speak => {
-                        cur_speak_pose = new_pose;
-                        (config.borrow().windows.speak.opacity, speak_world_anchor)
+                        cur_speak_pose =
+                            recover_speak_base_pose(&cur_speak_pose, &new_pose, vr_keyboard_open);
+                        let (_, next_disp) =
+                            speak_display_layout(&cur_speak_pose, vr_keyboard_open);
+                        speak_display_pose = next_disp;
+                        (
+                            speak_display_pose,
+                            config.borrow().windows.speak.opacity,
+                            speak_world_anchor,
+                        )
                     }
                     HudKind::Translate => {
                         cur_translate_pose = new_pose;
                         (
+                            cur_translate_pose,
                             config.borrow().windows.translate.opacity,
                             translate_world_anchor,
                         )
@@ -2273,6 +2665,7 @@ fn main() -> Result<()> {
                     HudKind::Settings => {
                         cur_settings_pose = new_pose;
                         (
+                            cur_settings_pose,
                             config.borrow().windows.settings.opacity,
                             settings_world_anchor,
                         )
@@ -2283,7 +2676,7 @@ fn main() -> Result<()> {
                     hud,
                     cur_anchor_mode,
                     world_anchor,
-                    &new_pose,
+                    &applied_pose,
                     opacity,
                 ) {
                     warn!(?hud, %err, "Failed to update live HUD transform");
@@ -2292,9 +2685,10 @@ fn main() -> Result<()> {
                 // visibly reflows in real time rather than jumping only on release.
                 if last_live_resize.elapsed() >= LIVE_RESIZE_INTERVAL {
                     let resized = match hud {
-                        HudKind::Speak => maybe_resize_surface_for_pose(
+                        HudKind::Speak => maybe_resize_speak_surface_for_layout(
                             &mut speak_hud.surface,
-                            &new_pose,
+                            &cur_speak_pose,
+                            vr_keyboard_open,
                             LIVE_RESIZE_MIN_DELTA_PX,
                         ),
                         HudKind::Translate => maybe_resize_surface_for_pose(
@@ -2326,20 +2720,43 @@ fn main() -> Result<()> {
 
             // Commit final pose on drag release (snap offscreen buffer to final size + debounce save)
             if let Some((hud, committed)) = inter.committed_pose {
-                apply_pose_to_cfg(&mut config.borrow_mut(), hud, committed);
+                let committed_base = match hud {
+                    HudKind::Speak => {
+                        recover_speak_base_pose(&cur_speak_pose, &committed, vr_keyboard_open)
+                    }
+                    _ => committed,
+                };
+                apply_pose_to_cfg(&mut config.borrow_mut(), hud, committed_base);
                 let (w, h) = match hud {
                     HudKind::Speak => {
-                        cur_speak_pose = committed;
-                        maybe_resize_surface_for_pose(&mut speak_hud.surface, &committed, 1);
+                        cur_speak_pose = committed_base;
+                        maybe_resize_speak_surface_for_layout(
+                            &mut speak_hud.surface,
+                            &cur_speak_pose,
+                            vr_keyboard_open,
+                            1,
+                        );
+                        let (_, next_disp) =
+                            speak_display_layout(&cur_speak_pose, vr_keyboard_open);
+                        speak_display_pose = next_disp;
+                        let opacity = config.borrow().windows.speak.opacity;
+                        let _ = apply_hud_transform(
+                            &mut vr,
+                            HudKind::Speak,
+                            cur_anchor_mode,
+                            speak_world_anchor,
+                            &speak_display_pose,
+                            opacity,
+                        );
                         (speak_hud.surface.width(), speak_hud.surface.height())
                     }
                     HudKind::Translate => {
-                        cur_translate_pose = committed;
-                        maybe_resize_surface_for_pose(&mut translate_hud.surface, &committed, 1);
+                        cur_translate_pose = committed_base;
+                        maybe_resize_surface_for_pose(&mut translate_hud.surface, &committed_base, 1);
                         (translate_hud.surface.width(), translate_hud.surface.height())
                     }
                     HudKind::Settings => {
-                        cur_settings_pose = committed;
+                        cur_settings_pose = committed_base;
                         #[cfg(windows)]
                         {
                             (
@@ -2358,8 +2775,8 @@ fn main() -> Result<()> {
                 desktop_settings.sync_pose_view(&config.borrow(), cur_speak, cur_translate);
                 info!(
                     ?hud,
-                    width = committed.width_meters,
-                    aspect = committed.aspect_ratio,
+                    width = committed_base.width_meters,
+                    aspect = committed_base.aspect_ratio,
                     tex_w = w,
                     tex_h = h,
                     "Committed HUD transform"
@@ -2408,7 +2825,27 @@ fn main() -> Result<()> {
                             if hand_state.ui_click {
                                 debug!(hud = ?h.hud, hand = ?h.hand, x, y, "Inject Slint PointerPressed");
                                 match h.hud {
-                                    HudKind::Speak => speak_drag_pressed.set(false),
+                                    HudKind::Speak => {
+                                        speak_drag_pressed.set(false);
+                                        #[cfg(windows)]
+                                        if !auto_send_speech_active {
+                                            let ex = speak_hud.ui.get_edit_area_x();
+                                            let ey = speak_hud.ui.get_edit_area_y();
+                                            let ew = speak_hud.ui.get_edit_area_width();
+                                            let eh = speak_hud.ui.get_edit_area_height();
+                                            if ew > 0.0
+                                                && eh > 0.0
+                                                && x >= ex
+                                                && x <= ex + ew
+                                                && y >= ey
+                                                && y <= ey + eh
+                                            {
+                                                speak_editor.detach_voice_anchor();
+                                                speak_hud.surface.inject_window_active(true);
+                                                speak_hud.ui.set_editor_focused(true);
+                                            }
+                                        }
+                                    }
                                     HudKind::Translate => translate_drag_pressed.set(false),
                                     #[cfg(windows)]
                                     HudKind::Settings => desktop_settings.clear_drag_surface_flag(),
@@ -2429,7 +2866,9 @@ fn main() -> Result<()> {
                                 };
                                 if hit_empty_bg {
                                     let (anchor, pose, locked) = match h.hud {
-                                        HudKind::Speak => (speak_anchor, cur_speak_pose, speak_locked),
+                                        HudKind::Speak => {
+                                            (speak_anchor, speak_display_pose, speak_locked)
+                                        }
                                         HudKind::Translate => {
                                             (translate_anchor, cur_translate_pose, translate_locked)
                                         }
@@ -2479,6 +2918,331 @@ fn main() -> Result<()> {
                         HudKind::Settings => desktop_settings.surface().inject_pointer_exited(),
                         #[cfg(not(windows))]
                         HudKind::Settings => {}
+                    }
+                }
+            }
+
+            // Process VR Speak virtual keyboard drawer actions, TSF UILess IME events, and manual draft send/clear
+            #[cfg(windows)]
+            {
+                let queued_kb: Vec<VrKbAction> = std::mem::take(&mut *vr_kb_actions.borrow_mut());
+                for act in queued_kb {
+                    match act {
+                        VrKbAction::ToggleDrawer => {
+                            vr_keyboard_open = !vr_keyboard_open;
+                            info!(vr_keyboard_open, "Toggled integrated VR Speak keyboard drawer");
+                        }
+                        VrKbAction::DraftAreaPressed => {
+                            if !auto_send_speech_active {
+                                speak_editor.detach_voice_anchor();
+                                speak_hud.surface.inject_window_active(true);
+                                if !speak_hud.ui.invoke_draft_has_focus() {
+                                    speak_hud.ui.invoke_focus_draft();
+                                }
+                                speak_hud.ui.set_editor_focused(true);
+                            }
+                        }
+                        VrKbAction::Key { vk, shift } => {
+                            if !auto_send_speech_active {
+                                speak_hud.surface.inject_window_active(true);
+                                if !speak_hud.ui.invoke_draft_has_focus() {
+                                    speak_hud.ui.invoke_focus_draft();
+                                }
+                                speak_hud.ui.set_editor_focused(true);
+                                if let Some(ime) = vr_ime.as_mut() {
+                                    ime.send_virtual_key(vk, shift);
+                                }
+                            }
+                        }
+                        VrKbAction::DirectText(text) => {
+                            if !auto_send_speech_active {
+                                speak_hud.surface.inject_window_active(true);
+                                if !speak_hud.ui.invoke_draft_has_focus() {
+                                    speak_hud.ui.invoke_focus_draft();
+                                }
+                                speak_hud.ui.set_editor_focused(true);
+                                if let Some(ime) = vr_ime.as_mut() {
+                                    ime.send_direct_text(&text);
+                                }
+                            }
+                        }
+                        VrKbAction::Newline => {
+                            if !auto_send_speech_active {
+                                speak_hud.surface.inject_window_active(true);
+                                if !speak_hud.ui.invoke_draft_has_focus() {
+                                    speak_hud.ui.invoke_focus_draft();
+                                }
+                                speak_hud.ui.set_editor_focused(true);
+                                if let Some(ime) = vr_ime.as_mut() {
+                                    ime.send_newline();
+                                } else {
+                                    speak_editor.detach_voice_anchor();
+                                    let nl = SharedString::from("\n");
+                                    speak_hud.surface.inject_key_pressed(nl.clone());
+                                    speak_hud.surface.inject_key_released(nl);
+                                    speak_draft_edited.set(true);
+                                }
+                            }
+                        }
+                        VrKbAction::SelectCandidate(slot) => {
+                            if !auto_send_speech_active {
+                                speak_hud.surface.inject_window_active(true);
+                                if !speak_hud.ui.invoke_draft_has_focus() {
+                                    speak_hud.ui.invoke_focus_draft();
+                                }
+                                speak_hud.ui.set_editor_focused(true);
+                                if let Some(ime) = vr_ime.as_mut() {
+                                    ime.select_candidate(slot);
+                                }
+                            }
+                        }
+                        VrKbAction::PageCandidates(next) => {
+                            if !auto_send_speech_active {
+                                if let Some(ime) = vr_ime.as_mut() {
+                                    ime.page_candidates(next);
+                                }
+                            }
+                        }
+                        VrKbAction::ToggleImeMode => {
+                            if let Some(ime) = vr_ime.as_mut() {
+                                ime.toggle_ime_native_mode();
+                            }
+                        }
+                        VrKbAction::CycleLang => {
+                            if let Some(ime) = vr_ime.as_mut() {
+                                ime.cycle_input_language();
+                            }
+                        }
+                    }
+                }
+
+                // Apply VR keyboard drawer open/close layout transitions smoothly in 3D space
+                if vr_keyboard_open != applied_vr_kb_open {
+                    applied_vr_kb_open = vr_keyboard_open;
+                    speak_hud.ui.set_vr_keyboard_open(vr_keyboard_open);
+                    let _ = maybe_resize_speak_surface_for_layout(
+                        &mut speak_hud.surface,
+                        &cur_speak_pose,
+                        vr_keyboard_open,
+                        1,
+                    );
+                    let (_, next_disp) =
+                        speak_display_layout(&cur_speak_pose, vr_keyboard_open);
+                    let opacity = config.borrow().windows.speak.opacity;
+                    let _ = apply_hud_transform(
+                        &mut vr,
+                        HudKind::Speak,
+                        cur_anchor_mode,
+                        speak_world_anchor,
+                        &next_disp,
+                        opacity,
+                    );
+                    if !vr_keyboard_open {
+                        speak_editor.cancel_ime_preedit(&speak_hud);
+                        vr_candidates_model.set_vec(Vec::new());
+                        speak_hud.ui.set_vr_candidate_selected(-1);
+                        speak_hud.ui.set_vr_cand_has_prev(false);
+                        speak_hud.ui.set_vr_cand_has_next(false);
+                        speak_hud.ui.set_vr_ime_reading("".into());
+                    } else if cur_speak && !auto_send_speech_active {
+                        speak_hud.surface.inject_window_active(true);
+                        speak_hud.ui.invoke_focus_draft();
+                        speak_hud.ui.set_editor_focused(true);
+                    }
+                }
+
+                // Keep off-screen Win32 IME focus active ONLY while Speak is visible, keyboard is open,
+                // and auto-send speech is not occupying the box; immediately restore focus to VRChat otherwise.
+                let want_ime_active = cur_speak && vr_keyboard_open && !auto_send_speech_active;
+                if let Some(ime) = vr_ime.as_mut() {
+                    if ime.is_active() != want_ime_active {
+                        ime.set_active(want_ime_active);
+                        if want_ime_active {
+                            speak_hud.surface.inject_window_active(true);
+                            speak_hud.ui.invoke_focus_draft();
+                            speak_hud.ui.set_editor_focused(true);
+                        }
+                    }
+                }
+
+                let cur_auto_send_eff = Cell::new(cur_auto_send_now);
+                let mut auto_uncheck_for_typing = |ui: &vrc_render::SpeakHud| {
+                    if cur_auto_send_eff.get() {
+                        cur_auto_send_eff.set(false);
+                        applied_auto_send = false;
+                        ui.set_auto_send(false);
+                        config.borrow_mut().osc.auto_send = false;
+                        *config_dirty_since.borrow_mut() = Some(Instant::now());
+                        let _ = cmd_tx.send(SpeakCommand::SetAutoSend(false));
+                        info!("User started typing in empty VR Speak box; automatically disabled auto-send and entered edit mode");
+                    }
+                };
+
+                let mut submit_manual_draft = speak_send_requested.replace(false);
+                let clear_manual_draft = speak_clear_requested.replace(false);
+
+                if let Some(ime) = vr_ime.as_mut() {
+                    let ime_res = ime.tick();
+                    if ime_res.ime_badge_changed {
+                        let (badge, native) = ime.ime_badge();
+                        speak_hud.ui.set_vr_ime_badge(badge.into());
+                        speak_hud.ui.set_vr_ime_native(native);
+                    }
+                    if ime_res.candidates_changed {
+                        let c = ime.candidates();
+                        let list: Vec<SharedString> =
+                            c.candidates.iter().map(|s| SharedString::from(s.as_str())).collect();
+                        vr_candidates_model.set_vec(list);
+                        speak_hud.ui.set_vr_candidate_selected(c.selected_in_page);
+                        speak_hud.ui.set_vr_cand_has_prev(c.has_prev_page);
+                        speak_hud.ui.set_vr_cand_has_next(c.has_next_page);
+                        speak_hud.ui.set_vr_ime_reading(c.reading.clone().into());
+                    }
+
+                    for tev in ime_res.text_events {
+                        match tev {
+                            OverlayTextEvent::FocusChanged(active) => {
+                                if active && !auto_send_speech_active {
+                                    speak_hud.surface.inject_window_active(true);
+                                    speak_hud.ui.invoke_focus_draft();
+                                    speak_hud.ui.set_editor_focused(true);
+                                } else if !active {
+                                    speak_editor.cancel_ime_preedit(&speak_hud);
+                                }
+                            }
+                            OverlayTextEvent::EditorPointerDown => {}
+                            OverlayTextEvent::KeyDown { vk, ctrl_down } => {
+                                if !auto_send_speech_active {
+                                    if let Some(key) = map_vk_to_slint_key(vk, ctrl_down) {
+                                        speak_hud.surface.inject_key_pressed(key);
+                                        if is_nav_or_edit_vk(vk, ctrl_down) {
+                                            speak_editor.detach_voice_anchor();
+                                        }
+                                    }
+                                }
+                            }
+                            OverlayTextEvent::KeyUp { vk, ctrl_down } => {
+                                if !auto_send_speech_active {
+                                    if let Some(key) = map_vk_to_slint_key(vk, ctrl_down) {
+                                        speak_hud.surface.inject_key_released(key);
+                                    }
+                                }
+                            }
+                            OverlayTextEvent::NewlineRequested => {
+                                if !auto_send_speech_active {
+                                    speak_editor.detach_voice_anchor();
+                                    let nl = SharedString::from("\n");
+                                    speak_hud.surface.inject_key_pressed(nl.clone());
+                                    speak_hud.surface.inject_key_released(nl);
+                                    if !speak_hud.ui.get_draft_text().is_empty() {
+                                        auto_uncheck_for_typing(&speak_hud.ui);
+                                    }
+                                }
+                            }
+                            OverlayTextEvent::CharInput(ch) => {
+                                if !auto_send_speech_active {
+                                    speak_editor.detach_voice_anchor();
+                                    let s = SharedString::from(ch.to_string());
+                                    speak_hud.surface.inject_key_pressed(s.clone());
+                                    speak_hud.surface.inject_key_released(s);
+                                    if !speak_hud.ui.get_draft_text().is_empty() {
+                                        auto_uncheck_for_typing(&speak_hud.ui);
+                                    }
+                                }
+                            }
+                            OverlayTextEvent::ImeStart => {
+                                if !auto_send_speech_active {
+                                    auto_uncheck_for_typing(&speak_hud.ui);
+                                    speak_editor.on_ime_start();
+                                }
+                            }
+                            OverlayTextEvent::ImePreedit(preedit) => {
+                                if !auto_send_speech_active {
+                                    if !preedit.is_empty() {
+                                        auto_uncheck_for_typing(&speak_hud.ui);
+                                    }
+                                    speak_editor.on_ime_preedit(&speak_hud, &preedit);
+                                }
+                            }
+                            OverlayTextEvent::ImeCommit(committed) => {
+                                if !auto_send_speech_active {
+                                    if !committed.is_empty() {
+                                        auto_uncheck_for_typing(&speak_hud.ui);
+                                    }
+                                    let hint = speak_editor.on_ime_commit(
+                                        &speak_hud,
+                                        &committed,
+                                        max_chars,
+                                    );
+                                    dispatch_draft_sync(hint);
+                                }
+                            }
+                            OverlayTextEvent::ImeEnd => {
+                                if !auto_send_speech_active {
+                                    let hint = speak_editor.on_ime_end(&speak_hud, max_chars);
+                                    dispatch_draft_sync(hint);
+                                }
+                            }
+                            OverlayTextEvent::EscapeRequested => {
+                                // Collapse VR keyboard and return Win32 focus to VRChat.
+                                vr_keyboard_open = false;
+                            }
+                            OverlayTextEvent::SubmitRequested => {
+                                if !cur_auto_send_eff.get() && !speak_editor.is_ime_composing() {
+                                    submit_manual_draft = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if speak_draft_edited.replace(false) && !auto_send_speech_active {
+                    if !speak_hud.ui.get_draft_text().is_empty() {
+                        auto_uncheck_for_typing(&speak_hud.ui);
+                    }
+                    if !cur_auto_send_eff.get() {
+                        let hint = speak_editor.on_user_edited(&speak_hud, max_chars);
+                        dispatch_draft_sync(hint);
+                    }
+                }
+
+                if submit_manual_draft {
+                    if cur_auto_send_eff.get() {
+                        let text = speak_hud.ui.get_preview_text().to_string();
+                        if !text.trim().is_empty() {
+                            let _ = cmd_tx.send(SpeakCommand::SendText(text));
+                            if let Some(ime) = vr_ime.as_mut() {
+                                ime.cancel_composition();
+                            }
+                            speak_editor.clear_all(&speak_hud);
+                        }
+                    } else {
+                        let clean = speak_editor.clean_draft_text(&speak_hud);
+                        if !clean.trim().is_empty() {
+                            let _ = cmd_tx.send(SpeakCommand::SendManualDraft(clean));
+                            if let Some(ime) = vr_ime.as_mut() {
+                                ime.cancel_composition();
+                            }
+                            speak_editor.clear_all(&speak_hud);
+                            // Keep VR keyboard open & caret focused for seamless follow-up chat.
+                            if vr_keyboard_open {
+                                speak_hud.surface.inject_window_active(true);
+                                speak_hud.ui.invoke_focus_draft();
+                                speak_hud.ui.set_editor_focused(true);
+                            }
+                            info!("Sent VR manual Speak draft to Chatbox");
+                        }
+                    }
+                } else if clear_manual_draft {
+                    let _ = cmd_tx.send(SpeakCommand::Clear);
+                    if let Some(ime) = vr_ime.as_mut() {
+                        ime.cancel_composition();
+                    }
+                    speak_editor.clear_all(&speak_hud);
+                    if vr_keyboard_open && !auto_send_speech_active {
+                        speak_hud.surface.inject_window_active(true);
+                        speak_hud.ui.invoke_focus_draft();
+                        speak_hud.ui.set_editor_focused(true);
                     }
                 }
             }
@@ -2593,5 +3357,47 @@ mod tests {
         let full = thumbstick_scroll_delta(1.0);
         assert!(gentle > 0.0 && full > gentle);
         assert!((thumbstick_scroll_delta(-1.0) + full).abs() < 1e-5);
+    }
+
+    #[test]
+    fn vr_keyboard_drawer_keeps_upper_speak_top_edge_anchored_and_round_trips() {
+        let base = WindowPose {
+            offset_x: 0.05,
+            offset_y: -0.18,
+            offset_z: -0.85,
+            pitch_deg: 8.0,
+            yaw_deg: -12.0,
+            width_meters: 0.42,
+            aspect_ratio: 2.4,
+        };
+        let ((base_w, base_h), closed_disp) = speak_display_layout(&base, false);
+        assert_eq!((base_w, base_h), (840, 350));
+        assert_eq!(closed_disp, base);
+
+        let ((exp_w, exp_h), open_disp) = speak_display_layout(&base, true);
+        assert_eq!(exp_w, base_w);
+        assert_eq!(exp_h, base_h + VR_KEYBOARD_DRAWER_PX);
+        assert!((open_disp.width_meters - base.width_meters).abs() < 1e-6);
+
+        // Verify top edge center in 3D anchor space is IDENTICAL before and after expansion
+        let up = speak_drawer_local_up(&base);
+        let base_h_m = base.width_meters * (base_h as f32 / base_w as f32);
+        let exp_h_m = open_disp.width_meters * (exp_h as f32 / exp_w as f32);
+        let top_closed = glam::Vec3::new(base.offset_x, base.offset_y, base.offset_z)
+            + up * (0.5 * base_h_m);
+        let top_open = glam::Vec3::new(open_disp.offset_x, open_disp.offset_y, open_disp.offset_z)
+            + up * (0.5 * exp_h_m);
+        assert!(
+            (top_closed - top_open).length() < 1e-5,
+            "top edge shifted: closed={top_closed:?}, open={top_open:?}"
+        );
+
+        // Verify recovering base pose after moving/unchanged display pose round-trips exactly
+        let recovered = recover_speak_base_pose(&base, &open_disp, true);
+        assert!((recovered.offset_x - base.offset_x).abs() < 1e-5);
+        assert!((recovered.offset_y - base.offset_y).abs() < 1e-5);
+        assert!((recovered.offset_z - base.offset_z).abs() < 1e-5);
+        assert!((recovered.width_meters - base.width_meters).abs() < 1e-5);
+        assert!((recovered.aspect_ratio - base.aspect_ratio).abs() < 1e-5);
     }
 }

@@ -31,6 +31,7 @@ pub enum SettingsAction {
     ResetPose(HudKind),
     OpenSteamVrBindings,
     ToggleSteamVrAutoLaunch,
+    VrKeyboardDefaultOpenChanged(bool),
     ModelsSaved {
         speak: SpeakProviderConfig,
         translate: TranslateProviderConfig,
@@ -407,7 +408,10 @@ mod win32_settings {
         pub fn pump_events(&mut self) {
             unsafe {
                 let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                for _ in 0..256 {
+                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        break;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -571,6 +575,7 @@ fn anchor_mode_to_index(mode: WindowAnchorMode) -> i32 {
 
 fn populate_general_ui(ui: &SettingsWindow, cfg: &AppConfig) {
     ui.set_anchor_mode(anchor_mode_to_index(cfg.windows.anchor_mode));
+    ui.set_vr_keyboard_default_open(cfg.windows.vr_keyboard_default_open);
 }
 
 fn populate_desktop_ui(
@@ -1232,6 +1237,25 @@ impl DesktopSettingsHost {
             host.ui.on_toggle_steamvr_auto_launch(move || {
                 acts.borrow_mut()
                     .push(SettingsAction::ToggleSteamVrAutoLaunch);
+            });
+        }
+
+        // Callback: Toggle whether VR Speak virtual keyboard drawer opens expanded by default
+        {
+            let ui_weak = host.ui.as_weak();
+            let cfg_rc = Rc::clone(&config);
+            let acts = Rc::clone(&actions);
+            host.ui.on_toggle_vr_keyboard_default_open(move || {
+                let next = {
+                    let mut cfg = cfg_rc.borrow_mut();
+                    cfg.windows.vr_keyboard_default_open = !cfg.windows.vr_keyboard_default_open;
+                    cfg.windows.vr_keyboard_default_open
+                };
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_vr_keyboard_default_open(next);
+                }
+                acts.borrow_mut()
+                    .push(SettingsAction::VrKeyboardDefaultOpenChanged(next));
             });
         }
 

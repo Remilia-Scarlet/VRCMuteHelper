@@ -298,7 +298,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> speak-translate-model-dropdown-open: false;
     in-out property <bool> show-speak-translate-model-help: false;
 
-    in-out property <int> translate-mode: 0; // 0=同传模式, 1=先转文字后翻译模式
+    in-out property <int> translate-mode: 1; // 0=同传模式, 1=先转文字后翻译模式
     in-out property <string> translate-model: "qwen3.8-livetranslate-flash-realtime";
     in-out property <string> translate-cascade-mt-model: "deepseek-v4.1-flash";
     in-out property <bool> translate-mt-dropdown-open: false;
@@ -323,6 +323,7 @@ export component SettingsWindow inherits Window {
     // VR mode settings controls
     in-out property <int> anchor-mode: 0; // 0=相对VRC世界固定, 1=相对头显画面固定
     in-out property <bool> anchor-mode-dropdown-open: false;
+    in-out property <bool> vr-keyboard-default-open: false;
     in-out property <bool> steamvr-auto-launch: false;
     in-out property <bool> steamvr-connected: false;
     in-out property <bool> show-binding-help-dialog: false;
@@ -366,6 +367,7 @@ export component SettingsWindow inherits Window {
     callback reset-hud-pose(int);
     callback open-steamvr-bindings;
     callback toggle-steamvr-auto-launch;
+    callback toggle-vr-keyboard-default-open;
     callback save-config-clicked;
     callback toggle-desktop-hud(int);
     callback toggle-desktop-click-through;
@@ -1958,6 +1960,110 @@ export component SettingsWindow inherits Window {
                                     height: 36px;
                                     label: "重置翻译窗口";
                                     clicked => { root.reset-hud-pose(1); }
+                                }
+                            }
+                        }
+                    }
+
+                    // VR Virtual Keyboard & Speak Editing Card
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "Speak 键盘与编辑设置";
+                                color: Theme.text-primary;
+                                font-size: 16px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+
+                                    Text {
+                                        text: "打开 Speak 窗口时默认展开虚拟键盘";
+                                        color: Theme.text-primary;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "开启后，每次打开 Speak 窗口时底部虚拟键盘会自动展开（不受「自动发送」开关影响）；关闭时默认收起，点击 Speak 底部「键盘」按钮随时展开/收起。";
+                                        color: Theme.text-muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                ActionButton {
+                                    width: 96px;
+                                    height: 34px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.vr-keyboard-default-open ? "默认展开" : "默认收起";
+                                    base-color: root.vr-keyboard-default-open ? Theme.accent-primary : Theme.accent-neutral;
+                                    hover-color: root.vr-keyboard-default-open ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                    label-color: root.vr-keyboard-default-open ? #09101a : Theme.text-primary;
+                                    clicked => { root.toggle-vr-keyboard-default-open(); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: #253044;
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+
+                                Text {
+                                    text: "Speak 手动编辑时的翻译时机（未勾选自动发送时生效，与桌面模式共用）";
+                                    color: Theme.text-primary;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+
+                                    ActionButton {
+                                        horizontal-stretch: 1;
+                                        height: 36px;
+                                        label: "停手自动重译（实时预览）";
+                                        base-color: root.desktop-edit-translate-mode == 0 ? Theme.accent-primary : Theme.accent-neutral;
+                                        hover-color: root.desktop-edit-translate-mode == 0 ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                        label-color: root.desktop-edit-translate-mode == 0 ? #09101a : Theme.text-primary;
+                                        clicked => { root.desktop-edit-translate-mode-changed(0); }
+                                    }
+
+                                    ActionButton {
+                                        horizontal-stretch: 1;
+                                        height: 36px;
+                                        label: "仅在发送时翻译（省 Token）";
+                                        base-color: root.desktop-edit-translate-mode == 1 ? Theme.accent-primary : Theme.accent-neutral;
+                                        hover-color: root.desktop-edit-translate-mode == 1 ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                                        label-color: root.desktop-edit-translate-mode == 1 ? #09101a : Theme.text-primary;
+                                        clicked => { root.desktop-edit-translate-mode-changed(1); }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.desktop-edit-translate-mode == 0
+                                        ? "停手约 0.6 秒后自动重译草稿并实时更新上方译文预览；发送时直接发出最新译文。"
+                                        : "编辑与语音插入期间不额外调用翻译接口，点击发送时按最新原文一次性翻译并发送。";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
                             }
                         }

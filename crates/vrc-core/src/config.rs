@@ -72,7 +72,7 @@ impl Default for OscConfig {
             host: "127.0.0.1".to_string(),
             port: 9000,
             send_typing_indicator: true,
-            auto_send: true,
+            auto_send: false,
             max_chars_per_message: 144,
             min_send_interval_ms: 1500,
         }
@@ -181,7 +181,7 @@ pub enum TranslateMode {
 
 impl Default for TranslateMode {
     fn default() -> Self {
-        Self::LiveTranslate
+        Self::CascadeAsrMt
     }
 }
 
@@ -208,7 +208,7 @@ impl Default for TranslateProviderConfig {
     fn default() -> Self {
         Self {
             provider: "dashscope_live_translate".to_string(),
-            mode: TranslateMode::LiveTranslate,
+            mode: TranslateMode::CascadeAsrMt,
             base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
             api_key: String::new(),
             model: "qwen3.8-livetranslate-flash-realtime".to_string(),
@@ -266,6 +266,9 @@ impl Default for WindowAnchorMode {
 #[serde(default)]
 pub struct WindowsConfig {
     pub anchor_mode: WindowAnchorMode,
+    /// Whether the integrated VR virtual keyboard drawer opens expanded by default
+    /// whenever the Speak HUD is shown (independent of `osc.auto_send`).
+    pub vr_keyboard_default_open: bool,
     pub speak: SpeakWindowConfig,
     pub translate: TranslateWindowConfig,
     pub settings: SettingsVrWindowConfig,
@@ -275,6 +278,7 @@ impl Default for WindowsConfig {
     fn default() -> Self {
         Self {
             anchor_mode: WindowAnchorMode::World,
+            vr_keyboard_default_open: false,
             speak: SpeakWindowConfig::default(),
             translate: TranslateWindowConfig::default(),
             settings: SettingsVrWindowConfig::default(),
@@ -583,6 +587,7 @@ mod tests {
             }
         }"#;
         let cfg: AppConfig = serde_json::from_str(legacy_json).expect("parse legacy json");
+        assert!(!cfg.osc.auto_send);
         assert!(cfg.audio.local_vad_enabled);
         assert!((cfg.audio.vad_sensitivity - 0.6).abs() < 1e-6);
         assert_eq!(cfg.speak_provider.resolve_api_key().as_deref(), Some("sk-test-123"));
@@ -593,7 +598,7 @@ mod tests {
         assert!(!cfg.speak_provider.semantic_punctuation_enabled);
         assert_eq!(cfg.speak_provider.max_sentence_silence_ms, 600);
         assert_eq!(cfg.speak_provider.idle_timeout_secs, 15);
-        assert_eq!(cfg.translate_provider.mode, TranslateMode::LiveTranslate);
+        assert_eq!(cfg.translate_provider.mode, TranslateMode::CascadeAsrMt);
         assert_eq!(
             cfg.translate_provider.model,
             "qwen3.8-livetranslate-flash-realtime"
@@ -609,6 +614,7 @@ mod tests {
         assert_eq!(cfg.desktop.hotkey_toggle_translate, "Alt+2");
         assert_eq!(cfg.desktop.hotkey_toggle_click_through, "Alt+3");
         assert!(cfg.desktop.always_on_top);
+        assert!(!cfg.windows.vr_keyboard_default_open);
         assert_eq!(
             cfg.desktop.edit_translate_mode,
             DesktopEditTranslateMode::AutoDebounce
