@@ -6,31 +6,34 @@ mod tsf;
 use std::mem::size_of;
 
 use anyhow::{anyhow, Result};
+use tracing::debug;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{
-    ImmGetContext, ImmGetConversionStatus, ImmGetOpenStatus, ImmNotifyIME, ImmReleaseContext,
-    ImmSetConversionStatus, ImmSetOpenStatus, CPS_CANCEL, CPS_COMPLETE, GCS_COMPSTR, GCS_RESULTSTR,
-    IME_CMODE_FULLSHAPE, IME_CMODE_NATIVE, IME_CONVERSION_MODE, IME_SENTENCE_MODE,
-    IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, ISC_SHOWUIALLCANDIDATEWINDOW,
+    ImmGetContext, ImmGetConversionStatus, ImmGetDefaultIMEWnd, ImmGetOpenStatus, ImmNotifyIME,
+    ImmReleaseContext, ImmSetConversionStatus, ImmSetOpenStatus, CPS_CANCEL, CPS_COMPLETE,
+    GCS_COMPSTR, GCS_RESULTSTR, IMC_SETCONVERSIONMODE, IMC_SETOPENSTATUS, IME_CMODE_NATIVE,
+    IME_CONVERSION_MODE, IME_SENTENCE_MODE, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE,
+    IMN_OPENCANDIDATE, IMN_SETCONVERSIONMODE, IMN_SETOPENSTATUS, ISC_SHOWUIALLCANDIDATEWINDOW,
     ISC_SHOWUICOMPOSITIONWINDOW, NI_COMPOSITIONSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, MapVirtualKeyW, SendInput,
     SetFocus, ACTIVATE_KEYBOARD_LAYOUT_FLAGS, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_PROCESSKEY, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HANGUL, VK_HOME, VK_KANJI, VK_LEFT, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_PROCESSKEY, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
-    GetWindowLongPtrW, IsWindow, IsWindowVisible, PeekMessageW, RegisterClassExW,
+    GetWindowLongPtrW, IsWindow, IsWindowVisible, PeekMessageW, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWL_EXSTYLE, MSG, PM_REMOVE, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CHAR, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-    WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_IME_CONTROL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::common::{
@@ -39,8 +42,23 @@ use super::common::{
 };
 use super::layered_window::OverlayTextEvent;
 use imm::read_imm_candidate_list;
+use tsf::compute_toggled_conversion;
 
-pub use tsf::{ComApartment, TsfCapture, TsfRuntime};
+pub use tsf::{ComApartment, TsfCapture, TsfInputMode, TsfRuntime};
+
+/// Result of attempting to toggle CJK native vs alphanumeric mode on the active layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CjkToggleOutcome {
+    /// Active keyboard layout is not Chinese/Japanese/Korean; caller should cycle layouts instead.
+    NotCjkLayout,
+    /// Native/alphanumeric state was updated synchronously via TSF/IMM32.
+    Applied,
+    /// Synchronous APIs were ignored by the IME, so a native toggle key was injected via `SendInput`.
+    DispatchedHotkeyFallback,
+    /// Synchronous APIs were ignored and hotkey fallback could not be dispatched (e.g. not foreground
+    /// or modifier keys currently held).
+    Unchanged,
+}
 
 const OFFSCREEN_POS: i32 = -32000;
 
@@ -222,21 +240,19 @@ impl ImeHostWindow {
     }
 
     pub fn pump_window_messages(&mut self) {
-        let mut msg = MSG::default();
-        for _ in 0..256 {
-            let Some(hwnd) = self.window.live_hwnd() else {
-                break;
-            };
-            // SAFETY: `hwnd` is guaranteed live and no `RefCell` borrow is held.
-            let has_msg =
-                unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool();
-            if !has_msg {
-                break;
-            }
-            // SAFETY: Translating and dispatching message for `hwnd`.
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        self.pump_ime_messages();
+    }
+
+    fn pump_ime_messages(&self) {
+        pump_messages_while(|| self.window.live_hwnd());
+        if let Some(hwnd) = self.window.live_hwnd() {
+            // SAFETY: `hwnd` was re-verified live on the current UI thread after pumping its queue.
+            let def_ime = unsafe { ImmGetDefaultIMEWnd(hwnd) };
+            if !def_ime.0.is_null() && def_ime != hwnd {
+                pump_messages_while(|| {
+                    // SAFETY: Re-validating the thread's default IME window before each `PeekMessageW`.
+                    unsafe { IsWindow(Some(def_ime)).as_bool() }.then_some(def_ime)
+                });
             }
         }
     }
@@ -293,48 +309,117 @@ impl ImeHostWindow {
         }
     }
 
-    /// Toggle between CJK native mode and alphanumeric mode, returning `false` if current layout
-    /// is non-CJK (caller should cycle input language instead).
-    pub fn toggle_cjk_native_mode(&self) -> bool {
+    /// Query whether the active CJK IME is currently in native mode (preferring TSF compartments
+    /// over IMM32 and merging missing TSF fields with IMM32 so partial TSF states never misreport).
+    fn is_cjk_native_active(&self, tsf: Option<&TsfRuntime>) -> bool {
+        let tsf_mode = tsf.and_then(TsfRuntime::query_input_mode);
+        if let Some(strict) = tsf_mode.and_then(TsfInputMode::is_native_strict) {
+            return strict;
+        }
+        let imm_mode = self
+            .window
+            .live_hwnd()
+            .and_then(query_imm_mode)
+            .map(|(open, conv, _)| (open, conv));
+        resolve_cjk_native_mode(tsf_mode, imm_mode)
+    }
+
+    /// Toggle between CJK native mode (e.g. 中文 / あ / 한) and alphanumeric mode (英 / A).
+    ///
+    /// Uses a layered strategy to handle both modern Windows 10/11 TSF IMEs (Microsoft Pinyin,
+    /// Japanese/Korean IMEs) and legacy/third-party IMM32 IMEs:
+    /// 1. Update TSF thread compartments (`GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION` and
+    ///    `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`) plus IMM32/`WM_IME_CONTROL` when needed.
+    /// 2. Pump IME messages and verify whether the observed native mode actually flipped.
+    /// 3. If leaving native mode was ignored (common on certain Windows 11 Microsoft Pinyin builds
+    ///    and Japanese IMEs), fall back to closing the IME open status (`OPENCLOSE = 0`).
+    /// 4. If all synchronous APIs were rejected while foregrounded, inject the language's native
+    ///    mode-toggle key (`LShift` for Chinese, `VK_KANJI` for Japanese, `VK_HANGUL` for Korean).
+    pub fn toggle_cjk_native_mode(&self, tsf: Option<&TsfRuntime>) -> CjkToggleOutcome {
         // SAFETY: Reading active keyboard layout for the current thread.
         let hkl = unsafe { GetKeyboardLayout(0) };
         let primary_lang = (hkl.0 as usize & 0xFFFF) & 0x03FF;
-        let is_cjk = matches!(primary_lang, 0x04 | 0x11 | 0x12);
-        if !is_cjk {
-            return false;
+        if !is_cjk_primary_lang(primary_lang) {
+            return CjkToggleOutcome::NotCjkLayout;
         }
 
-        let Some(hwnd) = self.window.live_hwnd() else {
-            return true;
-        };
+        if self.window.live_hwnd().is_none() {
+            return CjkToggleOutcome::Unchanged;
+        }
 
-        // SAFETY: `hwnd` is guaranteed live; acquiring transient IMM32 context and toggling native bit.
-        unsafe {
-            let himc = ImmGetContext(hwnd);
-            if !himc.is_invalid() {
-                let open = ImmGetOpenStatus(himc).as_bool();
-                let mut conv = IME_CONVERSION_MODE(0);
-                let mut sent = IME_SENTENCE_MODE(0);
-                let _ = ImmGetConversionStatus(himc, Some(&mut conv), Some(&mut sent));
-                let currently_native = open && (conv.0 & IME_CMODE_NATIVE.0) != 0;
-                if currently_native {
-                    let next_conv = IME_CONVERSION_MODE(
-                        conv.0 & !(IME_CMODE_NATIVE.0 | IME_CMODE_FULLSHAPE.0),
-                    );
-                    let _ = ImmSetConversionStatus(himc, next_conv, sent);
-                } else {
-                    let _ = ImmSetOpenStatus(himc, true);
-                    let next_conv = if primary_lang == 0x11 {
-                        IME_CONVERSION_MODE(conv.0 | IME_CMODE_NATIVE.0 | IME_CMODE_FULLSHAPE.0)
-                    } else {
-                        IME_CONVERSION_MODE(conv.0 | IME_CMODE_NATIVE.0)
-                    };
-                    let _ = ImmSetConversionStatus(himc, next_conv, sent);
-                }
-                let _ = ImmReleaseContext(hwnd, himc);
+        let currently_native = self.is_cjk_native_active(tsf);
+        let target_native = !currently_native;
+
+        // Stage 1: Modern TSF compartment toggle (authoritative on Windows 10/11 Microsoft Pinyin).
+        if let Some(tsf_rt) = tsf {
+            let _ = tsf_rt.set_native_mode(target_native, primary_lang);
+            self.pump_ime_messages();
+        }
+
+        // Synchronize IMM32 + DefaultIMEWnd when TSF is absent or IMM32 did not mirror the change.
+        let Some(hwnd) = self.window.live_hwnd() else {
+            return CjkToggleOutcome::Unchanged;
+        };
+        if let Some((imm_open, imm_conv, imm_sent)) = query_imm_mode(hwnd) {
+            let imm_native = imm_open && (imm_conv & IME_CMODE_NATIVE.0) != 0;
+            if tsf.is_none() || imm_native != target_native {
+                let next_conv = compute_toggled_conversion(imm_conv, target_native, primary_lang);
+                let open_override = target_native.then_some(true);
+                apply_imm_mode(hwnd, open_override, Some((next_conv, imm_sent)));
+                self.pump_ime_messages();
             }
         }
-        true
+
+        if self.is_cjk_native_active(tsf) == target_native {
+            debug!(
+                hkl = format_args!("0x{:X}", hkl.0 as usize),
+                target_native, "Toggled CJK IME native mode via TSF/IMM32 conversion state"
+            );
+            return CjkToggleOutcome::Applied;
+        }
+
+        // Stage 2: When transitioning to alphanumeric mode and the IME refused clearing only
+        // `NATIVE`, close the IME open/close state so typing produces direct ASCII characters.
+        if !target_native {
+            if let Some(tsf_rt) = tsf {
+                let _ = tsf_rt.set_open_status(false);
+            }
+            let Some(hwnd) = self.window.live_hwnd() else {
+                return CjkToggleOutcome::Unchanged;
+            };
+            apply_imm_mode(hwnd, Some(false), None);
+            self.pump_ime_messages();
+            if !self.is_cjk_native_active(tsf) {
+                debug!(
+                    hkl = format_args!("0x{:X}", hkl.0 as usize),
+                    "Switched CJK IME to alphanumeric via open/close fallback"
+                );
+                return CjkToggleOutcome::Applied;
+            }
+        }
+
+        // Stage 3: Final fallback for stubborn third-party or modern Windows 11 IMEs that ignore
+        // programmatic state writes — inject the layout's standard mode-toggle virtual key.
+        if let Some(toggle_vk) = cjk_toggle_fallback_vk(primary_lang) {
+            if self.is_foreground() && !is_ctrl_down() && !is_alt_down() && !is_shift_down() {
+                debug!(
+                    hkl = format_args!("0x{:X}", hkl.0 as usize),
+                    target_native,
+                    toggle_vk,
+                    "Programmatic IME toggle was ignored; injecting native toggle key fallback"
+                );
+                self.send_virtual_key_input(toggle_vk, false);
+                return CjkToggleOutcome::DispatchedHotkeyFallback;
+            }
+        }
+
+        debug!(
+            hkl = format_args!("0x{:X}", hkl.0 as usize),
+            target_native,
+            foreground = self.is_foreground(),
+            "CJK IME toggle did not take effect and hotkey fallback was skipped"
+        );
+        CjkToggleOutcome::Unchanged
     }
 
     /// Cycle installed Windows input methods / keyboard languages (`Win + Space` with HKL fallback).
@@ -366,54 +451,188 @@ impl ImeHostWindow {
     }
 
     /// Query the compact language/native-mode badge (e.g. `("中", true)` / `("英", false)`).
-    pub fn query_ime_badge(&self) -> (String, bool) {
+    pub fn query_ime_badge(&self, tsf: Option<&TsfRuntime>) -> (String, bool) {
         // SAFETY: Reading active HKL for current thread.
         let hkl = unsafe { GetKeyboardLayout(0) };
         let lang_id = (hkl.0 as usize) & 0xFFFF;
         let primary = lang_id & 0x03FF;
-        let sub = (lang_id >> 10) & 0x3F;
+        // Skip TSF/IMM32 IPC entirely on non-CJK layouts whose badge is always `("EN", false)`.
+        let is_native = is_cjk_primary_lang(primary) && self.is_cjk_native_active(tsf);
+        let (label, native) = format_ime_badge(lang_id, is_native);
+        (label.to_string(), native)
+    }
+}
 
-        let mut is_native = false;
-        if let Some(hwnd) = self.window.live_hwnd() {
-            // SAFETY: `hwnd` is guaranteed live; acquiring transient IMM32 context.
-            unsafe {
-                let himc = ImmGetContext(hwnd);
-                if !himc.is_invalid() {
-                    let open = ImmGetOpenStatus(himc).as_bool();
-                    let mut conv = IME_CONVERSION_MODE(0);
-                    let mut sent = IME_SENTENCE_MODE(0);
-                    let _ = ImmGetConversionStatus(himc, Some(&mut conv), Some(&mut sent));
-                    is_native = open && (conv.0 & IME_CMODE_NATIVE.0) != 0;
-                    let _ = ImmReleaseContext(hwnd, himc);
+fn is_cjk_primary_lang(primary_lang: usize) -> bool {
+    matches!(primary_lang, 0x04 | 0x11 | 0x12)
+}
+
+/// Merge partial TSF compartment values with IMM32 open/conversion status.
+///
+/// Prefers authoritative TSF fields when populated, and fills any unset (`None`) TSF field from
+/// IMM32 so a partial TSF compartment never fabricates a false `NATIVE` state.
+fn resolve_cjk_native_mode(tsf: Option<TsfInputMode>, imm: Option<(bool, u32)>) -> bool {
+    if let Some(strict) = tsf.and_then(TsfInputMode::is_native_strict) {
+        return strict;
+    }
+    let open = tsf
+        .and_then(|m| m.open)
+        .or_else(|| imm.map(|(o, _)| o))
+        .unwrap_or(false);
+    let conv = tsf
+        .and_then(|m| m.conversion)
+        .or_else(|| imm.map(|(_, c)| c))
+        .unwrap_or(0);
+    open && (conv & IME_CMODE_NATIVE.0) != 0
+}
+
+/// Drain queued Win32 messages targeted at a live window on the current thread,
+/// re-checking handle liveness before every `PeekMessageW` iteration.
+fn pump_messages_while(mut live_hwnd: impl FnMut() -> Option<HWND>) {
+    let mut msg = MSG::default();
+    for _ in 0..256 {
+        let Some(hwnd) = live_hwnd() else {
+            break;
+        };
+        // SAFETY: `hwnd` was just verified live on the current UI thread and no `RefCell` borrow is held.
+        let has_msg = unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool();
+        if !has_msg {
+            break;
+        }
+        // SAFETY: Standard Win32 translation and dispatch for a message popped from this thread's queue.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Query `(open, conversion_mode, sentence_mode)` from `hwnd`'s transient IMM32 context.
+fn query_imm_mode(hwnd: HWND) -> Option<(bool, u32, u32)> {
+    // SAFETY: `hwnd` is a live window on this UI thread; released via `ImmReleaseContext` below.
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if himc.is_invalid() {
+        return None;
+    }
+    // SAFETY: `himc` is a valid IMM32 context acquired for `hwnd`.
+    let open = unsafe { ImmGetOpenStatus(himc) }.as_bool();
+    let mut conv = IME_CONVERSION_MODE(0);
+    let mut sent = IME_SENTENCE_MODE(0);
+    // SAFETY: `himc` is valid and `conv`/`sent` are writable stack outputs.
+    let _ = unsafe { ImmGetConversionStatus(himc, Some(&mut conv), Some(&mut sent)) };
+    // SAFETY: Paired with `ImmGetContext(hwnd)` above.
+    unsafe {
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+    Some((open, conv.0, sent.0))
+}
+
+/// Apply open/conversion mode updates to `hwnd`'s IMM32 context, falling back to `WM_IME_CONTROL`
+/// on the default IME window only when the IMM32 context did not reflect the requested state.
+fn apply_imm_mode(hwnd: HWND, open: Option<bool>, conv_and_sent: Option<(u32, u32)>) {
+    // SAFETY: `hwnd` is a live window on this UI thread; released via `ImmReleaseContext` below.
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if !himc.is_invalid() {
+        if let Some(open_val) = open {
+            // SAFETY: `himc` is a valid IMM32 context acquired for `hwnd`.
+            let _ = unsafe { ImmSetOpenStatus(himc, open_val) };
+        }
+        if let Some((next_conv, sent)) = conv_and_sent {
+            // SAFETY: `himc` is a valid IMM32 context acquired for `hwnd`.
+            let _ = unsafe {
+                ImmSetConversionStatus(himc, IME_CONVERSION_MODE(next_conv), IME_SENTENCE_MODE(sent))
+            };
+        }
+        // SAFETY: Paired with `ImmGetContext(hwnd)` above.
+        unsafe {
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+    }
+
+    // Check whether direct IMM32 writes already took effect before sending `WM_IME_CONTROL`,
+    // avoiding duplicate IME notifications on standard layouts while still supporting IMEs
+    // that hook the thread's default IME window.
+    let after = query_imm_mode(hwnd);
+    let need_open_msg = open.is_some_and(|want| after.is_none_or(|(cur_open, _, _)| cur_open != want));
+    let need_conv_msg = conv_and_sent.is_some_and(|(want_conv, _)| {
+        after.is_none_or(|(_, cur_conv, _)| {
+            (cur_conv & IME_CMODE_NATIVE.0) != (want_conv & IME_CMODE_NATIVE.0)
+        })
+    });
+    if !need_open_msg && !need_conv_msg {
+        return;
+    }
+
+    // SAFETY: `hwnd` is a live window owned by the current UI thread.
+    let def_ime = unsafe { ImmGetDefaultIMEWnd(hwnd) };
+    if !def_ime.0.is_null() {
+        if need_open_msg {
+            if let Some(open_val) = open {
+                // SAFETY: `def_ime` is a live IME window on this thread; `IMC_SETOPENSTATUS` takes 0/1.
+                unsafe {
+                    let _ = SendMessageW(
+                        def_ime,
+                        WM_IME_CONTROL,
+                        Some(WPARAM(IMC_SETOPENSTATUS as usize)),
+                        Some(LPARAM(isize::from(open_val))),
+                    );
                 }
             }
         }
-
-        match primary {
-            0x04 => {
-                if is_native {
-                    let label = if sub == 0x02 { "中" } else { "繁" };
-                    (label.to_string(), true)
-                } else {
-                    ("英".to_string(), false)
+        if need_conv_msg {
+            if let Some((next_conv, _)) = conv_and_sent {
+                // SAFETY: `def_ime` is a live IME window on this thread; `IMC_SETCONVERSIONMODE` takes a bitmask.
+                unsafe {
+                    let _ = SendMessageW(
+                        def_ime,
+                        WM_IME_CONTROL,
+                        Some(WPARAM(IMC_SETCONVERSIONMODE as usize)),
+                        Some(LPARAM(next_conv as isize)),
+                    );
                 }
             }
-            0x11 => {
-                if is_native {
-                    ("あ".to_string(), true)
-                } else {
-                    ("A".to_string(), false)
-                }
-            }
-            0x12 => {
-                if is_native {
-                    ("한".to_string(), true)
-                } else {
-                    ("A".to_string(), false)
-                }
-            }
-            _ => ("EN".to_string(), false),
         }
+    }
+}
+
+/// Map a Windows `LANGID` and native-mode flag to the compact VR keyboard badge text and highlight state.
+fn format_ime_badge(lang_id: usize, is_native: bool) -> (&'static str, bool) {
+    let primary = lang_id & 0x03FF;
+    let sub = (lang_id >> 10) & 0x3F;
+    match primary {
+        0x04 => {
+            if is_native {
+                let label = if sub == 0x02 { "中" } else { "繁" };
+                (label, true)
+            } else {
+                ("英", false)
+            }
+        }
+        0x11 => {
+            if is_native {
+                ("あ", true)
+            } else {
+                ("A", false)
+            }
+        }
+        0x12 => {
+            if is_native {
+                ("한", true)
+            } else {
+                ("A", false)
+            }
+        }
+        _ => ("EN", false),
+    }
+}
+
+/// Standard virtual-key fallback used only when an IME ignores programmatic TSF/IMM32 mode writes.
+fn cjk_toggle_fallback_vk(primary_lang: usize) -> Option<u16> {
+    match primary_lang {
+        0x04 => Some(VK_LSHIFT.0),
+        0x11 => Some(VK_KANJI.0),
+        0x12 => Some(VK_HANGUL.0),
+        _ => None,
     }
 }
 
@@ -623,6 +842,12 @@ unsafe extern "system" fn vr_ime_wnd_proc(
                     s.imm_update = Some(RawImePage::default());
                 }
                 return Some(LRESULT(0));
+            } else if cmd == IMN_SETCONVERSIONMODE || cmd == IMN_SETOPENSTATUS {
+                // Refresh the VR keyboard badge immediately when the IME switches native/English
+                // mode (whether triggered by the UI button or physical Shift key).
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    s.lang_changed = true;
+                }
             }
             None
         }
@@ -719,5 +944,117 @@ mod tests {
         assert!(is_extended_vk(VK_DELETE.0));
         assert!(!is_extended_vk(b'A' as u16));
         assert!(!is_extended_vk(VK_SPACE.0));
+    }
+
+    #[test]
+    fn format_ime_badge_handles_cjk_sublanguages_and_latin_fallback() {
+        assert_eq!(format_ime_badge(0x0804, true), ("中", true));
+        assert_eq!(format_ime_badge(0x0804, false), ("英", false));
+        assert_eq!(format_ime_badge(0x0404, true), ("繁", true));
+        assert_eq!(format_ime_badge(0x0404, false), ("英", false));
+        assert_eq!(format_ime_badge(0x0411, true), ("あ", true));
+        assert_eq!(format_ime_badge(0x0411, false), ("A", false));
+        assert_eq!(format_ime_badge(0x0412, true), ("한", true));
+        assert_eq!(format_ime_badge(0x0412, false), ("A", false));
+        assert_eq!(format_ime_badge(0x0409, true), ("EN", false));
+        assert_eq!(format_ime_badge(0x0409, false), ("EN", false));
+    }
+
+    #[test]
+    fn cjk_toggle_fallback_vk_maps_only_cjk_primary_languages() {
+        assert_eq!(cjk_toggle_fallback_vk(0x04), Some(VK_LSHIFT.0));
+        assert_eq!(cjk_toggle_fallback_vk(0x11), Some(VK_KANJI.0));
+        assert_eq!(cjk_toggle_fallback_vk(0x12), Some(VK_HANGUL.0));
+        assert_eq!(cjk_toggle_fallback_vk(0x09), None);
+    }
+
+    #[test]
+    fn resolve_cjk_native_mode_merges_partial_tsf_with_imm32_without_guessing() {
+        // Full TSF beats stale IMM32.
+        assert!(!resolve_cjk_native_mode(
+            Some(TsfInputMode {
+                open: Some(true),
+                conversion: Some(0),
+            }),
+            Some((true, IME_CMODE_NATIVE.0)),
+        ));
+        assert!(resolve_cjk_native_mode(
+            Some(TsfInputMode {
+                open: Some(true),
+                conversion: Some(IME_CMODE_NATIVE.0),
+            }),
+            Some((false, 0)),
+        ));
+        // Partial TSF (open=true, conversion=None) must consult IMM32 conversion instead of
+        // assuming native mode.
+        assert!(!resolve_cjk_native_mode(
+            Some(TsfInputMode {
+                open: Some(true),
+                conversion: None,
+            }),
+            Some((true, 0)),
+        ));
+        assert!(resolve_cjk_native_mode(
+            Some(TsfInputMode {
+                open: Some(true),
+                conversion: None,
+            }),
+            Some((false, IME_CMODE_NATIVE.0)),
+        ));
+        // Partial TSF (open=None, conversion=NATIVE) must consult IMM32 open status.
+        assert!(!resolve_cjk_native_mode(
+            Some(TsfInputMode {
+                open: None,
+                conversion: Some(IME_CMODE_NATIVE.0),
+            }),
+            Some((false, IME_CMODE_NATIVE.0)),
+        ));
+        assert!(resolve_cjk_native_mode(
+            Some(TsfInputMode {
+                open: None,
+                conversion: Some(IME_CMODE_NATIVE.0),
+            }),
+            Some((true, 0)),
+        ));
+        // Neither TSF nor IMM32 available -> non-native.
+        assert!(!resolve_cjk_native_mode(None, None));
+    }
+
+    #[test]
+    fn toggle_cjk_native_mode_flips_state_and_round_trips_with_tsf() {
+        let _com = ComApartment::initialize();
+        let mut win = ImeHostWindow::create().expect("create IME host window");
+        let capture = win.tsf_capture();
+        let tsf = TsfRuntime::create(&capture).ok();
+
+        // Only assert native toggling when the current test thread has a CJK layout active.
+        // SAFETY: Querying active keyboard layout for this test thread.
+        let hkl = unsafe { GetKeyboardLayout(0) };
+        let primary = (hkl.0 as usize & 0xFFFF) & 0x03FF;
+        if matches!(primary, 0x04 | 0x11 | 0x12) {
+            let before = win.query_ime_badge(tsf.as_ref()).1;
+            let first = win.toggle_cjk_native_mode(tsf.as_ref());
+            assert_ne!(first, CjkToggleOutcome::NotCjkLayout);
+            if first == CjkToggleOutcome::Applied {
+                let after_first = win.query_ime_badge(tsf.as_ref()).1;
+                assert_ne!(
+                    before, after_first,
+                    "first toggle must flip CJK native mode"
+                );
+                let second = win.toggle_cjk_native_mode(tsf.as_ref());
+                assert_eq!(second, CjkToggleOutcome::Applied);
+                let after_second = win.query_ime_badge(tsf.as_ref()).1;
+                assert_eq!(
+                    before, after_second,
+                    "second toggle must restore original CJK native mode"
+                );
+            }
+        } else {
+            assert_eq!(
+                win.toggle_cjk_native_mode(tsf.as_ref()),
+                CjkToggleOutcome::NotCjkLayout
+            );
+        }
+        win.hide_and_restore();
     }
 }

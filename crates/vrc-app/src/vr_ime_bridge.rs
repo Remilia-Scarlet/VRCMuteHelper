@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tracing::{debug, info, warn};
 use vrc_platform::win32::vk;
-use vrc_platform::win32::vr_ime::{ComApartment, ImeHostWindow, TsfRuntime};
+use vrc_platform::win32::vr_ime::{CjkToggleOutcome, ComApartment, ImeHostWindow, TsfRuntime};
 
 mod candidates;
 
@@ -19,6 +19,8 @@ use candidates::CandidatePager;
 use crate::desktop_overlay::OverlayTextEvent;
 
 const IME_BADGE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const IME_BADGE_FAST_POLL_INTERVAL: Duration = Duration::from_millis(40);
+const IME_BADGE_FAST_POLL_WINDOW: Duration = Duration::from_millis(400);
 
 /// Per-frame output from [`VrImeBridge::tick`].
 #[derive(Debug, Default)]
@@ -31,7 +33,7 @@ pub struct VrImeTickResult {
 /// Hosts the hidden Win32 IME window and TSF UILess sink for VR Mode.
 pub struct VrImeBridge {
     // Fields drop in declaration order: disconnect TSF, destroy the host, then release COM.
-    _tsf: Option<TsfRuntime>,
+    tsf: Option<TsfRuntime>,
     window: ImeHostWindow,
     _com: Option<ComApartment>,
     active: bool,
@@ -39,6 +41,7 @@ pub struct VrImeBridge {
     cached_badge: String,
     cached_native_mode: bool,
     last_badge_poll: Instant,
+    fast_poll_until: Option<Instant>,
 }
 
 impl VrImeBridge {
@@ -56,9 +59,9 @@ impl VrImeBridge {
                 None
             }
         };
-        let (badge, native_mode) = window.query_ime_badge();
+        let (badge, native_mode) = window.query_ime_badge(tsf.as_ref());
         Ok(Self {
-            _tsf: tsf,
+            tsf,
             window,
             _com: com,
             active: false,
@@ -66,6 +69,7 @@ impl VrImeBridge {
             cached_badge: badge,
             cached_native_mode: native_mode,
             last_badge_poll: Instant::now(),
+            fast_poll_until: None,
         })
     }
 
@@ -96,6 +100,7 @@ impl VrImeBridge {
             self.window.capture_prev_foreground();
             self.window.acquire_focus();
         } else {
+            self.fast_poll_until = None;
             self.cancel_composition();
             self.window.hide_and_restore();
         }
@@ -154,9 +159,19 @@ impl VrImeBridge {
     /// If the current layout is pure English, cycles to the next installed layout instead.
     pub fn toggle_ime_native_mode(&mut self) {
         self.ensure_focus();
-        if !self.window.toggle_cjk_native_mode() {
-            self.cycle_input_language();
-            return;
+        self.window.pump_window_messages();
+        self.complete_composition_before_direct_event();
+        match self.window.toggle_cjk_native_mode(self.tsf.as_ref()) {
+            CjkToggleOutcome::NotCjkLayout => {
+                self.cycle_input_language();
+                return;
+            }
+            CjkToggleOutcome::Applied | CjkToggleOutcome::Unchanged => {}
+            CjkToggleOutcome::DispatchedHotkeyFallback => {
+                // `SendInput` toggle keys are processed asynchronously by the IME host;
+                // poll the badge faster for a short window so the UI updates promptly.
+                self.fast_poll_until = Some(Instant::now() + IME_BADGE_FAST_POLL_WINDOW);
+            }
         }
         self.window.mark_lang_changed();
     }
@@ -165,6 +180,7 @@ impl VrImeBridge {
     pub fn cycle_input_language(&mut self) {
         self.ensure_focus();
         self.window.cycle_input_language();
+        self.fast_poll_until = Some(Instant::now() + IME_BADGE_FAST_POLL_WINDOW);
         self.window.mark_lang_changed();
     }
 
@@ -216,19 +232,34 @@ impl VrImeBridge {
             ime_badge_changed: false,
         };
 
-        // Refresh live IME language/mode badge at low frequency (or immediately on WM_INPUTLANGCHANGE)
+        // Refresh live IME language/mode badge at low frequency (or immediately on
+        // WM_INPUTLANGCHANGE / IMN_SETCONVERSIONMODE, or faster right after a hotkey fallback)
         // to avoid hammering TSF/IMM32 COM IPC at 60Hz.
+        let now = Instant::now();
+        let fast_polling = self
+            .fast_poll_until
+            .is_some_and(|deadline| now < deadline);
+        if !fast_polling {
+            self.fast_poll_until = None;
+        }
+        let poll_interval = if fast_polling {
+            IME_BADGE_FAST_POLL_INTERVAL
+        } else {
+            IME_BADGE_POLL_INTERVAL
+        };
         let lang_changed = self.window.take_lang_changed();
-        if lang_changed
-            || (self.active && self.last_badge_poll.elapsed() >= IME_BADGE_POLL_INTERVAL)
+        if lang_changed || (self.active && now.duration_since(self.last_badge_poll) >= poll_interval)
         {
-            self.last_badge_poll = Instant::now();
-            let (badge, native_mode) = self.window.query_ime_badge();
+            self.last_badge_poll = now;
+            let (badge, native_mode) = self.window.query_ime_badge(self.tsf.as_ref());
             if lang_changed
                 || badge != self.cached_badge
                 || native_mode != self.cached_native_mode
             {
                 self.window.clear_lang_changed();
+                if badge != self.cached_badge || native_mode != self.cached_native_mode {
+                    self.fast_poll_until = None;
+                }
                 self.cached_badge = badge;
                 self.cached_native_mode = native_mode;
                 out.ime_badge_changed = true;

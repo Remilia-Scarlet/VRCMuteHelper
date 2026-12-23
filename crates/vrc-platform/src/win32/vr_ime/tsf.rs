@@ -1,19 +1,25 @@
 //! STA initialization, TSF UI-less activation, and the read-only candidate sink.
 
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use windows::core::{implement, Interface, BOOL};
+use windows::core::{implement, Interface, BOOL, GUID};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Variant::{
+    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4,
+};
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_ThreadMgr, ITfCandidateListUIElement, ITfReadingInformationUIElement, ITfSource,
-    ITfThreadMgrEx, ITfUIElementMgr, ITfUIElementSink, ITfUIElementSink_Impl,
-    TF_TMAE_UIELEMENTENABLEDONLY,
+    CLSID_TF_ThreadMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, ITfCandidateListUIElement, ITfCompartmentMgr,
+    ITfReadingInformationUIElement, ITfSource, ITfThreadMgrEx, ITfUIElementMgr, ITfUIElementSink,
+    ITfUIElementSink_Impl, TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_KATAKANA,
+    TF_CONVERSIONMODE_NATIVE, TF_CONVERSIONMODE_SYMBOL, TF_TMAE_UIELEMENTENABLEDONLY,
 };
 
 use super::RawImePage;
@@ -291,6 +297,71 @@ fn extract_tsf_raw_page(cand: &ITfCandidateListUIElement) -> RawImePage {
     }
 }
 
+/// RAII owner for a Win32 COM `VARIANT` that clears its payload via `VariantClear` on drop.
+struct OwnedVariant(VARIANT);
+
+impl OwnedVariant {
+    fn from_i32(value: i32) -> Self {
+        Self(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_I4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { lVal: value },
+                }),
+            },
+        })
+    }
+
+    fn as_i32(&self) -> Option<i32> {
+        // SAFETY: In Win32 `VARIANT`, the first `u16` field is always the `VARENUM` tag `vt`
+        // regardless of union arm (`VARIANT_0_0::vt` aligns with `DECIMAL::wReserved`).
+        let vt = unsafe { self.0.Anonymous.Anonymous.vt };
+        if vt == VT_I4 {
+            // SAFETY: `vt == VT_I4` guarantees the `lVal` arm of `VARIANT_0_0_0` is active.
+            Some(unsafe { self.0.Anonymous.Anonymous.Anonymous.lVal })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for OwnedVariant {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid, initialized COM `VARIANT` exclusively owned by `self`.
+        let _ = unsafe { VariantClear(&mut self.0) };
+    }
+}
+
+/// Snapshot of TSF keyboard open/close and conversion mode compartments.
+///
+/// Each field is `None` when the corresponding TSF compartment is unset (`VT_EMPTY`), so callers
+/// can merge missing values with IMM32 instead of fabricating defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TsfInputMode {
+    /// Whether `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` is open (`Some(true)`), closed (`Some(false)`),
+    /// or unset (`None`).
+    pub open: Option<bool>,
+    /// Raw `TF_CONVERSIONMODE_*` bitmask from `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`,
+    /// or `None` when unset.
+    pub conversion: Option<u32>,
+}
+
+impl TsfInputMode {
+    /// Returns `true` when both compartments are present, or when an authoritative compartment
+    /// already determines the result (for example `open == Some(false)` is always non-native).
+    pub fn is_native_strict(self) -> Option<bool> {
+        match (self.open, self.conversion) {
+            (Some(false), _) => Some(false),
+            (Some(true), Some(conv)) => Some((conv & TF_CONVERSIONMODE_NATIVE) != 0),
+            (None, Some(conv)) if (conv & TF_CONVERSIONMODE_NATIVE) == 0 => Some(false),
+            _ => None,
+        }
+    }
+}
+
 /// Deactivate even if `QueryInterface` or `AdviseSink` fails after `ActivateEx`.
 struct ActiveThreadMgr(ITfThreadMgrEx);
 
@@ -303,15 +374,17 @@ impl Drop for ActiveThreadMgr {
     }
 }
 
+/// Active TSF UILess runtime and compartment bridge for the current STA UI thread.
 pub struct TsfRuntime {
-    _manager: ActiveThreadMgr,
+    manager: ActiveThreadMgr,
+    client_id: u32,
     source: ITfSource,
     sink_cookie: u32,
 }
 
 impl Drop for TsfRuntime {
     fn drop(&mut self) {
-        // Break the source -> sink -> UI manager cycle before `_manager` deactivates.
+        // Break the source -> sink -> UI manager cycle before `manager` deactivates.
         // SAFETY: `self.sink_cookie` was registered on `self.source` via `AdviseSink`.
         unsafe {
             let _ = self.source.UnadviseSink(self.sink_cookie);
@@ -351,10 +424,121 @@ impl TsfRuntime {
         let sink_cookie = unsafe { source.AdviseSink(&ITfUIElementSink::IID, &sink) }
             .map_err(|e| anyhow!("ITfSource::AdviseSink(ITfUIElementSink) failed: {e}"))?;
         Ok(Self {
-            _manager: manager,
+            manager,
+            client_id,
             source,
             sink_cookie,
         })
+    }
+
+    fn thread_compartment_mgr(&self) -> Option<ITfCompartmentMgr> {
+        // Both `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` and
+        // `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION` are defined on `ITfThreadMgr`.
+        self.manager.0.cast::<ITfCompartmentMgr>().ok()
+    }
+
+    fn read_compartment_i32(cm: &ITfCompartmentMgr, guid: &GUID) -> Option<i32> {
+        // SAFETY: `cm` is a live `ITfCompartmentMgr` on the owning STA thread and `guid` is valid.
+        let comp = unsafe { cm.GetCompartment(guid) }.ok()?;
+        // SAFETY: `comp` is a live `ITfCompartment` on the owning STA thread.
+        let raw = unsafe { comp.GetValue() }.ok()?;
+        let owned = OwnedVariant(raw);
+        owned.as_i32()
+    }
+
+    fn write_compartment_i32(&self, cm: &ITfCompartmentMgr, guid: &GUID, value: i32) -> bool {
+        // SAFETY: `cm` is a live `ITfCompartmentMgr` on the owning STA thread and `guid` is valid.
+        let Ok(comp) = (unsafe { cm.GetCompartment(guid) }) else {
+            return false;
+        };
+        let var = OwnedVariant::from_i32(value);
+        // SAFETY: `comp` is a live `ITfCompartment`, `self.client_id` is this thread's active
+        // TSF client ID, and `&var.0` points to a valid `VT_I4` `VARIANT`.
+        unsafe { comp.SetValue(self.client_id, &var.0) }.is_ok()
+    }
+
+    /// Query the active TSF keyboard open/close and conversion mode compartments.
+    ///
+    /// Returns `None` when neither thread compartment holds an initialized `VT_I4` value
+    /// (for example on non-TSF keyboard layouts), signaling the caller to fall back to IMM32.
+    pub fn query_input_mode(&self) -> Option<TsfInputMode> {
+        let cm = self.thread_compartment_mgr()?;
+        let open =
+            Self::read_compartment_i32(&cm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE).map(|v| v != 0);
+        let conversion =
+            Self::read_compartment_i32(&cm, &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
+                .map(|v| v as u32);
+        if open.is_none() && conversion.is_none() {
+            None
+        } else {
+            Some(TsfInputMode { open, conversion })
+        }
+    }
+
+    /// Set TSF keyboard open/close and conversion mode compartments for CJK native/alphanumeric toggling.
+    ///
+    /// When switching into native mode (`native == true`), ensures the open/close compartment is open
+    /// before updating conversion flags. When switching into alphanumeric mode (`native == false`),
+    /// keeps the open/close compartment intact and clears native/fullwidth/symbol bits so modern TSF
+    /// IMEs (such as Windows 10/11 Microsoft Pinyin) transition cleanly to their alphanumeric state
+    /// while remaining toggleable via the physical `Shift` key.
+    pub fn set_native_mode(&self, native: bool, primary_lang: usize) -> bool {
+        let Some(cm) = self.thread_compartment_mgr() else {
+            return false;
+        };
+        let current_conv = self
+            .query_input_mode()
+            .and_then(|mode| mode.conversion)
+            .unwrap_or(0);
+        let next_conv = compute_toggled_conversion(current_conv, native, primary_lang);
+        let mut updated = false;
+        if native {
+            updated |= self.write_compartment_i32(&cm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1);
+            updated |= self.write_compartment_i32(
+                &cm,
+                &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                next_conv as i32,
+            );
+        } else {
+            updated |= self.write_compartment_i32(
+                &cm,
+                &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                next_conv as i32,
+            );
+        }
+        updated
+    }
+
+    /// Explicitly update `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` (`1` = open, `0` = closed).
+    pub fn set_open_status(&self, open: bool) -> bool {
+        let Some(cm) = self.thread_compartment_mgr() else {
+            return false;
+        };
+        self.write_compartment_i32(&cm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, i32::from(open))
+    }
+}
+
+/// Compute the next TSF/IMM32 conversion bitmask for native vs alphanumeric mode.
+///
+/// Clears native, full-shape, katakana, and CJK symbol bits when leaving native mode so
+/// Windows 10/11 Microsoft Pinyin does not reject an inconsistent `SYMBOL`-only bitmask.
+pub(super) fn compute_toggled_conversion(
+    current: u32,
+    target_native: bool,
+    primary_lang: usize,
+) -> u32 {
+    if target_native {
+        match primary_lang {
+            0x04 => current | TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_SYMBOL,
+            0x11 => current | TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE,
+            _ => current | TF_CONVERSIONMODE_NATIVE,
+        }
+    } else {
+        current
+            & !(TF_CONVERSIONMODE_NATIVE
+                | TF_CONVERSIONMODE_FULLSHAPE
+                | TF_CONVERSIONMODE_KATAKANA
+                | TF_CONVERSIONMODE_SYMBOL)
     }
 }
 
@@ -397,5 +581,106 @@ mod tests {
         assert_eq!(capture.take_update(imm_clear.clone()), None);
         capture.clear();
         assert_eq!(capture.take_update(imm_clear.clone()), imm_clear);
+    }
+
+    #[test]
+    fn owned_variant_round_trips_i32_and_rejects_empty() {
+        let v = OwnedVariant::from_i32(0x0401);
+        assert_eq!(v.as_i32(), Some(0x0401));
+        let neg = OwnedVariant::from_i32(-1);
+        assert_eq!(neg.as_i32(), Some(-1));
+        let empty = OwnedVariant(VARIANT::default());
+        assert_eq!(empty.as_i32(), None);
+    }
+
+    #[test]
+    fn toggled_conversion_clears_cjk_flags_and_restores_per_language() {
+        // Microsoft Pinyin Chinese mode typically carries NATIVE | SYMBOL (0x0401).
+        let cn_native = TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_SYMBOL;
+        assert_eq!(compute_toggled_conversion(cn_native, false, 0x04), 0);
+        assert_eq!(compute_toggled_conversion(0, true, 0x04), cn_native);
+
+        // Japanese native mode restores NATIVE | FULLSHAPE and clears KATAKANA when leaving.
+        let jp_kana =
+            TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE | TF_CONVERSIONMODE_KATAKANA;
+        assert_eq!(compute_toggled_conversion(jp_kana, false, 0x11), 0);
+        assert_eq!(
+            compute_toggled_conversion(0, true, 0x11),
+            TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE
+        );
+
+        // Korean native mode sets NATIVE only.
+        assert_eq!(
+            compute_toggled_conversion(0, true, 0x12),
+            TF_CONVERSIONMODE_NATIVE
+        );
+        assert_eq!(
+            compute_toggled_conversion(TF_CONVERSIONMODE_NATIVE, false, 0x12),
+            0
+        );
+
+        // Unrelated high flags (e.g. ROMAN = 0x10) are preserved.
+        assert_eq!(compute_toggled_conversion(0x10 | cn_native, false, 0x04), 0x10);
+    }
+
+    #[test]
+    fn tsf_input_mode_strict_does_not_fabricate_missing_compartments() {
+        assert_eq!(
+            TsfInputMode {
+                open: Some(true),
+                conversion: Some(TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_SYMBOL),
+            }
+            .is_native_strict(),
+            Some(true)
+        );
+        assert_eq!(
+            TsfInputMode {
+                open: Some(false),
+                conversion: Some(TF_CONVERSIONMODE_NATIVE),
+            }
+            .is_native_strict(),
+            Some(false)
+        );
+        assert_eq!(
+            TsfInputMode {
+                open: Some(false),
+                conversion: None,
+            }
+            .is_native_strict(),
+            Some(false)
+        );
+        assert_eq!(
+            TsfInputMode {
+                open: Some(true),
+                conversion: Some(TF_CONVERSIONMODE_SYMBOL),
+            }
+            .is_native_strict(),
+            Some(false)
+        );
+        assert_eq!(
+            TsfInputMode {
+                open: None,
+                conversion: Some(0),
+            }
+            .is_native_strict(),
+            Some(false)
+        );
+        // When open=true but conversion is unset, caller must merge with IMM32 instead of guessing.
+        assert_eq!(
+            TsfInputMode {
+                open: Some(true),
+                conversion: None,
+            }
+            .is_native_strict(),
+            None
+        );
+        assert_eq!(
+            TsfInputMode {
+                open: None,
+                conversion: Some(TF_CONVERSIONMODE_NATIVE),
+            }
+            .is_native_strict(),
+            None
+        );
     }
 }

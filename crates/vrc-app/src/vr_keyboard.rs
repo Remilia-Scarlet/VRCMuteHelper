@@ -358,4 +358,50 @@ mod tests {
         );
         assert_eq!(hud.ui.get_vr_candidate_selected(), -1);
     }
+
+    #[test]
+    fn clicking_ime_badge_button_enqueues_toggle_and_updates_ui() {
+        let _ = VrcSlintPlatform::install();
+        // 350px base SpeakHud + 10px layout spacing + 332px VR keyboard drawer = 692px.
+        let mut hud = SpeakHudHost::new(840, 692).unwrap();
+        hud.ui.set_auto_send(false);
+        let mut input = SpeakInput::for_test(&hud);
+        let mut keyboard = VrKeyboard::new(&hud);
+        hud.ui.set_vr_keyboard_open(true);
+        let _ = hud.surface.render_if_needed();
+
+        let mut open = true;
+        let _ = keyboard.tick(&hud, &mut input, true, &mut open);
+        let before_native = hud.ui.get_vr_ime_native();
+        let before_badge = hud.ui.get_vr_ime_badge();
+
+        // Row 0 badge button ("中"/"英"): x = 16 + 10 + 48 + 6 + 25 = 105,
+        // y = (692 - 16 - 332) + 10 + 21 = 375.
+        hud.surface.inject_pointer_moved(105.0, 375.0);
+        hud.surface.inject_pointer_pressed(105.0, 375.0);
+        hud.surface.inject_pointer_released(105.0, 375.0);
+
+        assert!(
+            keyboard
+                .actions
+                .borrow()
+                .iter()
+                .any(|a| matches!(a, Action::ToggleImeMode)),
+            "clicking the VR IME badge button must enqueue Action::ToggleImeMode"
+        );
+
+        let _ = keyboard.tick(&hud, &mut input, true, &mut open);
+        if before_badge.as_str() != "EN" {
+            assert_ne!(
+                hud.ui.get_vr_ime_native(),
+                before_native,
+                "clicking the VR IME badge button should flip native/alphanumeric state"
+            );
+            assert_ne!(
+                hud.ui.get_vr_ime_badge(),
+                before_badge,
+                "clicking the VR IME badge button should update the badge text"
+            );
+        }
+    }
 }
