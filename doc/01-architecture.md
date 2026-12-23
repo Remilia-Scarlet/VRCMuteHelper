@@ -30,7 +30,10 @@ VRCMuteHelper 运行于 Windows 环境，同时支持 **PCVR（SteamVR）模式*
 - **`vrc-render`**（依赖 `vrc-core`、`ui/*.slint`）：基于 Slint [WindowAdapter / MinimalSoftwareWindow](https://docs.rs/slint/latest/slint/platform/trait.WindowAdapter.html) 构建双离屏 HUD 宿主与桌面设置宿主，内置 Windows 剪贴板桥接（`CF_UNICODETEXT`），负责注入指针/键盘事件、执行脏区光栅化并输出预乘 `RGBA8` 像素缓冲。
 - **`vrc-audio`**（依赖 `vrc-core`）：`cpal` 麦克风捕获、统一 `rubato` 16kHz / 16-bit / Mono PCM 重采样、`earshot` 前置神经网 VAD 门控（Pre-roll + Hangover + 电平表）与 `VRChat.exe` 进程/播放设备环回捕获（`loopback.rs`）。
 - **`vrc-speech`**（依赖 `vrc-core`）：`SpeechToTextProvider` 与 `LiveTranslateProvider` Trait 定义、阿里云百炼 Qwen-Audio 3.1 / Qwen3.8 LiveTranslate / 兼容模式 SSE 文本翻译客户端、累计 Token 差值去重统计与致命/瞬态错误分类。
-- **`vrc-app`**（组合根，依赖以上全部 crate）：启动 `tokio` 后台任务与 `SpeakSessionManager` / `TranslateSessionManager`、按 SteamVR 运行态自动切换 VR Overlay 帧循环或桌面透明悬浮窗循环（`desktop_overlay.rs`，含 `RegisterHotKey` 全局热键与鼠标穿透），通过 `speak_editor.rs` 统一管理手动草稿编辑、行内 IME 预编辑与光标处语音插入，通过 `vr_ime_bridge.rs` 承载 VR 模式离屏 TSF UILess + IMM32 系统输入法与虚拟键盘桥接，支持 `--preview` 3D 软合成预览与 `--desktop-overlay` 强制桌面模式，托管原生 Win32 桌面控制窗（`settings_desktop.rs`），内置后台自动更新器（`updater.rs`，通过 GitHub Releases 网页端探查避免 API 限流、自动读取 Windows 系统代理流式下载并在用户确认后自覆盖重启），并通过 `build.rs` / `app.rc` 注入 `Cargo.toml` 版本号与 `.exe`/窗口图标资源。
+- **`vrc-app`**（组合根，依赖以上全部 crate）：`main.rs` 创建两个会话共用的 Tokio 运行时和用量账本，根据启动参数及 SteamVR 连接结果将 `UiSession` 交给 `vr_mode.rs`、`desktop_mode.rs` 或 `preview.rs`。宿主退出或返回错误时，先尝试保存待写配置，再并行关闭 Speak 与 Translate。
+  - `hud_callbacks.rs` 绑定通用按钮，`hud_layout.rs` 负责位姿和尺寸；`speak_input.rs` 将三种宿主的输入交给 `speak_editor.rs` 处理草稿、IME 预编辑和光标处语音插入。VR 与预览通过 `vr_keyboard.rs` 共用虚拟键盘与 `vr_ime_bridge/` 的 Windows TSF UILess、IMM32 桥接。
+  - `speak_session/` 负责识别、草稿翻译、Chatbox 合并和 OSC 发送；`translate_session/` 分离级联、同传、字幕及会话事件。两者通过各自的 `controller.rs` 与 UI 通信。
+  - `settings_desktop/` 管理原生控制窗与 Slint 绑定，`settings_actions.rs` 下发共用设置，`config_save.rs` 统一保存。`desktop_overlay/` 管理透明悬浮窗、全局热键和鼠标穿透。`updater/` 负责 GitHub Releases 查询、代理、下载及确认后重启；`build.rs` / `app.rc` 注入版本号与图标。
 
 ## 4. 核心数据流
 

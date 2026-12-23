@@ -7,7 +7,9 @@
   - `/chatbox/input`（参数 `string text, bool immediate`）：自动发送或手动点击 Speak 窗口「发送到 Chatbox」后以 `immediate = true` 直发上屏，跳过 VRChat 内置键盘（[VRChat 2022.2.2p3](https://docs.vrchat.com/docs/vrchat-202222p3)）。
   - `/chatbox/typing`（参数 `bool typing`）：可选开关，在 Speak 窗口打开且本地 VAD 检测到人声时置 `true`，停止说话、发送后或关闭窗口时置 `false`。
 - **自动发送、多语种按语言聚合与 10 秒两句防覆盖（`ChatboxHistoryMerger`）**：
-  - Speak HUD 底栏提供「自动发送」勾选开关（默认不勾选，`osc.auto_send = false`）以及 `翻译：英语 / 日语 / 韩语` 开关（持久化写回 `config.json`）。开启自动发送后，每当一句识别完成（并完成所选语种翻译）即自动发往 Chatbox 并清空预览框。
+  - Speak HUD 底栏提供「自动发送」勾选开关（默认不勾选，`osc.auto_send = false`）以及 `翻译：英语 / 日语 / 韩语` 开关（持久化写回 `config.json`）。开启自动发送后，每当一句识别完成即排队，等待所选语种翻译完成后按顺序发送。
+  - 桌面、VR 和预览共用同一个草稿编辑流程。手动发送使用确认时的文本快照，排除输入法尚未上屏的预编辑文本，后续语音识别结果不会追加到已确认的消息里。
+  - **仅译文**：勾选至少一种目标语时，只发送成功的非空译文。翻译器未配置或全部翻译失败时不回退到原文。未选目标语时仍可发送原文。
   - 由于 VRChat `/chatbox/input` 没有消息队列，每次发送都会直接覆盖当前气泡（例如刚发完长句，接着一句「嗯。」就会瞬间冲掉上一句）；同时 VRChat 原生支持 `\n` 换行。因此**自动发送与手动点击发送共享同一套两句防覆盖与按语言聚合规则**：
     - 保留最近一次已发送句子的语言结构 **10 秒**；
     - 译文统一置于中文原文上方，多句合并时**按语言种类聚合**（`en → ja → ko → 中文原文`，例如 `EN1\nEN2\nZH1\nZH2`，同语种放一起而不是中英交错），最多保留两句；
@@ -15,12 +17,14 @@
     - 若超过 10 秒，或执行过清空/关闭重开，则仅发送当前新句。
 - **字符上限、硬截断与发送限流**：
   - 单条 Chatbox 消息遵循 **144 字符** 上限（[vrchat-community/osc #138](https://github.com/vrchat-community/osc/issues/138)）。Speak 窗口顶栏实时显示 `字数 / 144`；预览内容一旦触及 144 字符，立即截断至 144 字、硬取消当前识别流并切换琥珀色 `字数已满` 状态，直到发送或清空后恢复识别。
-  - 客户端内置最小发送间隔保护（默认 `1500ms`），防止高频发送触发 VRChat 限流丢包。
+  - 客户端内置最小发送间隔保护（默认 `1500ms`）。清空草稿或关闭 Speak 窗口会取消尚未写出的消息，包括限流等待中的消息；手动发送后重置识别会话不会撤销已确认的发送。
+  - 仅在本地 UDP 写入成功后更新两句历史和「已发送」预览。UDP 不提供 VRChat 收到或上屏的确认，已写出的报文也无法撤回。
 
 ## 2. 持久化配置文件（`config.json` 与 `usage.json`）
 
 - **`config.json`**：默认存储于 `%AppData%\VRCMuteHelper\config.json`（若程序同级目录存在 `config.json` 则优先启用便携模式），写入采用 `.json.tmp` 临时文件 + 原子重命名防止损坏。`speak_provider.api_key` 与 `translate_provider.api_key` 统一由桌面设置窗「阿里百炼配置」管理（`translate_provider` 留空自动复用 `speak_provider.api_key`，若两者均为空则回退读取环境变量 `DASHSCOPE_API_KEY`）；切勿将真实密钥提交至 Git 仓库。
-- **`usage.json`**：与 `config.json` 同目录存储（如 `%AppData%\VRCMuteHelper\usage.json`），记录基于百炼实返 Token 的 `today / month / total` 输入输出 Token 数与人民币精确费用，跨午夜或跨月自动归零。
+- 所有界面共享一个保存计时器：编辑后 500 ms 写入；写入失败 5 秒后重试。退出时尝试写入尚未保存的变更。
+- **`usage.json`**：与 `config.json` 同目录存储（如 `%AppData%\VRCMuteHelper\usage.json`），记录基于百炼实返 Token 的 `today / month / total` 输入输出 Token 数与人民币精确费用，跨午夜或跨月自动归零。Speak 和 Translate 的快照按同一账本的版本号更新，迟到的快照不能覆盖新用量或保存状态。
 
 ```json
 {
@@ -55,8 +59,7 @@
     "send_translation_only": false,
     "language_hints": ["zh", "en"],
     "semantic_punctuation_enabled": false,
-    "max_sentence_silence_ms": 600,
-    "idle_timeout_secs": 15
+    "max_sentence_silence_ms": 600
   },
   "translate_provider": {
     "provider": "dashscope_live_translate",

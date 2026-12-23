@@ -34,6 +34,7 @@ component HudButton inherits Rectangle {
             font-size: 18px;
             font-weight: 600;
             vertical-alignment: center;
+            overflow: elide;
         }
 
         if root.hotkey-hint != "" : Text {
@@ -43,6 +44,7 @@ component HudButton inherits Rectangle {
             font-size: 13px;
             font-weight: 500;
             vertical-alignment: center;
+            overflow: elide;
         }
     }
 }
@@ -240,6 +242,8 @@ export component SpeakHud inherits Window {
     }
 
     Rectangle {
+        x: 0px;
+        y: 0px;
         width: 100%;
         height: 100%;
         border-radius: Theme.radius-panel;
@@ -567,47 +571,63 @@ export component SpeakHud inherits Window {
                 }
             }
 
-            // Translation language toggles
-            HorizontalLayout {
-                height: 34px;
-                spacing: 10px;
-                alignment: space-between;
+            // Translation language toggles (wrap "仅发送译文到VRC" onto a second row on narrow widths
+            // so the toggle is never clipped off the right edge at 440px minimum VR width).
+            VerticalLayout {
+                spacing: 6px;
 
                 HorizontalLayout {
+                    height: 34px;
                     spacing: 10px;
-                    alignment: start;
+                    alignment: space-between;
 
-                    Text {
-                        text: "翻译：";
-                        color: Theme.text-secondary;
-                        font-size: 16px;
-                        font-weight: 600;
-                        vertical-alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        Text {
+                            text: "翻译：";
+                            color: Theme.text-secondary;
+                            font-size: 16px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        LangCheckToggle {
+                            label: "英语";
+                            checked: root.translate-en;
+                            toggled => { root.toggle-translate-en(); }
+                        }
+
+                        LangCheckToggle {
+                            label: "日语";
+                            checked: root.translate-ja;
+                            toggled => { root.toggle-translate-ja(); }
+                        }
+
+                        LangCheckToggle {
+                            label: "韩语";
+                            checked: root.translate-ko;
+                            toggled => { root.toggle-translate-ko(); }
+                        }
                     }
 
-                    LangCheckToggle {
-                        label: "英语";
-                        checked: root.translate-en;
-                        toggled => { root.toggle-translate-en(); }
-                    }
-
-                    LangCheckToggle {
-                        label: "日语";
-                        checked: root.translate-ja;
-                        toggled => { root.toggle-translate-ja(); }
-                    }
-
-                    LangCheckToggle {
-                        label: "韩语";
-                        checked: root.translate-ko;
-                        toggled => { root.toggle-translate-ko(); }
+                    if root.width >= 540px : LangCheckToggle {
+                        label: "仅发送译文到VRC";
+                        checked: root.send-translation-only;
+                        toggled => { root.toggle-send-translation-only(); }
                     }
                 }
 
-                LangCheckToggle {
-                    label: "仅发送译文到VRC";
-                    checked: root.send-translation-only;
-                    toggled => { root.toggle-send-translation-only(); }
+                if root.width < 540px : HorizontalLayout {
+                    height: 34px;
+                    alignment: end;
+
+                    LangCheckToggle {
+                        label: "仅发送译文到VRC";
+                        checked: root.send-translation-only;
+                        toggled => { root.toggle-send-translation-only(); }
+                    }
                 }
             }
 

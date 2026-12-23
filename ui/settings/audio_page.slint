@@ -1,0 +1,324 @@
+import { Theme } from "../theme.slint";
+import { TabButton, ActionButton, DarkTextField, PoseSliderRow, ScrollbarTrack } from "../components/settings_controls.slint";
+
+export component AudioPage inherits VerticalLayout {
+    in property <[string]> mic-devices: [];
+    in-out property <int> selected-mic-index: 0;
+    in-out property <int> translate-capture-mode: 0; // 0=process_loopback, 1=playback_device
+    in-out property <string> target-process-name: "VRChat.exe";
+    in property <[string]> output-devices: [];
+    in-out property <int> selected-output-index: 0;
+    in-out property <bool> local-vad-enabled: true;
+    in-out property <float> vad-sensitivity: 0.5;
+    in-out property <float> vad-hangover-ms: 800.0;
+    in-out property <float> vad-preroll-ms: 300.0;
+    in property <string> vad-sensitivity-text: "0.50";
+    in property <string> vad-hangover-text: "800 ms";
+    in property <string> vad-preroll-text: "300 ms";
+
+    callback refresh-mic-devices;
+    callback select-mic-device(int);
+    callback refresh-output-devices;
+    callback select-output-device(int);
+    callback toggle-local-vad;
+    callback audio-field-changed(string, float);
+
+    spacing: 12px;
+
+    Rectangle {
+        border-radius: 12px;
+        background: Theme.card-bg;
+        border-width: 1px;
+        border-color: Theme.border-color;
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "麦克风输入设备（点击切换）";
+                    color: Theme.text-primary;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    width: 94px;
+                    height: 28px;
+                    label: "刷新设备";
+                    clicked => { root.refresh-mic-devices(); }
+                }
+            }
+
+            mic-list-box := Rectangle {
+                height: 152px;
+                border-radius: 8px;
+                background: #0d1320;
+                border-width: 1px;
+                border-color: Theme.border-color;
+                clip: true;
+
+                mic-flick := Flickable {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width - 12px;
+                    height: parent.height;
+                    content-height: Math.max(parent.height, root.mic-devices.length * 36px + 8px);
+
+                    for dev[idx] in root.mic-devices : Rectangle {
+                        x: 6px;
+                        y: 4px + idx * 36px;
+                        width: parent.width - 12px;
+                        height: 32px;
+                        border-radius: 6px;
+                        background: root.selected-mic-index == idx ? #38bdf833
+                            : (dev-touch.has-hover ? #253044 : transparent);
+                        border-width: root.selected-mic-index == idx ? 1px : 0px;
+                        border-color: Theme.accent-primary;
+
+                        dev-touch := TouchArea {
+                            clicked => {
+                                root.selected-mic-index = idx;
+                                root.select-mic-device(idx);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                y: (parent.height - self.height) / 2;
+                                background: root.selected-mic-index == idx ? Theme.status-ok : Theme.status-idle;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: dev;
+                                color: root.selected-mic-index == idx ? Theme.text-primary : Theme.text-secondary;
+                                font-size: 14px;
+                                font-weight: root.selected-mic-index == idx ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                mic-sb := ScrollbarTrack {
+                    x: parent.width - 12px;
+                    y: 4px;
+                    height: parent.height - 8px;
+                    content-height: mic-flick.content-height;
+                    view-height: mic-flick.height;
+                    viewport-y <=> mic-flick.content-y;
+                }
+            }
+        }
+    }
+
+    // Translate Loopback Audio Source Card
+    Rectangle {
+        border-radius: 12px;
+        background: Theme.card-bg;
+        border-width: 1px;
+        border-color: Theme.border-color;
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Translate 音频捕获源";
+                        color: Theme.text-primary;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    TabButton {
+                        width: 118px;
+                        height: 28px;
+                        label: "进程环回(推荐)";
+                        active: root.translate-capture-mode == 0;
+                        clicked => { root.translate-capture-mode = 0; }
+                    }
+                    TabButton {
+                        width: 118px;
+                        height: 28px;
+                        label: "播放设备环回";
+                        active: root.translate-capture-mode == 1;
+                        clicked => { root.translate-capture-mode = 1; }
+                    }
+                }
+
+                if root.translate-capture-mode == 1 : ActionButton {
+                    width: 94px;
+                    height: 28px;
+                    label: "刷新设备";
+                    clicked => { root.refresh-output-devices(); }
+                }
+            }
+
+            if root.translate-capture-mode == 0 : VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { width: 84px; text: "目标进程"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                    DarkTextField {
+                        horizontal-stretch: 1;
+                        text <=> root.target-process-name;
+                        placeholder: "VRChat.exe（可改为 chrome.exe / msedge.exe 测试）";
+                    }
+                    ActionButton {
+                        width: 96px;
+                        height: 34px;
+                        label: "恢复 VRChat";
+                        clicked => { root.target-process-name = "VRChat.exe"; }
+                    }
+                }
+                Text {
+                    text: "仅捕获目标进程树声音，不混入音乐或 Discord；未启动时自动每 2 秒探测重连。";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                }
+            }
+
+            if root.translate-capture-mode == 1 : Rectangle {
+                height: 120px;
+                border-radius: 8px;
+                background: #0d1320;
+                border-width: 1px;
+                border-color: Theme.border-color;
+                clip: true;
+
+                out-flick := Flickable {
+                    x: 0px; y: 0px;
+                    width: parent.width - 12px;
+                    height: parent.height;
+                    content-height: Math.max(parent.height, root.output-devices.length * 36px + 8px);
+
+                    for dev[idx] in root.output-devices : Rectangle {
+                        x: 6px;
+                        y: 4px + idx * 36px;
+                        width: parent.width - 12px;
+                        height: 32px;
+                        border-radius: 6px;
+                        background: root.selected-output-index == idx ? #38bdf833
+                            : (out-touch.has-hover ? #253044 : transparent);
+                        border-width: root.selected-output-index == idx ? 1px : 0px;
+                        border-color: Theme.accent-primary;
+
+                        out-touch := TouchArea {
+                            clicked => {
+                                root.selected-output-index = idx;
+                                root.select-output-device(idx);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            padding-left: 10px; padding-right: 10px; spacing: 8px;
+                            Rectangle {
+                                width: 8px; height: 8px; border-radius: 4px;
+                                y: (parent.height - self.height) / 2;
+                                background: root.selected-output-index == idx ? Theme.status-ok : Theme.status-idle;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: dev;
+                                color: root.selected-output-index == idx ? Theme.text-primary : Theme.text-secondary;
+                                font-size: 14px;
+                                font-weight: root.selected-output-index == idx ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                out-sb := ScrollbarTrack {
+                    x: parent.width - 12px; y: 4px;
+                    height: parent.height - 8px;
+                    content-height: out-flick.content-height;
+                    view-height: out-flick.height;
+                    viewport-y <=> out-flick.content-y;
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        border-radius: 12px;
+        background: Theme.card-bg;
+        border-width: 1px;
+        border-color: Theme.border-color;
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "本地前置 VAD（earshot 神经网络）";
+                    color: Theme.text-primary;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    width: 176px;
+                    height: 30px;
+                    label: root.local-vad-enabled ? "已开启 · 本地省流" : "已关闭 · 纯在线 VAD";
+                    base-color: root.local-vad-enabled ? #1e4635 : Theme.accent-neutral;
+                    hover-color: root.local-vad-enabled ? #275e47 : Theme.accent-neutral-hover;
+                    clicked => { root.toggle-local-vad(); }
+                }
+            }
+
+            PoseSliderRow {
+                label: "VAD 灵敏度";
+                value: root.vad-sensitivity;
+                value-text: root.vad-sensitivity-text;
+                minimum: 0.15;
+                maximum: 0.85;
+                step: 0.05;
+                value-changed(v) => { root.audio-field-changed("sensitivity", v); }
+            }
+            PoseSliderRow {
+                label: "停顿静音阈值";
+                value: root.vad-hangover-ms;
+                value-text: root.vad-hangover-text;
+                minimum: 300.0;
+                maximum: 1500.0;
+                step: 50.0;
+                value-changed(v) => { root.audio-field-changed("hangover", v); }
+            }
+            PoseSliderRow {
+                label: "句首预缓冲";
+                value: root.vad-preroll-ms;
+                value-text: root.vad-preroll-text;
+                minimum: 100.0;
+                maximum: 500.0;
+                step: 25.0;
+                value-changed(v) => { root.audio-field-changed("preroll", v); }
+            }
+        }
+    }
+}

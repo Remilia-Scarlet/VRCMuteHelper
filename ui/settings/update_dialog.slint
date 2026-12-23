@@ -1,0 +1,185 @@
+import { Theme } from "../theme.slint";
+import { ActionButton, ScrollbarTrack, ModalOverlay } from "../components/settings_controls.slint";
+
+export component UpdateDialog inherits ModalOverlay {
+    in property <bool> update-ready;
+    in property <bool> update-failed;
+    in property <string> update-current-version;
+    in property <string> update-latest-version;
+    in property <float> update-progress;
+    in property <string> update-status-text;
+    in property <string> update-release-notes;
+
+    callback retry-update-download;
+    callback open-releases-page;
+    callback apply-update-now;
+
+    Rectangle {
+        width: Math.min(parent.width - 56px, 540px);
+        height: Math.min(parent.height - 56px, 440px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        background: #141b29;
+        border-width: 1.5px;
+        border-color: root.update-failed ? Theme.accent-danger : Theme.border-active;
+        clip: true;
+
+        TouchArea {}
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "发现新版本 v" + root.update-latest-version;
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "当前版本 v" + root.update-current-version;
+                    color: Theme.text-muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Scrollable release notes box
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 10px;
+                background: #0d1320;
+                border-width: 1px;
+                border-color: Theme.border-color;
+                clip: true;
+
+                upd-notes-flick := Flickable {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width - 14px;
+                    height: parent.height;
+                    content-width: self.width;
+                    content-height: upd-notes-col.preferred-height;
+
+                    upd-notes-col := VerticalLayout {
+                        width: upd-notes-flick.width;
+                        padding: 14px;
+                        spacing: 6px;
+
+                        Text {
+                            text: root.update-release-notes != ""
+                                ? root.update-release-notes
+                                : "新版本已发布，可点击下方「打开发布页」查看完整更新日志。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                upd-notes-sb := ScrollbarTrack {
+                    x: parent.width - 14px;
+                    y: 4px;
+                    height: parent.height - 8px;
+                    content-height: upd-notes-flick.content-height;
+                    view-height: upd-notes-flick.height;
+                    viewport-y <=> upd-notes-flick.content-y;
+                }
+            }
+
+            // Download status & progress bar strip
+            Rectangle {
+                height: 62px;
+                border-radius: 10px;
+                background: #0d1320;
+                border-width: 1px;
+                border-color: Theme.border-color;
+
+                VerticalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Text {
+                        text: root.update-status-text;
+                        color: root.update-failed ? #fda4af : (root.update-ready ? #86efac : Theme.text-primary);
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                        border-radius: 4px;
+                        background: #253044;
+                        clip: true;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width * Math.max(0.0, Math.min(1.0, root.update-progress));
+                            height: parent.height;
+                            border-radius: 4px;
+                            background: root.update-failed
+                                ? Theme.accent-danger
+                                : (root.update-ready ? Theme.status-ok : Theme.accent-primary);
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+
+                ActionButton {
+                    width: 108px;
+                    height: 34px;
+                    label: "打开发布页";
+                    base-color: #1c324a;
+                    hover-color: #254466;
+                    label-color: #7dd3fc;
+                    clicked => { root.open-releases-page(); }
+                }
+
+                if root.update-failed : ActionButton {
+                    width: 96px;
+                    height: 34px;
+                    label: "重试下载";
+                    base-color: Theme.accent-primary;
+                    hover-color: Theme.accent-primary-hover;
+                    label-color: #09101a;
+                    clicked => { root.retry-update-download(); }
+                }
+
+                if root.update-ready && !root.update-failed : ActionButton {
+                    width: 108px;
+                    height: 34px;
+                    label: "立即更新";
+                    base-color: Theme.status-ok;
+                    hover-color: #34d399;
+                    label-color: #09101a;
+                    clicked => { root.apply-update-now(); }
+                }
+
+                ActionButton {
+                    width: 88px;
+                    height: 34px;
+                    label: root.update-failed || root.update-ready ? "稍后" : "后台下载";
+                    clicked => { root.close-requested(); }
+                }
+            }
+        }
+    }
+}

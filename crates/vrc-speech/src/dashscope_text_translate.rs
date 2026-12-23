@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use tracing::{debug, warn};
 use vrc_core::{SpeakProviderConfig, TranslateProviderConfig};
 
-use crate::{is_fatal_dashscope_error_code, SpeechError, SttTokenUsage};
+use crate::{is_fatal_dashscope_error_code, SpeechError, SttTokenUsage, TextTranslationProvider};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -159,6 +159,24 @@ pub struct DashScopeTextTranslator {
     target_language: String,
 }
 
+#[async_trait::async_trait]
+impl TextTranslationProvider for DashScopeTextTranslator {
+    fn model(&self) -> &str {
+        self.model()
+    }
+
+    async fn translate_streaming(
+        &self,
+        source_text: &str,
+        recent_context: &[String],
+        cancel: watch::Receiver<bool>,
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<TextTranslateResult, SpeechError> {
+        self.translate_streaming(source_text, recent_context, cancel, on_delta)
+            .await
+    }
+}
+
 impl DashScopeTextTranslator {
     pub fn from_config(
         cfg: &TranslateProviderConfig,
@@ -167,39 +185,12 @@ impl DashScopeTextTranslator {
         let api_key = cfg
             .resolve_api_key(fallback_speak_api_key)
             .ok_or(SpeechError::MissingApiKey)?;
-        let base = cfg.cascade_translate_base_url.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return Err(SpeechError::InvalidConfig(
-                "translate_provider.cascade_translate_base_url is empty".to_string(),
-            ));
-        }
-        let endpoint = if base.ends_with("/chat/completions") {
-            base.to_string()
-        } else {
-            format!("{base}/chat/completions")
-        };
-        let model = if cfg.cascade_translate_model.trim().is_empty() {
-            "deepseek-v4.1-flash".to_string()
-        } else {
-            cfg.cascade_translate_model.trim().to_string()
-        };
-        let target_language = if cfg.target_language.trim().is_empty() {
-            "zh".to_string()
-        } else {
-            cfg.target_language.trim().to_string()
-        };
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| SpeechError::InvalidConfig(format!("HTTP client build failed: {e}")))?;
-
-        Ok(Self {
-            client,
-            endpoint,
+        Self::new(
+            &cfg.cascade_translate_base_url,
             api_key,
-            model,
-            target_language,
-        })
+            &cfg.cascade_translate_model,
+            &cfg.target_language,
+        )
     }
 
     pub fn from_speak_config(cfg: &SpeakProviderConfig) -> Result<Self, SpeechError> {
@@ -311,7 +302,7 @@ impl DashScopeTextTranslator {
             .send();
 
         let resp = tokio::select! {
-            _ = cancel.changed() => {
+            _ = wait_cancelled(&mut cancel) => {
                 return Err(SpeechError::Cancelled);
             }
             res = send_fut => {
@@ -352,17 +343,16 @@ impl DashScopeTextTranslator {
             return Err(SpeechError::Connection(format!("{code}: {message}")));
         }
 
+        // Buffer raw bytes until `\n` (0x0A, never part of a UTF-8 continuation byte) so
+        // multibyte CJK characters split across HTTP/TCP chunks are never corrupted.
         let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
+        let mut line_buf: Vec<u8> = Vec::new();
         let mut accumulated = String::new();
         let mut usage = SttTokenUsage::default();
 
         loop {
             let next_chunk = tokio::select! {
-                _ = cancel.changed() => {
-                    if *cancel.borrow() {
-                        return Err(SpeechError::Cancelled);
-                    }
+                _ = wait_cancelled(&mut cancel) => {
                     return Err(SpeechError::Cancelled);
                 }
                 chunk = stream.next() => chunk,
@@ -373,68 +363,25 @@ impl DashScopeTextTranslator {
             };
             let bytes = chunk_res
                 .map_err(|e| SpeechError::Connection(format!("SSE stream read error: {e}")))?;
-            let text_chunk = String::from_utf8_lossy(&bytes);
-            line_buf.push_str(&text_chunk);
+            line_buf.extend_from_slice(&bytes);
 
-            while let Some(nl_idx) = line_buf.find('\n') {
-                let raw_line = line_buf[..nl_idx].trim().to_string();
+            while let Some(nl_idx) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw_line = String::from_utf8_lossy(&line_buf[..nl_idx]).trim().to_string();
                 line_buf.drain(..=nl_idx);
 
-                if raw_line.is_empty() || raw_line.starts_with(':') {
-                    continue;
-                }
-                let Some(data) = raw_line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    debug!(
-                        model = %self.model,
-                        in_tok = usage.input_tokens,
-                        out_tok = usage.output_tokens,
-                        "Cascade text translation completed"
-                    );
+                if process_sse_line(&self.model, &raw_line, &mut accumulated, &mut usage, &mut on_delta) {
                     return Ok(TextTranslateResult {
                         translated_text: accumulated.trim().to_string(),
                         usage,
                     });
                 }
-
-                match serde_json::from_str::<Value>(data) {
-                    Ok(val) => {
-                        if let Some(delta) = val
-                            .pointer("/choices/0/delta/content")
-                            .and_then(Value::as_str)
-                        {
-                            if !delta.is_empty() {
-                                accumulated.push_str(delta);
-                                on_delta(accumulated.trim());
-                            }
-                        }
-                        if let Some(u) = val.get("usage").and_then(Value::as_object) {
-                            let inp = u
-                                .get("prompt_tokens")
-                                .or_else(|| u.get("input_tokens"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            let out = u
-                                .get("completion_tokens")
-                                .or_else(|| u.get("output_tokens"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            if inp > 0 || out > 0 {
-                                usage = SttTokenUsage {
-                                    input_tokens: inp,
-                                    output_tokens: out,
-                                };
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!(%e, snippet = %data, "Failed to parse SSE translation chunk");
-                    }
-                }
             }
+        }
+
+        // Flush any final SSE line delivered right before EOF without a trailing newline.
+        if !line_buf.is_empty() {
+            let raw_line = String::from_utf8_lossy(&line_buf).trim().to_string();
+            let _ = process_sse_line(&self.model, &raw_line, &mut accumulated, &mut usage, &mut on_delta);
         }
 
         Ok(TextTranslateResult {
@@ -442,6 +389,85 @@ impl DashScopeTextTranslator {
             usage,
         })
     }
+}
+
+/// Wait until the cancellation watch channel explicitly transitions to `true`.
+/// If the sender is dropped while `false`, pend forever instead of spuriously cancelling.
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Parse one trimmed SSE line; returns `true` if `data: [DONE]` was received.
+fn process_sse_line<F>(
+    model: &str,
+    raw_line: &str,
+    accumulated: &mut String,
+    usage: &mut SttTokenUsage,
+    on_delta: &mut F,
+) -> bool
+where
+    F: FnMut(&str),
+{
+    if raw_line.is_empty() || raw_line.starts_with(':') {
+        return false;
+    }
+    let Some(data) = raw_line.strip_prefix("data:") else {
+        return false;
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        debug!(
+            model = %model,
+            in_tok = usage.input_tokens,
+            out_tok = usage.output_tokens,
+            "Cascade text translation completed"
+        );
+        return true;
+    }
+
+    match serde_json::from_str::<Value>(data) {
+        Ok(val) => {
+            if let Some(delta) = val
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
+                if !delta.is_empty() {
+                    accumulated.push_str(delta);
+                    on_delta(accumulated.trim());
+                }
+            }
+            if let Some(u) = val.get("usage").and_then(Value::as_object) {
+                let inp = u
+                    .get("prompt_tokens")
+                    .or_else(|| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let out = u
+                    .get("completion_tokens")
+                    .or_else(|| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if inp > 0 || out > 0 {
+                    *usage = SttTokenUsage {
+                        input_tokens: inp,
+                        output_tokens: out,
+                    };
+                }
+            }
+        }
+        Err(e) => {
+            warn!(%e, snippet = %data, "Failed to parse SSE translation chunk");
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -537,6 +563,73 @@ mod tests {
 
         server.await.unwrap();
         assert_eq!(partials, vec!["晚上好", "晚上好！"]);
+        assert_eq!(res.translated_text, "晚上好！");
+        assert_eq!(res.usage.input_tokens, 12);
+        assert_eq!(res.usage.output_tokens, 4);
+    }
+
+    /// Bug #5: Multibyte UTF-8 characters split across HTTP/TCP chunks must not corrupt
+    /// into U+FFFD, and a final `data:` line without a trailing `\n` before EOF must still
+    /// be processed.
+    #[tokio::test]
+    async fn mock_sse_server_preserves_multibyte_utf8_across_chunks_and_trailing_line_without_newline()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+
+            let line1 = b"data: {\"choices\":[{\"delta\":{\"content\":\"\xE6\x99\x9A\xE4\xB8\x8A\xE5\xA5\xBD\"}}]}\n\n";
+            // Split right inside the 3-byte UTF-8 sequence for '晚' (0xE6 | 0x99 0x9A).
+            let split_at = line1.iter().position(|&b| b == 0xE6).unwrap() + 1;
+            let part1 = &line1[..split_at];
+            let part2 = &line1[split_at..];
+            // Trailing line intentionally has NO '\n' before connection EOF.
+            let part3 = b"data: {\"choices\":[{\"delta\":{\"content\":\"\xEF\xBC\x81\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}";
+
+            let write_chunk = |data: &[u8]| -> Vec<u8> {
+                let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+                out.extend_from_slice(data);
+                out.extend_from_slice(b"\r\n");
+                out
+            };
+
+            let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            sock.write_all(headers).await.unwrap();
+            sock.write_all(&write_chunk(part1)).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+            sock.write_all(&write_chunk(part2)).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+            sock.write_all(&write_chunk(part3)).await.unwrap();
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let mut cfg = TranslateProviderConfig::default();
+        cfg.api_key = "sk-mock".to_string();
+        cfg.cascade_translate_base_url = format!("http://{addr}/compatible-mode/v1");
+        cfg.cascade_translate_model = "qwen-mt-flash".to_string();
+
+        let translator = DashScopeTextTranslator::from_config(&cfg, "").unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let res = translator
+            .translate_streaming("こんばんは！", &[], rx, |_| {})
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+        assert!(
+            !res.translated_text.contains('\u{FFFD}'),
+            "multibyte UTF-8 split across chunks corrupted into replacement char: {:?}",
+            res.translated_text
+        );
         assert_eq!(res.translated_text, "晚上好！");
         assert_eq!(res.usage.input_tokens, 12);
         assert_eq!(res.usage.output_tokens, 4);

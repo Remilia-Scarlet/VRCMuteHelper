@@ -284,30 +284,36 @@ async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
 impl SpeechToTextProvider for DashScopeParaformerProvider {
     async fn run_session(
         &self,
-        mut audio_rx: mpsc::Receiver<SttAudioInput>,
+        audio_rx: mpsc::Receiver<SttAudioInput>,
         event_tx: mpsc::Sender<SttProviderEvent>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), SpeechError> {
+        let result = self.run_stream(audio_rx, &event_tx, cancel).await;
+        // Speak consumes the event stream only. Report each failure once there while
+        // preserving the original Result for callers that await the session directly.
+        if let Err(err) = &result {
+            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+        }
+        result
+    }
+}
+
+impl DashScopeParaformerProvider {
+    async fn run_stream(
+        &self,
+        mut audio_rx: mpsc::Receiver<SttAudioInput>,
+        event_tx: &mpsc::Sender<SttProviderEvent>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(), SpeechError> {
         if *cancel.borrow() {
             return Ok(());
         }
 
-        let api_key = match self.config.resolve_api_key() {
-            Some(k) => k,
-            None => {
-                let err = SpeechError::MissingApiKey;
-                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                return Err(err);
-            }
-        };
-
-        let request = match self.build_request(&api_key) {
-            Ok(req) => req,
-            Err(err) => {
-                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                return Err(err);
-            }
-        };
+        let api_key = self
+            .config
+            .resolve_api_key()
+            .ok_or(SpeechError::MissingApiKey)?;
+        let request = self.build_request(&api_key)?;
 
         // Buffer audio arriving while TLS/WS handshake and `task-started` are in progress.
         let mut prestart_buf: VecDeque<Vec<u8>> = VecDeque::new();
@@ -327,21 +333,11 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
                     return Ok(());
                 }
                 res = &mut connect_fut => {
-                    match res {
-                        Ok(Ok(pair)) => break pair,
-                        Ok(Err(ws_err)) => {
-                            let err = classify_ws_connect_error(ws_err);
-                            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                            return Err(err);
-                        }
-                        Err(_) => {
-                            let err = SpeechError::Connection("WebSocket connect timeout".to_string());
-                            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                            return Err(err);
-                        }
-                    }
+                    break res
+                        .map_err(|_| SpeechError::Connection("WebSocket connect timeout".into()))?
+                        .map_err(classify_ws_connect_error)?;
                 }
-                maybe_audio = audio_rx.recv() => {
+                maybe_audio = audio_rx.recv(), if !finish_requested_early => {
                     match maybe_audio {
                         Some(SttAudioInput::PcmBytes(bytes)) => {
                             enqueue_prestart(&mut prestart_buf, &mut prestart_bytes, bytes);
@@ -357,10 +353,20 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
         let (mut ws_write, mut ws_read) = ws_stream.split();
         let task_id = Uuid::new_v4().to_string();
         let run_task_payload = build_run_task_json(&task_id, &self.config);
-        if let Err(e) = ws_write.send(Message::Text(run_task_payload.into())).await {
-            let err = SpeechError::Connection(format!("failed to send run-task: {e}"));
-            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-            return Err(err);
+        match send_ws_cancellable(&mut ws_write, Message::Text(run_task_payload.into()), &mut cancel)
+            .await
+        {
+            Ok(()) => {}
+            Err(SpeechError::Cancelled) => {
+                best_effort_close(&mut ws_write).await;
+                return Ok(());
+            }
+            Err(SpeechError::Connection(msg)) => {
+                return Err(SpeechError::Connection(format!(
+                    "failed to send run-task: {msg}"
+                )));
+            }
+            Err(other) => return Err(other),
         }
         debug!(%task_id, "Sent DashScope run-task; awaiting task-started");
 
@@ -374,13 +380,11 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
                 biased;
                 _ = wait_cancelled(&mut cancel) => {
                     debug!(%task_id, "Paraformer session cancelled while waiting for task-started");
-                    let _ = ws_write.close().await;
+                    best_effort_close(&mut ws_write).await;
                     return Ok(());
                 }
                 _ = &mut started_deadline => {
-                    let err = SpeechError::Connection("timed out waiting for task-started".to_string());
-                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                    return Err(err);
+                    return Err(SpeechError::Connection("timed out waiting for task-started".into()));
                 }
                 maybe_audio = audio_rx.recv(), if !finish_requested_early => {
                     match maybe_audio {
@@ -395,56 +399,57 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
                 maybe_msg = ws_read.next() => {
                     match maybe_msg {
                         Some(Ok(Message::Text(txt))) => {
-                            match parse_server_event(&txt, &mut fallback_seq) {
-                                Ok(ParaformerServerEvent::TaskStarted) => {
+                            match parse_server_event(&txt, &mut fallback_seq)? {
+                                ParaformerServerEvent::TaskStarted => {
                                     info!(%task_id, buffered_bytes = prestart_bytes, "DashScope Paraformer task-started");
                                     let _ = event_tx.send(SttProviderEvent::Connected).await;
                                     break;
                                 }
-                                Ok(ParaformerServerEvent::TaskFailed { code, message }) => {
-                                    let err = classify_task_failed(code, message);
-                                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                                    return Err(err);
+                                ParaformerServerEvent::TaskFailed { code, message } => {
+                                    return Err(classify_task_failed(code, message));
                                 }
-                                Ok(ParaformerServerEvent::Unknown(ev)) => {
+                                ParaformerServerEvent::Unknown(ev) => {
                                     debug!(%task_id, event = %ev, "Ignored event before task-started");
                                 }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                                    return Err(err);
-                                }
+                                _ => {}
                             }
                         }
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = ws_write.send(Message::Pong(p)).await;
+                            if let Err(SpeechError::Cancelled) =
+                                send_ws_cancellable(&mut ws_write, Message::Pong(p), &mut cancel)
+                                    .await
+                            {
+                                best_effort_close(&mut ws_write).await;
+                                return Ok(());
+                            }
                         }
                         Some(Ok(Message::Close(_))) | None => {
-                            let err = SpeechError::Connection("server closed before task-started".to_string());
-                            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                            return Err(err);
+                            return Err(SpeechError::Connection("server closed before task-started".into()));
                         }
-                        Some(Err(e)) => {
-                            let err = SpeechError::Connection(e.to_string());
-                            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                            return Err(err);
-                        }
+                        Some(Err(e)) => return Err(SpeechError::Connection(e.to_string())),
                         _ => {}
                     }
                 }
             }
         }
 
-        // Flush all buffered pre-roll + handshake-window PCM bytes in exact order.
+        // Flush all buffered pre-roll + handshake-window PCM bytes in exact order,
+        // aborting immediately if cancelled while the socket write is backpressured.
         while let Some(chunk) = prestart_buf.pop_front() {
-            if *cancel.borrow() {
-                let _ = ws_write.close().await;
-                return Ok(());
-            }
-            if let Err(e) = ws_write.send(Message::Binary(chunk.into())).await {
-                let err = SpeechError::Connection(format!("failed to flush buffered audio: {e}"));
-                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                return Err(err);
+            match send_ws_cancellable(&mut ws_write, Message::Binary(chunk.into()), &mut cancel)
+                .await
+            {
+                Ok(()) => {}
+                Err(SpeechError::Cancelled) => {
+                    best_effort_close(&mut ws_write).await;
+                    return Ok(());
+                }
+                Err(SpeechError::Connection(msg)) => {
+                    return Err(SpeechError::Connection(format!(
+                        "failed to flush buffered audio: {msg}"
+                    )));
+                }
+                Err(other) => return Err(other),
             }
         }
 
@@ -455,10 +460,24 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
 
         if finish_requested_early {
             let finish_payload = build_finish_task_json(&task_id);
-            if let Err(e) = ws_write.send(Message::Text(finish_payload.into())).await {
-                let err = SpeechError::Connection(format!("failed to send finish-task: {e}"));
-                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                return Err(err);
+            match send_ws_cancellable(
+                &mut ws_write,
+                Message::Text(finish_payload.into()),
+                &mut cancel,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(SpeechError::Cancelled) => {
+                    best_effort_close(&mut ws_write).await;
+                    return Ok(());
+                }
+                Err(SpeechError::Connection(msg)) => {
+                    return Err(SpeechError::Connection(format!(
+                        "failed to send finish-task: {msg}"
+                    )));
+                }
+                Err(other) => return Err(other),
             }
             finish_sent = true;
             finish_deadline = Some(Instant::now() + FINISH_WAIT_TIMEOUT);
@@ -477,12 +496,12 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
                 biased;
                 _ = wait_cancelled(&mut cancel) => {
                     debug!(%task_id, "Paraformer session hard-cancelled; closing WebSocket immediately");
-                    let _ = ws_write.close().await;
+                    best_effort_close(&mut ws_write).await;
                     return Ok(());
                 }
                 _ = sleep_fut => {
                     warn!(%task_id, "Timed out waiting for task-finished after finish-task; closing cleanly");
-                    let _ = ws_write.close().await;
+                    best_effort_close(&mut ws_write).await;
                     let _ = event_tx.send(SttProviderEvent::Finished).await;
                     return Ok(());
                 }
@@ -490,19 +509,47 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
                     match maybe_audio {
                         Some(SttAudioInput::PcmBytes(bytes)) => {
                             if !bytes.is_empty() {
-                                if let Err(e) = ws_write.send(Message::Binary(bytes.into())).await {
-                                    let err = SpeechError::Connection(format!("failed to send audio frame: {e}"));
-                                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                                    return Err(err);
+                                match send_ws_cancellable(
+                                    &mut ws_write,
+                                    Message::Binary(bytes.into()),
+                                    &mut cancel,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {}
+                                    Err(SpeechError::Cancelled) => {
+                                        best_effort_close(&mut ws_write).await;
+                                        return Ok(());
+                                    }
+                                    Err(SpeechError::Connection(msg)) => {
+                                        return Err(SpeechError::Connection(format!(
+                                            "failed to send audio frame: {msg}"
+                                        )));
+                                    }
+                                    Err(other) => return Err(other),
                                 }
                             }
                         }
                         Some(SttAudioInput::Finish) | None => {
                             let finish_payload = build_finish_task_json(&task_id);
-                            if let Err(e) = ws_write.send(Message::Text(finish_payload.into())).await {
-                                let err = SpeechError::Connection(format!("failed to send finish-task: {e}"));
-                                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                                return Err(err);
+                            match send_ws_cancellable(
+                                &mut ws_write,
+                                Message::Text(finish_payload.into()),
+                                &mut cancel,
+                            )
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(SpeechError::Cancelled) => {
+                                    best_effort_close(&mut ws_write).await;
+                                    return Ok(());
+                                }
+                                Err(SpeechError::Connection(msg)) => {
+                                    return Err(SpeechError::Connection(format!(
+                                        "failed to send finish-task: {msg}"
+                                    )));
+                                }
+                                Err(other) => return Err(other),
                             }
                             debug!(%task_id, "Sent DashScope finish-task; awaiting task-finished");
                             finish_sent = true;
@@ -513,8 +560,8 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
                 maybe_msg = ws_read.next() => {
                     match maybe_msg {
                         Some(Ok(Message::Text(txt))) => {
-                            match parse_server_event(&txt, &mut fallback_seq) {
-                                Ok(ParaformerServerEvent::ResultGenerated { transcript, usage }) => {
+                            match parse_server_event(&txt, &mut fallback_seq)? {
+                                ParaformerServerEvent::ResultGenerated { transcript, usage } => {
                                     if let Some(reported) = usage {
                                         let delta = compute_usage_delta(
                                             &mut last_cumulative_usage,
@@ -545,7 +592,7 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
                                         let _ = event_tx.send(SttProviderEvent::Transcript(ev)).await;
                                     }
                                 }
-                                Ok(ParaformerServerEvent::TaskFinished { usage }) => {
+                                ParaformerServerEvent::TaskFinished { usage } => {
                                     if let Some(reported) = usage {
                                         let delta = compute_usage_delta(
                                             &mut last_cumulative_usage,
@@ -563,42 +610,36 @@ impl SpeechToTextProvider for DashScopeParaformerProvider {
                                         output_tokens = last_cumulative_usage.output_tokens,
                                         "DashScope task-finished"
                                     );
-                                    let _ = ws_write.close().await;
+                                    best_effort_close(&mut ws_write).await;
                                     let _ = event_tx.send(SttProviderEvent::Finished).await;
                                     return Ok(());
                                 }
-                                Ok(ParaformerServerEvent::TaskFailed { code, message }) => {
-                                    let err = classify_task_failed(code, message);
-                                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                                    return Err(err);
+                                ParaformerServerEvent::TaskFailed { code, message } => {
+                                    return Err(classify_task_failed(code, message));
                                 }
-                                Ok(ParaformerServerEvent::TaskStarted) => {}
-                                Ok(ParaformerServerEvent::Unknown(ev)) => {
+                                ParaformerServerEvent::TaskStarted => {}
+                                ParaformerServerEvent::Unknown(ev) => {
                                     debug!(%task_id, event = %ev, "Ignored unknown DashScope event");
-                                }
-                                Err(err) => {
-                                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                                    return Err(err);
                                 }
                             }
                         }
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = ws_write.send(Message::Pong(p)).await;
+                            if let Err(SpeechError::Cancelled) =
+                                send_ws_cancellable(&mut ws_write, Message::Pong(p), &mut cancel)
+                                    .await
+                            {
+                                best_effort_close(&mut ws_write).await;
+                                return Ok(());
+                            }
                         }
                         Some(Ok(Message::Close(_))) | None => {
                             if finish_sent {
                                 let _ = event_tx.send(SttProviderEvent::Finished).await;
                                 return Ok(());
                             }
-                            let err = SpeechError::Connection("WebSocket closed unexpectedly by server".to_string());
-                            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                            return Err(err);
+                            return Err(SpeechError::Connection("WebSocket closed unexpectedly by server".into()));
                         }
-                        Some(Err(e)) => {
-                            let err = SpeechError::Connection(e.to_string());
-                            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                            return Err(err);
-                        }
+                        Some(Err(e)) => return Err(SpeechError::Connection(e.to_string())),
                         _ => {}
                     }
                 }
@@ -638,6 +679,33 @@ fn enqueue_prestart(buf: &mut VecDeque<Vec<u8>>, total_bytes: &mut usize, bytes:
             break;
         }
     }
+}
+
+/// Send one WebSocket frame while remaining immediately abortable on cancellation.
+async fn send_ws_cancellable<S>(
+    ws_write: &mut S,
+    msg: Message,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), SpeechError>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    if *cancel.borrow() {
+        return Err(SpeechError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => Err(SpeechError::Cancelled),
+        res = ws_write.send(msg) => res.map_err(|e| SpeechError::Connection(e.to_string())),
+    }
+}
+
+/// Attempt a bounded WebSocket close handshake so half-open sockets cannot stall cancellation.
+async fn best_effort_close<S>(ws_write: &mut S)
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_millis(100), ws_write.close()).await;
 }
 
 #[cfg(test)]
@@ -1050,7 +1118,7 @@ mod tests {
         let provider = DashScopeParaformerProvider::new(cfg);
 
         let (_audio_tx, audio_rx) = mpsc::channel(4);
-        let (event_tx, _event_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::channel(4);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
 
         let err = provider
@@ -1060,6 +1128,11 @@ mod tests {
         assert!(err.is_fatal(), "HTTP 401 must be classified fatal: {err:?}");
         assert!(matches!(err, SpeechError::AuthFailed { .. }));
         assert_eq!(err.hud_status_text(), "鉴权失败");
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(SttProviderEvent::Error(SpeechError::AuthFailed { .. }))
+        ));
+        assert!(event_rx.recv().await.is_none());
     }
 
     /// Standalone live diagnostic test for real Aliyun Bailian Paraformer API.

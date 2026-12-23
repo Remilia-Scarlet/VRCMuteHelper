@@ -1,0 +1,130 @@
+import { Theme } from "../theme.slint";
+import { ActionButton, ScrollbarTrack, ModalOverlay } from "../components/settings_controls.slint";
+
+export component TranslateModeDialog inherits ModalOverlay {
+    Rectangle {
+        width: Math.min(parent.width - 56px, 640px);
+        height: Math.min(parent.height - 56px, 500px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        background: #141b29;
+        border-width: 1.5px;
+        border-color: Theme.border-active;
+        clip: true;
+
+        TouchArea {}
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "实时翻译两种模式的区别";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    width: 64px;
+                    height: 30px;
+                    label: "关闭";
+                    clicked => { root.close-requested(); }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 10px;
+                background: #0d1320;
+                border-width: 1px;
+                border-color: Theme.border-color;
+                clip: true;
+
+                mode-help-flick := Flickable {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width - 12px;
+                    height: parent.height;
+                    content-width: self.width;
+                    content-height: mode-help-col.preferred-height;
+
+                    mode-help-col := VerticalLayout {
+                        width: mode-help-flick.width;
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "1. 同传模式";
+                            color: Theme.accent-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "• 使用模型：qwen3.8-livetranslate-flash-realtime\n• 工作原理：音频直接送入同传大模型，大模型同时输出原文与译文。\n• 核心优势：原生支持多人说话人分离（自动区分 S1 / S2 / S3 彩色标签），非常适合多人同时聊天的外语房间；译文边听边出，整体延迟低。\n• 费用参考：语音输入 ¥40 / 百万 tok（约 7 tok/秒）、文字输出 ¥100 / 百万 tok。持续说话约 ¥0.04~0.06/分钟（泡房约 ¥1~2/小时）";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "2. 先转文字后翻译模式（级联省钱模式）";
+                            color: Theme.accent-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "• 使用模型：qwen-audio-3.1-asr-flash-streaming（转文字） + 自选文本翻译模型（默认 deepseek-v4.1-flash，可选 qwen-mt-flash 等）\n• 工作原理：先把其他玩家的语音转写成文字，随后调用文本模型翻译文字。\n• 核心优势：极省钱（持续泡房约 ¥0.3 ~ ¥0.4/小时）；纯普通话语音自动跳过翻译零翻译费；可自由选用 DeepSeek 等模型提升口语/网络梗意译效果。\n• 局限性：流式语音转文字不支持多人声纹分离，所有人的发言统一显示同一个标签。另外两次大模型分别调用，译文有延迟。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "选购建议";
+                            color: Theme.status-ok;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "• 多人外语房、希望一眼分清是谁说的话 → 推荐「同传模式」。\n• 长时间挂机泡房、追求最低成本、或需要更自然的二次元/口语意译 → 推荐「先转文字后翻译模式」。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                mode-help-sb := ScrollbarTrack {
+                    x: parent.width - 14px;
+                    y: 4px;
+                    height: parent.height - 8px;
+                    content-height: mode-help-flick.content-height;
+                    view-height: mode-help-flick.height;
+                    viewport-y <=> mode-help-flick.content-y;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+
+                ActionButton {
+                    width: 96px;
+                    height: 36px;
+                    label: "我知道了";
+                    base-color: Theme.accent-primary;
+                    hover-color: Theme.accent-primary-hover;
+                    label-color: #09101a;
+                    clicked => { root.close-requested(); }
+                }
+            }
+        }
+    }
+}

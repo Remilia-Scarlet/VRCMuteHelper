@@ -1,13 +1,11 @@
 //! Lightweight Direct3D 11 texture uploader for OpenVR `IVROverlay::SetOverlayTexture`.
 //!
 //! All UI rendering remains pure-CPU via Slint `SoftwareRenderer`; this module only
-//! maintains two persistent `ID3D11Texture2D` surfaces and copies dirty RGBA8 buffers
-//! via `UpdateSubresource` + `Flush`, avoiding SteamVR's `SetOverlayRaw` IPC leak/limit
-//! (~200 uploads -> permanent `EVROverlayError(23)`).
+//! maintains persistent `ID3D11Texture2D` surfaces and copies dirty RGBA8 buffers
+//! via `UpdateSubresource` + `Flush`, avoiding SteamVR's `SetOverlayRaw` IPC leak/limit.
 
 use std::ffi::c_void;
 
-use vrc_core::HudKind;
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
@@ -29,9 +27,7 @@ struct TextureSlot {
 pub struct D3d11Uploader {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    speak: Option<TextureSlot>,
-    translate: Option<TextureSlot>,
-    settings: Option<TextureSlot>,
+    slots: [Option<TextureSlot>; 3],
 }
 
 impl D3d11Uploader {
@@ -41,6 +37,7 @@ impl D3d11Uploader {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
 
+        // SAFETY: Output pointers and feature_levels slice are valid for the call duration.
         unsafe {
             D3D11CreateDevice(
                 None,
@@ -53,8 +50,8 @@ impl D3d11Uploader {
                 None,
                 Some(&mut context),
             )
-            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
         }
+        .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
 
         let device = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
         let context =
@@ -63,20 +60,17 @@ impl D3d11Uploader {
         Ok(Self {
             device,
             context,
-            speak: None,
-            translate: None,
-            settings: None,
+            slots: [None, None, None],
         })
     }
 
-    /// Upload CPU RGBA8 pixels into the HUD's persistent `ID3D11Texture2D` and invoke
-    /// `submit(raw_texture_ptr)` while both old and new textures are safely alive.
+    /// Upload CPU RGBA8 pixels into the persistent `ID3D11Texture2D` for `slot_index` (`0..3`)
+    /// and invoke `submit(raw_texture_ptr)` while both old and new textures are safely alive.
     ///
-    /// On dimension changes, a fresh texture is created and submitted before dropping the old
-    /// texture so SteamVR never observes a released COM pointer.
-    pub fn upload_and_submit<F>(
+    /// Self-validates dimensions, stride overflow, and slice length before any D3D11 call.
+    pub(super) fn upload_and_submit<F>(
         &mut self,
-        hud: HudKind,
+        slot_index: usize,
         width: u32,
         height: u32,
         rgba: &[u8],
@@ -85,11 +79,27 @@ impl D3d11Uploader {
     where
         F: FnOnce(*mut c_void) -> Result<(), String>,
     {
-        let slot = match hud {
-            HudKind::Speak => &mut self.speak,
-            HudKind::Translate => &mut self.translate,
-            HudKind::Settings => &mut self.settings,
-        };
+        if width == 0 || height == 0 {
+            return Err(format!("invalid D3D11 texture dimensions: {width}x{height}"));
+        }
+        let row_pitch = width
+            .checked_mul(4)
+            .ok_or_else(|| format!("D3D11 texture row pitch overflow for width {width}"))?;
+        let expected_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| format!("D3D11 texture byte size overflow for {width}x{height}"))?;
+        if rgba.len() < expected_bytes {
+            return Err(format!(
+                "RGBA buffer too small for {width}x{height}: got {}, expected at least {expected_bytes}",
+                rgba.len()
+            ));
+        }
+
+        let slot = self
+            .slots
+            .get_mut(slot_index)
+            .ok_or_else(|| format!("invalid D3D11 texture slot index: {slot_index}"))?;
 
         let same_size = slot
             .as_ref()
@@ -97,13 +107,14 @@ impl D3d11Uploader {
 
         if same_size {
             let s = slot.as_ref().expect("checked is_some");
+            // SAFETY: `rgba` has at least `row_pitch * height` bytes matching the `width x height` RGBA8 texture.
             unsafe {
                 self.context.UpdateSubresource(
                     &s.texture,
                     0,
                     None,
                     rgba.as_ptr().cast::<c_void>(),
-                    width * 4,
+                    row_pitch,
                     0,
                 );
                 self.context.Flush();
@@ -130,11 +141,12 @@ impl D3d11Uploader {
         };
         let init_data = D3D11_SUBRESOURCE_DATA {
             pSysMem: rgba.as_ptr().cast::<c_void>(),
-            SysMemPitch: width * 4,
+            SysMemPitch: row_pitch,
             SysMemSlicePitch: 0,
         };
 
         let mut new_tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: `desc` and `init_data` are consistent and `rgba` contains at least `expected_bytes`.
         unsafe {
             self.device
                 .CreateTexture2D(&desc, Some(&init_data), Some(&mut new_tex))
@@ -144,7 +156,7 @@ impl D3d11Uploader {
         let new_tex = new_tex.ok_or_else(|| "CreateTexture2D returned null texture".to_string())?;
         let raw_ptr = new_tex.as_raw();
 
-        // Submit the new texture before dropping the previous slot.
+        // Submit the new texture before dropping the previous slot so SteamVR never observes a released pointer.
         submit(raw_ptr)?;
 
         *slot = Some(TextureSlot {

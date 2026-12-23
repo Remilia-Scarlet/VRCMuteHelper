@@ -1,0 +1,169 @@
+import { Theme } from "../theme.slint";
+import { ActionButton, ScrollbarTrack, ModalOverlay } from "../components/settings_controls.slint";
+
+export component ApiKeyTutorialDialog inherits ModalOverlay {
+    callback open-bailian-console;
+
+    Rectangle {
+        width: Math.min(parent.width - 56px, 640px);
+        height: Math.min(parent.height - 56px, 540px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        background: #141b29;
+        border-width: 1.5px;
+        border-color: Theme.border-active;
+        clip: true;
+
+        // Block click-through inside modal card
+        TouchArea {}
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "5 分钟申请阿里云百炼 API Key 教程";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    width: 64px;
+                    height: 30px;
+                    label: "关闭";
+                    clicked => { root.close-requested(); }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 10px;
+                background: #0d1320;
+                border-width: 1px;
+                border-color: Theme.border-color;
+                clip: true;
+
+                tut-flick := Flickable {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width - 12px;
+                    height: parent.height;
+                    content-width: self.width;
+                    content-height: tut-col.preferred-height;
+
+                    tut-col := VerticalLayout {
+                        width: tut-flick.width;
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "第 1 步 · 登录并开通百炼服务";
+                            color: Theme.accent-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "点击下方「前往百炼官网申请」，使用阿里云账号登录（没有账号可直接用支付宝/手机号注册并完成实名认证）。首次进入会弹出开通提示，勾选协议并点击「确认开通」（新用户通常可领免费体验额度）。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "第 2 步 · 确认地域并进入 API-KEY 管理页";
+                            color: Theme.accent-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "确认控制台页面左上角地域为「华北2（北京）」（不同地域的 API Key 不能混用；本软件默认 Base URL 对应北京地域）。点击右上角头像或左侧菜单即可进入「API-KEY」页面，点本窗口按钮会直接跳转该页。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "第 3 步 · 创建并立即复制 API Key";
+                            color: Theme.accent-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "点击「创建 API Key」，归属账号选主账号、业务空间选默认空间、权限选「全部」，点「确定」。\n⚠ 重要：新版 API Key 只在创建成功的弹窗中完整显示这一次，关闭后无法再次查看明文，务必立刻点「复制」！";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "第 4 步 · 粘贴回本软件并热生效";
+                            color: Theme.accent-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "回到本控制台「模型设置」分页，在「阿里百炼配置」卡片中点一下 API Key 输入框并按 Ctrl + V 粘贴，最后点击右下角「保存并热生效」即可直接开口使用。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "费用与安全小贴士";
+                            color: Theme.status-ok;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "• 费用：百炼的模型便宜好用，配合本地 VAD 识别到非静音才上传，充 ¥5~10 就能用很久。\n• 安全：切勿把 API Key 截图发群、直播露出或上传到公开代码仓库；若不慎泄露可回百炼控制台一键删除重建。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                tut-sb := ScrollbarTrack {
+                    x: parent.width - 14px;
+                    y: 4px;
+                    height: parent.height - 8px;
+                    content-height: tut-flick.content-height;
+                    view-height: tut-flick.height;
+                    viewport-y <=> tut-flick.content-y;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+
+                ActionButton {
+                    width: 170px;
+                    height: 36px;
+                    label: "前往百炼官网申请";
+                    base-color: Theme.accent-primary;
+                    hover-color: Theme.accent-primary-hover;
+                    label-color: #09101a;
+                    clicked => {
+                        root.open-bailian-console();
+                    }
+                }
+
+                ActionButton {
+                    width: 96px;
+                    height: 36px;
+                    label: "我知道了";
+                    clicked => { root.close-requested(); }
+                }
+            }
+        }
+    }
+}

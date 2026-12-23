@@ -5,7 +5,8 @@
 由于 OpenVR 官方在 Windows 上仅支持 MSVC ABI，且编译期链接静态库依赖 CMake/LLVM、社区高层 crate 对新版 `IVROverlay` / `IVRInput` 覆盖不全，项目采用 **`libloading` 动态加载 `openvr_api.dll` + 薄安全封装层（`vrc-openvr`）** 策略：
 
 - 仅对本工具实际使用的接口做安全 Rust 封装：`IVRSystem`（头显与手柄位姿、退出事件）、`IVROverlay`（窗口与独立光标的创建/显隐/变换/透明度/D3D11 `SetOverlayTexture` 与光标单次 `SetOverlayRaw` 提交）、`IVRApplications`（`.vrmanifest` 应用清单注册）和 `IVRInput`（Action Manifest 加载与左右手布尔/位姿读取）。
-- 所有 `unsafe` FFI 调用严格收敛在 `vrc-openvr::ffi` 内部模块，对外仅暴露安全结构体与 `Result<T, OpenVrError>`。
+- `ffi.rs` 定义 C ABI 结构、函数表与版本，负责 Win32 进程检测、动态库加载、符号解析和会话生命周期。`VR_InitInternal` 成功后立即由 `OpenVrSession` 持有 DLL 和关闭函数；即使后续任一接口查询失败，也会在卸载 DLL 前调用一次 `VR_ShutdownInternal`。初始化本身失败则不调用关闭函数。
+- `unsafe` 不只在 `ffi.rs`：`runtime.rs` 通过函数表操作 Overlay、查询头显位姿并处理退出事件；`runtime/manifest.rs` 负责清单与自启动，`runtime/input.rs` 负责输入句柄和帧轮询，`runtime/bindings.rs` 负责绑定查询、C 字符缓冲区读取和打开绑定界面。这些调用依赖 `OpenVrApi` 保持会话有效，传入的指针和缓冲区必须满足对应接口的生命周期与大小约定。Windows 下 `d3d11.rs` 还调用 D3D11 设备、纹理和上下文接口。应用层使用安全的 Rust 接口，不直接持有函数表或 COM 指针。
 
 ## 2. 双 HUD 空间锚定（世界固定 / 头显固定）、清单注册与独立光标 Overlay
 
@@ -13,7 +14,7 @@
 - 确保 SteamVR 绑定界面与「启动时开启这些叠加界面应用」列表均正确识别为 **VRCMuteHelper**（而非临时 `VRC-App`）；
 - 通过 `IVRApplications::GetApplicationAutoLaunch` / `SetApplicationAutoLaunch` 与桌面控制台的「随 SteamVR 自动启动」开关实时双向同步。
 
-创建四个默认隐藏的 Overlay（若首次读取 SteamVR 绑定发现「开关语音转文字窗口」或「开关翻译窗口」任一未绑定，则在启动后自动默认打开 Speak 与 Translate HUD）：
+创建四个默认隐藏的 Overlay。启动时仅在确认至少一个窗口开关未绑定时才自动打开 Speak 与 Translate HUD，避免查询失败误开窗口并启动录音：
 
 - `vrcmutehelper.speak`（Speak HUD，排序层级 `100`）
 - `vrcmutehelper.translate`（Translate HUD，排序层级 `100`）
@@ -27,7 +28,13 @@
 - 使用 `glam` 数学库由配置的 `(offset_x, offset_y, offset_z)`（单位：米，正前方为 `-Z`）与 `(pitch_deg, yaw_deg)` 构造 `HmdMatrix34_t`；通过 `SetOverlayWidthInMeters` 控制物理宽度，由像素缓冲区宽高比决定高度；主 HUD 像素帧通过极简 D3D11 `ID3D11Texture2D`（`UpdateSubresource` + `Flush`）经 `SetOverlayTexture` 提交上屏（配合脏标记，画面未变时不重复提交，规避高频 `SetOverlayRaw` 的 SteamVR IPC 句柄耗尽问题）。
 - **独立光标 Overlay（`vrcmutehelper.cursor`）**：程序启动时仅需通过 `SetOverlayRaw` 上传一次极小的 `32 × 32` 抗锯齿半透明圆点纹理，并通过 `SetOverlaySortOrder` 将其排序层级设高于两块 HUD。交互期间只需根据射线交点调用轻量 `SetOverlayTransformAbsolute`（48 字节矩阵）贴合到交点沿法线微偏 `1~2mm` 处，彻底避免手柄抖动触发 HUD 2MB 整帧重绘与上传。
 
-此外，通过 `IVRInput_010` 的 `GetActionBindingInfo`（回退 `GetActionOrigins` + `GetOriginLocalizedName`）每 2 秒轮询当前 4 项动作（`ToggleSpeakWindow` / `ToggleTranslateWindow` / `UiClick` / `UiScroll`）的实际按键绑定并同步至桌面控制台；点击「打开SteamVR绑定页面」时调用 `OpenBindingUI`（传入 `ulDeviceHandle = 0`、`bShowOnDesktop = false`）直接在 **VR 空间内的 SteamVR 仪表盘（Dashboard）** 中打开控制器绑定界面（规避 SteamVR 2.x 桌面弹窗绑定失效问题）。
+每 2 秒通过 `IVRInput_010` 轮询 `ToggleSpeakWindow`、`ToggleTranslateWindow`、`UiClick` 和 `UiScroll`，将展示名称同步至桌面控制台。`GetActionBindingInfo` 无可读名称时回退到 `GetActionOrigins` 和 `GetOriginLocalizedName`。绑定状态与展示文字分开判断：
+
+- 任一查询成功返回绑定条目或非零来源句柄，即为已绑定；即使名称为空、解码失败或本地化失败，也仅显示「已绑定（名称不可用）」。
+- 至少一项查询成功且没有任何绑定证据才判为未绑定。两项查询都失败、动作句柄不可用或 SteamVR 未连接时状态未知。
+- `SteamVrBindingSnapshot::startup_should_open_huds()` 只看两个窗口开关：任一确认未绑定时返回 `Some(true)`，两者都确认已绑定时返回 `Some(false)`，其余情况返回 `None`，等待下次轮询。用户手动切换任一窗口即结束启动检查，同帧或之后返回的绑定结果都不会再自动打开 HUD。
+
+点击「打开SteamVR绑定页面」时调用 `OpenBindingUI`（传入 `ulDeviceHandle = 0`、`bShowOnDesktop = false`），在 VR 空间内的 SteamVR 仪表盘中打开控制器绑定界面。
 
 ## 3. SteamVR Input 双独立键位（`actions.json`）
 
@@ -95,7 +102,7 @@
 1. **左右手解析射线求交**：初始化时获取左右手输入源句柄（`GetInputSourceHandle("/user/hand/left")` 与 `"/user/hand/right"`），每帧通过 `ulRestrictToDevice` 分别查询左右手的 `PointerPose`、`UiClick` 与 `UiScroll`，并基于当帧锚点位姿、HUD 相对矩阵与实际纹理宽高比执行解析射线-平面求交（`intersect_hud_quad`），得到精确的 `(u, v) ∈ [0, 1] × [0, 1]`、3D 交点 `world_point`、法线 `world_normal` 与距离 `d`（多窗口或双手同时命中时优先取距离更近者）。
 2. **坐标映射与光标定位**：将 `(u, v)` 转换为 Slint 逻辑像素坐标 `(x = u * logical_w, y = (1.0 - v) * logical_h)`，同时判断落点是否位于边框缩放热区（左右 2.5% / 上下 3.5%）；命中任意 HUD 时用 `world_point + world_normal * 0.002` 更新 `vrcmutehelper.cursor` 的绝对位姿并显示，未命中时隐藏光标 Overlay。
 3. **统一单键三态交互（仅需 `UiClick` 一键）**：
-   - **`Resizing`（点边缘/四角按住缩放）**：未锁定时在边框热区按下 `UiClick` 上升沿即进入缩放态：左右边保持物理高度不变仅调宽、上下边保持物理宽度不变仅调高、四角按原纵横比等比缩放（`Settings` 面板所有边/角均保持纵横比等比缩放）。
+   - **`Resizing`（点边缘/四角按住缩放）**：未锁定时在边框热区按下 `UiClick` 上升沿即进入缩放态。记录按下点的 HUD 局部坐标，每帧用当前锚点将射线变换到同一局部坐标系，与无限延伸的 `z = 0` 平面求交；头显模式下平面跟随头显，世界模式下平面固定，锚点暂时丢失时暂停更新。左右边仅调宽、上下边仅调高、四角保持纵横比等比缩放（`Settings` 面板所有边/角均等比缩放）。
    - **`Hover / Click / Scroll`（点交互控件）**：未命中边框时将 `UiClick` 注入 Slint；若命中按钮、复选框、滑块、滚动条、下拉框或弹窗等交互控件，则由 Slint 完整接管点击/拖拽；同时摇杆（`UiScroll`）超出 `0.18` 死区时平滑注入 `PointerScrolled` 滚动页面。
    - **`Moving`（点空白背景按住拖动）**：每个 HUD 根部均放置最底层 `bg-drag-touch`（z-order 低于所有控件）。当 `UiClick` 按下未命中任何交互控件时，Slint 触发 `drag-surface-pressed` 回调，主循环立即调用 `InteractionController::begin_move` 转入拖移态，保持窗口到头显的距离 `R` 随手柄射线平滑移动并微调朝向头显中心。
 4. **防抖持久化**：松开 `UiClick` 时发出 `committed_pose`，通知配置服务防抖写回 `config.json`。

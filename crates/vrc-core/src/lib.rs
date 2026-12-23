@@ -3,6 +3,8 @@ pub mod events;
 pub mod hotkey;
 pub mod logging;
 pub mod osc;
+#[cfg(test)]
+mod test_dir;
 pub mod usage;
 
 pub use config::{

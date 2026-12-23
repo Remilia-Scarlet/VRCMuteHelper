@@ -1,17 +1,21 @@
 //! Audio capture, resampling, waveform metering, and local neural VAD pipeline.
 
+mod cpal_input;
 pub mod loopback;
 pub mod mic;
+mod output;
+mod pipeline;
 pub mod resampler;
 pub mod vad;
 
 use thiserror::Error;
 
+pub use cpal_input::matching_device_index;
 pub use loopback::{
-    find_process_id_by_name, list_output_devices, start_loopback_capture, LoopbackCaptureHandle,
-    LoopbackStatus,
+    find_process_id_by_name, list_output_devices, start_loopback_capture,
+    start_tagged_loopback_capture, LoopbackCaptureHandle, LoopbackStatus,
 };
-pub use mic::{list_input_devices, start_mic_capture, MicCaptureHandle};
+pub use mic::{list_input_devices, start_mic_capture, start_tagged_mic_capture, MicCaptureHandle};
 pub use resampler::{frame_level_normalized, pcm16_rms, MonoResampler};
 pub use vad::{EarshotVad, VadEngine, VadGate};
 
@@ -43,11 +47,11 @@ pub enum AudioError {
 /// Events produced by the audio capture + VAD pipeline.
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
-    /// Local VAD detected speech onset (or bypass mode started).
+    /// Start of a speech segment (including bypass or resumption after a capture gap).
     SpeechStart,
     /// A single 16 kHz / 16-bit / Mono PCM frame (256 samples = 16 ms).
     PcmFrame(Vec<i16>),
-    /// Local VAD Hangover elapsed after speech stopped.
+    /// End of a speech segment (hangover elapsed, reset, detach or capture gap).
     SpeechEnd,
     /// Pre-VAD normalized input level (`0.0..=1.0`) sampled at ~20 Hz for HUD waveform.
     InputLevel(f32),

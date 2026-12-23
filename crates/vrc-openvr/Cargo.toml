@@ -2,22 +2,16 @@
 name = "vrc-openvr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license-file.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 glam.workspace = true
-libloading.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 vrc-core.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_System_Diagnostics_ToolHelp",
-] }
+vrc-platform = { workspace = true, features = ["openvr"] }

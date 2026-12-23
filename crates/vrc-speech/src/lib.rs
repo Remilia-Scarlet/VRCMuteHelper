@@ -144,6 +144,8 @@ pub trait SpeechToTextProvider: Send + Sync {
     ///
     /// When `cancel` flips to `true`, the implementation must immediately abort any in-flight
     /// handshake/IO and close the underlying connection without waiting for `finish-task`.
+    /// DashScope reports failures both as `Error` (used by Speak) and as `Err`. Consumers
+    /// combining the two channels must not turn the return value into a second terminal event.
     async fn run_session(
         &self,
         audio_rx: mpsc::Receiver<SttAudioInput>,
@@ -203,12 +205,27 @@ pub enum TranslateProviderEvent {
 /// Async streaming speaker-diarized translation provider abstraction (Translate channel).
 #[async_trait]
 pub trait LiveTranslateProvider: Send + Sync {
+    /// DashScope emits `Finished` on graceful shutdown and returns failures via `Err`.
     async fn run_session(
         &self,
         audio_rx: mpsc::Receiver<TranslateAudioInput>,
         event_tx: mpsc::Sender<TranslateProviderEvent>,
         cancel: watch::Receiver<bool>,
     ) -> Result<(), SpeechError>;
+}
+
+/// Text-only stage of a cascade. Deltas contain the accumulated translation, not a suffix.
+#[async_trait]
+pub trait TextTranslationProvider: Send + Sync {
+    fn model(&self) -> &str;
+
+    async fn translate_streaming(
+        &self,
+        source_text: &str,
+        recent_context: &[String],
+        cancel: watch::Receiver<bool>,
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<TextTranslateResult, SpeechError>;
 }
 
 /// Lightweight local tracker for total PCM audio bytes streamed to cloud STT (16 kHz PCM16 = 32,000 B/s).

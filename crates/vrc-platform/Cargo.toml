@@ -1,0 +1,60 @@
+[package]
+name = "vrc-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[features]
+default = []
+process = ["windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_Threading"]
+clipboard = [
+    "windows/Win32_System_DataExchange",
+    "windows/Win32_System_Memory",
+    "windows/Win32_System_Ole",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
+proxy = ["windows/Win32_System_Registry"]
+wasapi = [
+    "dep:windows-core",
+    "windows/Win32_Media_Audio",
+    "windows/Win32_Media_Multimedia",
+    "windows/Win32_Security",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_System_Threading",
+    "windows/Win32_System_Variant",
+]
+openvr = [
+    "dep:libloading",
+    "dep:serde_json",
+    "process",
+    "windows/Win32_Graphics_Direct3D",
+    "windows/Win32_Graphics_Direct3D11",
+    "windows/Win32_Graphics_Dxgi",
+    "windows/Win32_Graphics_Dxgi_Common",
+]
+win32-ui = [
+    "dep:windows-core",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_LibraryLoader",
+    "windows/Win32_System_Threading",
+    "windows/Win32_UI_Input_Ime",
+    "windows/Win32_UI_Input_KeyboardAndMouse",
+    "windows/Win32_UI_TextServices",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
+
+[dependencies]
+anyhow.workspace = true
+libloading = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-core = { version = "0.62.2", optional = true }
+windows = { version = "0.62.2", features = ["Win32_Foundation"] }

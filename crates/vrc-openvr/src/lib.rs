@@ -1,13 +1,10 @@
 pub mod cursor;
-#[cfg(windows)]
-mod d3d11;
-mod ffi;
 pub mod interaction;
 pub mod math;
 pub mod runtime;
 
 pub use interaction::{classify_hit_zone, EdgeMask, HitZone, InteractionController, InteractionOutput};
-pub use runtime::SteamVrRuntime;
+pub use runtime::{SteamVrBindingSnapshot, SteamVrRuntime};
 
 use thiserror::Error;
 use vrc_core::{HudKind, WindowAnchorMode};
@@ -82,36 +79,7 @@ pub struct IntersectionHit {
     pub world_normal: glam::Vec3,
 }
 
-/// Human-readable snapshot of current SteamVR controller bindings for our actions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SteamVrBindingSnapshot {
-    pub toggle_speak: String,
-    pub toggle_translate: String,
-    pub ui_click: String,
-    pub ui_scroll: String,
-}
-
-impl SteamVrBindingSnapshot {
-    pub fn disconnected() -> Self {
-        let msg = "未连接 SteamVR".to_string();
-        Self {
-            toggle_speak: msg.clone(),
-            toggle_translate: msg.clone(),
-            ui_click: msg.clone(),
-            ui_scroll: msg,
-        }
-    }
-
-    pub fn is_speak_unbound(&self) -> bool {
-        self.toggle_speak.trim() == "未绑定"
-    }
-
-    pub fn is_translate_unbound(&self) -> bool {
-        self.toggle_translate.trim() == "未绑定"
-    }
-}
-
-/// Safe OpenVR overlay/input interface implemented by the real FFI backend (next step)
+/// Safe OpenVR overlay/input interface implemented by the real FFI backend
 /// and testable headless stubs.
 pub trait OpenVrBackend {
     fn set_hud_visible(&mut self, hud: HudKind, visible: bool) -> Result<(), OpenVrError>;

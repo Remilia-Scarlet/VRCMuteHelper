@@ -59,8 +59,9 @@ pub struct SpeakDraftEditor {
     suppress_edit_callback: Rc<Cell<bool>>,
     /// Active Windows IME preedit range highlighted inside `draft_text`.
     ime_anchor: Option<ByteRange>,
-    /// Active streaming STT partial range `[start..end]` for in-place partial updates.
-    voice_anchor: Option<VoiceAnchor>,
+    /// Active streaming STT partial ranges `[start..end]` keyed by `session_id` so overlapping
+    /// finishing + newly started sessions update in place without clobbering each other.
+    voice_anchors: Vec<VoiceAnchor>,
     /// Speech chunks arriving while an IME composition is in progress are deferred until
     /// composition commits/ends so we never disturb active pinyin/kana preedit.
     deferred_speech: Vec<QueuedSpeechChunk>,
@@ -75,7 +76,7 @@ impl SpeakDraftEditor {
         Self {
             suppress_edit_callback,
             ime_anchor: None,
-            voice_anchor: None,
+            voice_anchors: Vec::new(),
             deferred_speech: Vec::new(),
             voice_limit_reached: false,
             cached_translation_text: String::new(),
@@ -132,13 +133,38 @@ impl SpeakDraftEditor {
 
     /// Break any active streaming voice anchor when the user moves the caret, clicks inside
     /// the editor, or manually edits text so subsequent STT refreshes never overwrite manual edits.
+    /// Restore a previously failed manual draft into the editor without scheduling an
+    /// immediate re-translation (preserving the failure hint until the user edits or resends).
+    pub fn restore_retry_draft(
+        &mut self,
+        hud: &SpeakHudHost,
+        text: &str,
+        max_chars: usize,
+        translation_only: bool,
+    ) -> DraftSyncHint {
+        self.voice_anchors.clear();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return DraftSyncHint::default();
+        }
+        let mut hint =
+            self.on_speech_chunk(hud, 0, trimmed, true, max_chars, translation_only);
+        hint.translate_now = false;
+        hint.translate_debounced = false;
+        hint
+    }
+
     pub fn detach_voice_anchor(&mut self) {
-        self.voice_anchor = None;
+        self.voice_anchors.clear();
     }
 
     /// Called when the user edits text directly via keyboard (char input, Backspace, Ctrl+V, etc.).
     pub fn on_user_edited(&mut self, hud: &SpeakHudHost, max_chars: usize) -> DraftSyncHint {
-        self.voice_anchor = None;
+        self.voice_anchors.clear();
+        // Direct user edits (e.g. Ctrl+V / Backspace / Delete / Undo) invalidate any previously
+        // recorded inline IME preedit byte range; drop the stale anchor so subsequent IME events
+        // cannot delete or overwrite unrelated characters.
+        self.ime_anchor = None;
         let clean = self.clean_draft_text(hud);
         self.sync_hud_counters(hud);
 
@@ -154,13 +180,22 @@ impl SpeakDraftEditor {
             self.voice_limit_reached = false;
             hint.limit_reached_changed = Some(false);
         }
+        let deferred_hint = self.flush_deferred_speech(hud, max_chars);
+        if deferred_hint.draft_text.is_some() {
+            hint.draft_text = deferred_hint.draft_text;
+            hint.translate_now |= deferred_hint.translate_now;
+            hint.translate_debounced |= deferred_hint.translate_debounced;
+            if deferred_hint.limit_reached_changed.is_some() {
+                hint.limit_reached_changed = deferred_hint.limit_reached_changed;
+            }
+        }
         hint
     }
 
     /// Reset all draft & anchor state (after Send, Clear, or reopening Speak HUD).
     pub fn clear_all(&mut self, hud: &SpeakHudHost) {
         self.ime_anchor = None;
-        self.voice_anchor = None;
+        self.voice_anchors.clear();
         self.deferred_speech.clear();
         self.voice_limit_reached = false;
         self.cached_translation_text.clear();
@@ -186,7 +221,7 @@ impl SpeakDraftEditor {
             existing_preview
         };
         self.cached_translation_text = hud.ui.get_preview_translation_text().to_string();
-        self.voice_anchor = None;
+        self.voice_anchors.clear();
         self.ime_anchor = None;
         self.deferred_speech.clear();
         if hud.ui.get_draft_text().as_str() != seed.as_str() {
@@ -197,24 +232,34 @@ impl SpeakDraftEditor {
         self.sync_hud_counters(hud);
     }
 
-    /// Cancel and erase any uncommitted inline IME preedit text (e.g. on focus loss or Esc).
-    pub fn cancel_ime_preedit(&mut self, hud: &SpeakHudHost) {
+    /// Cancel and erase any uncommitted inline IME preedit text (e.g. on focus loss or Esc),
+    /// then flush any speech chunks that arrived while composing so voice input is never lost.
+    pub fn cancel_ime_preedit(
+        &mut self,
+        hud: &SpeakHudHost,
+        max_chars: usize,
+    ) -> DraftSyncHint {
+        let had_preedit = self.ime_anchor.is_some();
         if let Some(ime) = self.ime_anchor.take() {
             self.replace_existing_range(hud, ime, "", false);
             self.sync_hud_counters(hud);
         }
-        self.deferred_speech.clear();
+        let mut hint = self.flush_deferred_speech(hud, max_chars);
+        if had_preedit && hint.draft_text.is_none() {
+            hint.draft_text = Some(self.clean_draft_text(hud));
+        }
+        hint
     }
 
     pub fn on_ime_start(&mut self) {
         // Detach active streaming voice anchor so IME typing starts cleanly at caret.
-        self.voice_anchor = None;
+        self.voice_anchors.clear();
     }
 
     /// Update inline IME composition (preedit) string at the active caret and highlight it as
     /// a selection so the user clearly distinguishes uncommitted pinyin/kana from committed text.
     pub fn on_ime_preedit(&mut self, hud: &SpeakHudHost, preedit: &str) {
-        self.voice_anchor = None;
+        self.voice_anchors.clear();
         if let Some(prev) = self.ime_anchor {
             if preedit.is_empty() {
                 self.replace_existing_range(hud, prev, "", false);
@@ -238,7 +283,7 @@ impl SpeakDraftEditor {
         committed: &str,
         max_chars: usize,
     ) -> DraftSyncHint {
-        self.voice_anchor = None;
+        self.voice_anchors.clear();
         if let Some(prev) = self.ime_anchor.take() {
             self.replace_existing_range(hud, prev, committed, false);
         } else if !committed.is_empty() {
@@ -327,6 +372,33 @@ impl SpeakDraftEditor {
         combined
     }
 
+    /// Keep sibling streaming voice anchors aligned after `[replaced.start..replaced.end]`
+    /// is replaced with `new_len` UTF-8 bytes.
+    fn shift_voice_anchors_after_replace(
+        &mut self,
+        replaced: ByteRange,
+        new_len: usize,
+        owner_session_id: Option<u64>,
+    ) {
+        let old_len = replaced.end - replaced.start;
+        let delta = new_len as isize - old_len as isize;
+        self.voice_anchors.retain_mut(|anchor| {
+            if Some(anchor.session_id) == owner_session_id {
+                return true;
+            }
+            if anchor.range.end <= replaced.start {
+                true
+            } else if anchor.range.start >= replaced.end {
+                anchor.range.start = (anchor.range.start as isize + delta) as usize;
+                anchor.range.end = (anchor.range.end as isize + delta) as usize;
+                true
+            } else {
+                // Overlapped an edited region; drop stale anchor so it won't corrupt text.
+                false
+            }
+        });
+    }
+
     fn apply_speech_chunk_now(
         &mut self,
         hud: &SpeakHudHost,
@@ -340,40 +412,103 @@ impl SpeakDraftEditor {
 
         if trimmed.is_empty() {
             if is_final {
-                if let Some(anchor) = self.voice_anchor {
-                    if anchor.session_id == session_id {
-                        self.voice_anchor = None;
-                        let clean = self.clean_draft_text(hud);
-                        hint.draft_text = Some(clean);
-                        hint.translate_now = true;
-                    }
+                if let Some(idx) = self
+                    .voice_anchors
+                    .iter()
+                    .position(|a| a.session_id == session_id)
+                {
+                    self.voice_anchors.remove(idx);
+                    let clean = self.clean_draft_text(hud);
+                    hint.draft_text = Some(clean);
+                    hint.translate_now = true;
                 }
             }
             return hint;
         }
 
-        let updated_range = match self.voice_anchor {
-            Some(anchor) if anchor.session_id == session_id => {
-                let cur = hud.ui.get_draft_text().to_string();
-                let replacement =
-                    format_voice_segment_with_leading_space(&cur, anchor.range.start, trimmed);
-                self.replace_existing_range(hud, anchor.range, &replacement, false)
+        let existing_idx = self
+            .voice_anchors
+            .iter()
+            .position(|a| a.session_id == session_id);
+        let updated_range = if let Some(idx) = existing_idx {
+            let old_range = self.voice_anchors[idx].range;
+            let cur = hud.ui.get_draft_text().to_string();
+            let replacement =
+                format_voice_segment_with_leading_space(&cur, old_range.start, trimmed);
+            if let Some(new_range) =
+                self.replace_existing_range(hud, old_range, &replacement, false)
+            {
+                self.shift_voice_anchors_after_replace(
+                    old_range,
+                    new_range.end - new_range.start,
+                    Some(session_id),
+                );
+                Some(new_range)
+            } else {
+                // Stale anchor range; drop it and fall back to inserting at caret/end.
+                self.voice_anchors.remove(idx);
+                let before_len = hud.ui.get_draft_text().len();
+                let inserted = self.insert_at_caret_or_end(hud, trimmed, true, false);
+                if let Some(new_range) = inserted {
+                    let after_len = hud.ui.get_draft_text().len();
+                    let new_len = new_range.end - new_range.start;
+                    let old_len = before_len.saturating_add(new_len).saturating_sub(after_len);
+                    self.shift_voice_anchors_after_replace(
+                        ByteRange {
+                            start: new_range.start,
+                            end: new_range.start + old_len,
+                        },
+                        new_len,
+                        Some(session_id),
+                    );
+                }
+                inserted
             }
-            _ => self.insert_at_caret_or_end(hud, trimmed, true, false),
+        } else {
+            let before_len = hud.ui.get_draft_text().len();
+            let inserted = self.insert_at_caret_or_end(hud, trimmed, true, false);
+            if let Some(new_range) = inserted {
+                let after_len = hud.ui.get_draft_text().len();
+                let new_len = new_range.end - new_range.start;
+                let old_len = before_len.saturating_add(new_len).saturating_sub(after_len);
+                self.shift_voice_anchors_after_replace(
+                    ByteRange {
+                        start: new_range.start,
+                        end: new_range.start + old_len,
+                    },
+                    new_len,
+                    Some(session_id),
+                );
+            }
+            inserted
         };
 
         if is_final {
-            self.voice_anchor = None;
+            // Only retire this session's anchor so concurrent newer sessions keep theirs intact.
+            self.voice_anchors.retain(|a| a.session_id != session_id);
             hint.translate_now = true;
         } else if let Some(range) = updated_range {
-            self.voice_anchor = Some(VoiceAnchor { session_id, range });
+            if let Some(anchor) = self
+                .voice_anchors
+                .iter_mut()
+                .find(|a| a.session_id == session_id)
+            {
+                anchor.range = range;
+            } else {
+                self.voice_anchors.push(VoiceAnchor { session_id, range });
+            }
         }
 
         let clean = self.clean_draft_text(hud);
         self.sync_hud_counters(hud);
         hint.draft_text = Some(clean.clone());
 
-        if !translation_only && clean.chars().count() >= max_chars {
+        if translation_only {
+            if self.voice_limit_reached {
+                self.voice_limit_reached = false;
+                hint.limit_reached_changed = Some(false);
+            }
+        } else if clean.chars().count() >= max_chars {
             if !self.voice_limit_reached {
                 self.voice_limit_reached = true;
                 hint.limit_reached_changed = Some(true);
@@ -681,5 +816,58 @@ mod tests {
         hud.surface.inject_key_pressed(b.clone());
         hud.surface.inject_key_released(b);
         assert_eq!(hud.ui.get_draft_text().as_str(), "");
+    }
+
+    /// Bug #4: Overlapping STT sessions (a finishing utterance and a newly started one)
+    /// must update their own ranges independently without duplicating text or wiping the
+    /// newer session's anchor.
+    #[test]
+    fn overlapping_stt_sessions_do_not_duplicate_or_drop_each_others_anchors() {
+        let (hud, mut editor) = make_editable_hud();
+
+        let _ = editor.on_speech_chunk(&hud, 1, "今天天气", false, 144, false);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "今天天气");
+
+        // Utterance 2 starts while utterance 1 is still finishing.
+        let _ = editor.on_speech_chunk(&hud, 2, "真好", false, 144, false);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "今天天气真好");
+
+        // Utterance 1 delivers its late final result -> should replace "今天天气" in place
+        // and leave session 2's anchor intact.
+        let _ = editor.on_speech_chunk(&hud, 1, "今天天气不错。", true, 144, false);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "今天天气不错。真好");
+
+        // Utterance 2 delivers its final result -> should replace "真好" in place.
+        let _ = editor.on_speech_chunk(&hud, 2, "真好啊", true, 144, false);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "今天天气不错。真好啊");
+    }
+
+    #[test]
+    fn cancel_ime_preedit_flushes_deferred_speech_and_user_edit_clears_stale_ime_anchor() {
+        let (hud, mut editor) = make_editable_hud();
+        hud.ui.set_draft_text("前缀".into());
+        let end = "前缀".len() as i32;
+        hud.ui.invoke_set_draft_selection(end, end);
+
+        // User begins IME composition while speech arrives -> speech is deferred.
+        editor.on_ime_preedit(&hud, "nihao");
+        assert!(editor.is_ime_composing());
+        let _ = editor.on_speech_chunk(&hud, 1, "语音不丢", true, 144, false);
+
+        // Focus loss cancels preedit ("nihao"), but must flush deferred speech instead of dropping it.
+        let hint = editor.cancel_ime_preedit(&hud, 144);
+        assert!(!editor.is_ime_composing());
+        assert_eq!(hud.ui.get_draft_text().as_str(), "前缀语音不丢");
+        assert_eq!(hint.draft_text.as_deref(), Some("前缀语音不丢"));
+
+        // Direct user edit while an IME anchor exists must invalidate the stale anchor.
+        editor.on_ime_preedit(&hud, "abc");
+        assert!(editor.is_ime_composing());
+        hud.ui.set_draft_text("手动粘贴覆盖".into());
+        let _ = editor.on_user_edited(&hud, 144);
+        assert!(!editor.is_ime_composing());
+        // Cancelling afterwards must leave the pasted text untouched.
+        let _ = editor.cancel_ime_preedit(&hud, 144);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "手动粘贴覆盖");
     }
 }

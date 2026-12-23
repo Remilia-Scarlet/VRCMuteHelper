@@ -1,0 +1,1163 @@
+use super::tests::drain_sent;
+use super::*;
+
+struct TestProvider;
+
+#[async_trait::async_trait]
+impl SpeechToTextProvider for TestProvider {
+    async fn run_session(
+        &self,
+        _audio_rx: mpsc::Receiver<SttAudioInput>,
+        events: mpsc::Sender<SttProviderEvent>,
+        _cancel: watch::Receiver<bool>,
+    ) -> Result<(), vrc_speech::SpeechError> {
+        let _ = events
+            .send(SttProviderEvent::TokenUsageDelta(SttTokenUsage {
+                input_tokens: 42,
+                output_tokens: 0,
+            }))
+            .await;
+        Ok(())
+    }
+}
+
+fn manager() -> (
+    SpeakSessionManager,
+    mpsc::UnboundedReceiver<SpeakUiUpdate>,
+    mpsc::UnboundedReceiver<OscTaskMsg>,
+) {
+    let (_, cmd_rx) = mpsc::unbounded_channel();
+    let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+    let (osc_tx, osc_rx) = mpsc::unbounded_channel();
+    let mut manager = SpeakSessionManager::new(
+        AudioConfig::default(),
+        SpeakProviderConfig::default(),
+        144,
+        true,
+        Arc::new(TestProvider),
+        None,
+        cmd_rx,
+        ui_tx,
+        osc_tx,
+    );
+    manager.listening = true;
+    manager.translator = None; // Independent of DASHSCOPE_API_KEY.
+    (manager, ui_rx, osc_rx)
+}
+
+fn confirm(mgr: &mut SpeakSessionManager, text: &str) {
+    mgr.transcript.set_final_exact(text.into());
+    mgr.handle_send_text(text.into());
+}
+
+#[tokio::test]
+async fn mic_reset_rejects_late_audio_without_dropping_new_start() {
+    let (mut mgr, _ui, _osc) = manager();
+    mgr.audio_cfg.local_vad_enabled = false;
+    mgr.audio_generation = 7;
+    mgr.handle_capture_event(6, AudioEvent::SpeechStart);
+    assert!(!mgr.speech_open && mgr.active_stt.is_none());
+    mgr.handle_capture_event(7, AudioEvent::SpeechStart);
+    mgr.handle_capture_event(6, AudioEvent::PcmFrame(vec![1; 256]));
+    mgr.handle_capture_event(6, AudioEvent::SpeechEnd);
+    assert!(mgr.speech_open);
+    assert!(mgr.active_stt.as_ref().unwrap().pcm_accum.is_empty());
+    mgr.handle_capture_event(7, AudioEvent::PcmFrame(vec![2; 256]));
+    assert_eq!(mgr.active_stt.as_ref().unwrap().pcm_accum.len(), 512);
+    mgr.handle_capture_event(7, AudioEvent::SpeechEnd);
+    mgr.handle_capture_event(8, AudioEvent::SpeechStart);
+    assert!(mgr.speech_open);
+}
+
+#[test]
+fn stale_manual_click_cannot_resend_auto_final_or_consume_the_next_draft() {
+    let (mut mgr, _, mut osc) = manager();
+    mgr.transcript.set_final_exact("同一句".into());
+    mgr.auto_send_committed_if_nonempty();
+    mgr.transcript.set_final_exact("下一句".into());
+    mgr.handle_send_text("同一句".into());
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert_eq!(drain_sent(&mut osc, &mut history), ["同一句"]);
+    assert_eq!(mgr.transcript.full_text(), "下一句");
+    mgr.handle_send_text("下一句".into());
+    mgr.handle_send_text("下一句".into());
+    assert_eq!(drain_sent(&mut osc, &mut history), ["同一句\n下一句"]);
+}
+
+#[test]
+fn capped_partial_preserves_translation_source_but_limits_hud() {
+    let (mut mgr, mut ui, _) = manager();
+    mgr.auto_send = false;
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = false;
+    mgr.update_translation_policy();
+    let source = "长".repeat(180);
+    mgr.handle_stt_event(
+        0,
+        1,
+        SttProviderEvent::Transcript(vrc_speech::SttEvent {
+            sentence_id: "1".into(),
+            text: source.clone(),
+            is_final: false,
+        }),
+    );
+    assert!(mgr.limit_reached);
+    assert_eq!(mgr.transcript.full_text(), source);
+    let mut displayed = String::new();
+    while let Ok(update) = ui.try_recv() {
+        if let SpeakUiUpdate::Transcript { text, .. } = update {
+            displayed = text;
+        }
+    }
+    assert_eq!(displayed, "长".repeat(144));
+}
+
+#[tokio::test]
+async fn stale_click_during_auto_translation_does_not_enqueue_a_second_job() {
+    let (mut mgr, _, mut osc) = manager();
+    mgr.speak_cfg.translate_en = true;
+    mgr.update_translation_policy();
+    // The current-thread runtime never yields to the network task during this test.
+    mgr.translator = Some(
+        DashScopeTextTranslator::new("http://127.0.0.1:0", "test".into(), "mock", "en").unwrap(),
+    );
+    let job_id = mgr.next_translate_job_id;
+    mgr.transcript.set_final_exact("原文".into());
+    mgr.auto_send_committed_if_nonempty();
+    assert!(mgr.outbox.translating());
+    mgr.handle_send_text("原文".into());
+    assert_eq!(mgr.next_translate_job_id, job_id + 1);
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id,
+        group: vec![ChatboxUtterance::new("原文", &[("en", "text".into())])],
+        usage: vec![],
+        confirmed: true,
+    });
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert_eq!(drain_sent(&mut osc, &mut history).len(), 1);
+}
+
+#[test]
+fn retry_only_translates_visible_sources_and_preserves_the_newest_sentence() {
+    let targets = SpeakTranslateTargets {
+        en: true,
+        ..Default::default()
+    };
+    let drafts = ["已淘汰", "已翻译", "待翻译"].map(|orig| PreviewUtterance {
+        id: 1,
+        orig: orig.into(),
+        translations: if orig == "待翻译" {
+            vec![]
+        } else {
+            vec![("en", "x".repeat(80))]
+        },
+    });
+    let mut group = visible_draft(&drafts, "", targets, 144, true);
+    assert_eq!(format_grouped_orig_only(&group), "已翻译\n待翻译");
+    assert!(chatbox::completed_translations(&group, 144).is_empty());
+    group[1].translations.push(("en", "y".repeat(80)));
+    assert_eq!(
+        chatbox::completed_translations(&group, 144),
+        [("en", "y".repeat(80))]
+    );
+
+    let long = [PreviewUtterance {
+        id: 4,
+        orig: "长".repeat(180),
+        translations: vec![],
+    }];
+    assert_eq!(
+        visible_draft(&long, "", targets, 144, false)[0].orig,
+        long[0].orig
+    );
+    assert_eq!(
+        compose_manual_preview_utterance(&long, "", targets, 144, false).0,
+        "长".repeat(144)
+    );
+}
+
+#[test]
+fn failed_translations_restore_confirmation_order() {
+    let (mut mgr, _, _) = manager();
+    for _ in 0..2 {
+        let id = mgr.alloc_translate_job_id();
+        mgr.outbox.reserve(id, true, watch::channel(false).0);
+    }
+    mgr.finish_send(Some(2), "第二句", &[]);
+    mgr.finish_send(Some(1), "第一句", &[]);
+    assert_eq!(mgr.preview_utterances[0].orig, "第一句");
+    assert_eq!(mgr.preview_utterances[1].orig, "第二句");
+}
+
+#[test]
+fn reset_and_out_of_order_completion_do_not_hide_pending_translation() {
+    let (mut mgr, mut ui, _) = manager();
+    for id in 1..=2 {
+        mgr.outbox.reserve(id, false, watch::channel(false).0);
+    }
+    mgr.handle_audio_event(AudioEvent::SpeechEnd);
+    assert!(ui.try_recv().is_err());
+    for id in [2, 1] {
+        mgr.handle_translate_outcome(SpeakTranslateOutcome {
+            generation: 0,
+            job_id: id,
+            group: vec![ChatboxUtterance::new("原文", &[("en", "text".into())])],
+            usage: vec![],
+            confirmed: true,
+        });
+        let SpeakUiUpdate::Status { text, .. } = ui.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(text, if id == 2 { "翻译中" } else { "待命" });
+    }
+}
+
+#[test]
+fn translation_only_never_falls_back_and_restores_draft() {
+    for case in ["auto", "manual", "preview", "failed", "blank"] {
+        let (mut mgr, mut ui, mut osc) = manager();
+        mgr.speak_cfg.translate_en = true;
+        mgr.speak_cfg.send_translation_only = true;
+        mgr.update_translation_policy();
+        match case {
+            "auto" => {
+                mgr.transcript.set_final_exact("原文".into());
+                mgr.auto_send_committed_if_nonempty();
+            }
+            "manual" => confirm(&mut mgr, "原文"),
+            "preview" => {
+                mgr.preview_utterances.push(PreviewUtterance {
+                    id: 99,
+                    orig: "原文".into(),
+                    translations: vec![],
+                });
+                mgr.handle_send_text("原文".into());
+            }
+            _ => {
+                let job_id = mgr.alloc_translate_job_id();
+                mgr.outbox.reserve(job_id, true, watch::channel(false).0);
+                mgr.handle_translate_outcome(SpeakTranslateOutcome {
+                    generation: mgr.generation,
+                    job_id,
+                    group: vec![ChatboxUtterance::new(
+                        "原文",
+                        &if case == "blank" {
+                            vec![("en", " ".into())]
+                        } else {
+                            vec![]
+                        },
+                    )],
+                    usage: vec![],
+                    confirmed: true,
+                });
+            }
+        }
+        while let Ok(msg) = osc.try_recv() {
+            assert!(!matches!(msg, OscTaskMsg::SendText(_)), "{case}");
+        }
+        let mut status = None;
+        let mut draft = None;
+        while let Ok(msg) = ui.try_recv() {
+            match msg {
+                SpeakUiUpdate::Status { level, .. } => status = Some(level),
+                SpeakUiUpdate::Transcript { original_text, .. } => draft = Some(original_text),
+                SpeakUiUpdate::ChatboxSent(_) => panic!("false success: {case}"),
+                _ => {}
+            }
+        }
+        assert_eq!(status, Some(3), "{case}");
+        assert_eq!(draft.as_deref(), Some("原文"), "{case}");
+
+        // No selected language: allow an explicit retry in original-only mode.
+        mgr.handle_set_translate_targets(SpeakTranslateTargets::default());
+        mgr.handle_send_text("原文".into());
+        let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+        assert_eq!(drain_sent(&mut osc, &mut history), ["原文"], "{case}");
+    }
+}
+
+#[test]
+fn untranslated_draft_is_not_lost_when_another_sentence_succeeded() {
+    let (mut mgr, _, mut osc) = manager();
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    mgr.preview_utterances = vec![
+        PreviewUtterance {
+            id: 1,
+            orig: "失败".into(),
+            translations: vec![],
+        },
+        PreviewUtterance {
+            id: 2,
+            orig: "成功".into(),
+            translations: vec![("en", "success".into())],
+        },
+    ];
+    mgr.handle_send_text("success\n失败\n成功".into());
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert!(drain_sent(&mut osc, &mut history).is_empty());
+    assert_eq!(mgr.preview_utterances[0].orig, "失败");
+    assert_eq!(mgr.preview_utterances[1].translations[0].1, "success");
+}
+
+#[test]
+fn entering_translation_only_revokes_queued_originals_and_history() {
+    for targets_first in [true, false] {
+        let (mut mgr, _, mut osc) = manager();
+        let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+        mgr.speak_cfg.translate_en = targets_first;
+        mgr.speak_cfg.send_translation_only = !targets_first;
+        mgr.update_translation_policy();
+        mgr.finish_send(None, "旧原文", &[("en", "old".into())]);
+        assert_eq!(drain_sent(&mut osc, &mut history), ["old\n旧原文"]);
+        mgr.finish_send(None, "尚未发送", &[]);
+        mgr.speak_cfg.send_translation_only = true;
+        mgr.speak_cfg.translate_en = true;
+        mgr.update_translation_policy();
+        mgr.finish_send(None, "新原文", &[("en", "new".into())]);
+        assert_eq!(drain_sent(&mut osc, &mut history), ["new"]);
+    }
+}
+
+#[test]
+fn failed_write_does_not_replace_last_successful_utterance() {
+    let (mut mgr, _, mut osc) = manager();
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    mgr.finish_send(None, "first", &[]);
+    assert_eq!(drain_sent(&mut osc, &mut history), ["first"]);
+    mgr.finish_send(None, "failed", &[]);
+    let OscTaskMsg::SendText(failed) = osc.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(failed.write_to(&mut history, |_| Err(())).is_err());
+    mgr.finish_send(None, "last", &[]);
+    assert_eq!(drain_sent(&mut osc, &mut history), ["first\nlast"]);
+}
+
+#[test]
+fn reverse_translation_completion_preserves_confirmation_order_and_privacy() {
+    let (mut mgr, _, mut osc) = manager();
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    for id in 1..=2 {
+        mgr.outbox.reserve(id, true, watch::channel(false).0);
+    }
+    confirm(&mut mgr, "third");
+    for id in [2, 1] {
+        assert!(drain_sent(&mut osc, &mut history).is_empty());
+        mgr.handle_translate_outcome(SpeakTranslateOutcome {
+            generation: 0,
+            job_id: id,
+            group: vec![ChatboxUtterance::new("原文", &[("en", id.to_string())])],
+            usage: Vec::new(),
+            confirmed: true,
+        });
+    }
+    assert_eq!(
+        drain_sent(&mut osc, &mut history),
+        ["1", "1\n2", "2\nthird"]
+    );
+}
+
+#[test]
+fn failed_auto_translation_does_not_consume_new_partial_or_join_next_auto_send() {
+    let (mut mgr, _, mut osc) = manager();
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    mgr.transcript.apply_session_event(
+        2,
+        vrc_speech::SttEvent {
+            sentence_id: "2".into(),
+            text: "第二句".into(),
+            is_final: false,
+        },
+    );
+    let job_id = mgr.alloc_translate_job_id();
+    mgr.outbox.reserve(job_id, true, watch::channel(false).0);
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: 0,
+        job_id,
+        group: vec![ChatboxUtterance::new("失败草稿", &[])],
+        usage: Vec::new(),
+        confirmed: true,
+    });
+    assert_eq!(mgr.transcript.full_text(), "第二句");
+    mgr.handle_set_translate_targets(SpeakTranslateTargets::default());
+    mgr.handle_stt_event(0, 2, SttProviderEvent::Finished);
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert_eq!(drain_sent(&mut osc, &mut history), ["第二句"]);
+    assert_eq!(mgr.preview_utterances[0].orig, "失败草稿");
+}
+
+#[test]
+fn manual_confirmation_is_not_a_udp_success() {
+    let (mut mgr, mut ui, _osc) = manager();
+    confirm(&mut mgr, "确认");
+    while let Ok(msg) = ui.try_recv() {
+        assert!(!matches!(msg, SpeakUiUpdate::ChatboxSent(_)));
+    }
+}
+
+#[tokio::test]
+async fn clear_or_close_cancels_cooldown_and_forgets_history() {
+    for close in [false, true] {
+        let (mut mgr, mut ui, osc) = manager();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg = vrc_core::OscConfig {
+            port: socket.local_addr().unwrap().port(),
+            min_send_interval_ms: 100,
+            send_typing_indicator: false,
+            ..Default::default()
+        };
+        let sender = tokio::spawn(osc_sender::run_osc_sender(cfg, osc, mgr.ui_tx.clone()));
+        confirm(&mut mgr, "first");
+        confirm(&mut mgr, "cancel");
+        confirm(&mut mgr, "also cancel");
+        let mut buf = [0; 1024];
+        let recv = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf));
+        let len = recv.await.unwrap().unwrap();
+        assert_eq!(
+            &buf[..len],
+            vrc_core::osc::encode_chatbox_input("first", true).unwrap()
+        );
+        if close {
+            mgr.handle_stop_listening();
+            confirm(&mut mgr, "while closed");
+            // Simulate reopening without accessing the system microphone.
+            mgr.listening = true;
+        } else {
+            mgr.handle_clear();
+        }
+        confirm(&mut mgr, "after");
+        let recv = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf));
+        let len = recv.await.unwrap().unwrap();
+        assert_eq!(
+            &buf[..len],
+            vrc_core::osc::encode_chatbox_input("after", true).unwrap()
+        );
+        let mut sent = vec![];
+        while let Ok(msg) = ui.try_recv() {
+            if let SpeakUiUpdate::ChatboxSent(text) = msg {
+                sent.push(text);
+            }
+        }
+        assert_eq!(sent, ["first", "after"]);
+        drop(mgr);
+        sender.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mic_disconnect_survives_speech_end_and_late_stt_finish() {
+    for delivered_error in [true, false] {
+        let (mut mgr, mut ui, _) = manager();
+        mgr.handle_audio_event(AudioEvent::SpeechStart);
+        let id = mgr.active_stt.as_ref().unwrap().session_id;
+        while ui.try_recv().is_ok() {}
+        if delivered_error {
+            mgr.handle_audio_event(AudioEvent::DeviceError("unplugged".into()));
+            mgr.handle_audio_event(AudioEvent::SpeechEnd);
+        }
+        mgr.handle_mic_disconnect();
+        mgr.handle_stt_event(0, id, SttProviderEvent::Finished);
+        assert!(!mgr.speech_open && mgr.active_stt.is_none());
+        assert!(mgr.reconnect_deadline.is_none());
+        let mut saw_error = false;
+        while let Ok(msg) = ui.try_recv() {
+            if let SpeakUiUpdate::Status {
+                text,
+                level,
+                vad_active,
+                ..
+            } = msg
+            {
+                assert_eq!(text, "麦克风异常");
+                assert_eq!(level, 3);
+                assert!(!vad_active);
+                saw_error = true;
+            }
+        }
+        assert!(saw_error);
+    }
+}
+
+#[tokio::test]
+async fn early_finish_in_bypass_retries_but_normal_finish_does_not() {
+    let (mut mgr, _, _) = manager();
+    mgr.audio_cfg.local_vad_enabled = false;
+    mgr.handle_audio_event(AudioEvent::SpeechStart);
+    let first = mgr.active_stt.as_ref().unwrap().session_id;
+    mgr.handle_stt_event(0, first, SttProviderEvent::Finished);
+    assert!(mgr.speech_open && mgr.active_stt.is_none());
+    assert_eq!(mgr.reconnect_attempts, 1);
+    mgr.handle_audio_event(AudioEvent::PcmFrame(vec![0; 256]));
+    assert!(mgr.active_stt.is_none());
+    assert!(mgr.reconnect_deadline.take().is_some());
+    mgr.spawn_stt_session();
+    let second = mgr.active_stt.as_ref().unwrap().session_id;
+    mgr.handle_stt_event(0, first, SttProviderEvent::Finished);
+    assert_eq!(mgr.active_stt.as_ref().unwrap().session_id, second);
+    mgr.handle_audio_event(AudioEvent::SpeechEnd);
+    mgr.handle_stt_event(0, second, SttProviderEvent::Finished);
+    assert!(mgr.reconnect_deadline.is_none());
+}
+
+#[tokio::test]
+async fn bypass_recovers_retry_budget_only_after_real_progress() {
+    let (mut mgr, _, _) = manager();
+    mgr.audio_cfg.local_vad_enabled = false;
+    mgr.handle_audio_event(AudioEvent::SpeechStart);
+    for iteration in 0..6 {
+        let id = mgr.active_stt.as_ref().unwrap().session_id;
+        mgr.handle_stt_event(0, id, SttProviderEvent::Connected);
+        if iteration > 0 {
+            assert_eq!(mgr.reconnect_attempts, 1);
+        }
+        mgr.handle_stt_event(
+            0,
+            id,
+            SttProviderEvent::Transcript(vrc_speech::SttEvent {
+                sentence_id: "1".into(),
+                text: "已恢复".into(),
+                is_final: true,
+            }),
+        );
+        mgr.handle_stt_event(
+            0,
+            id,
+            SttProviderEvent::Error(vrc_speech::SpeechError::Connection("offline".into())),
+        );
+        assert!(mgr.reconnect_deadline.take().is_some());
+        mgr.spawn_stt_session();
+    }
+}
+
+#[tokio::test]
+async fn bypass_silence_only_resets_backoff_after_a_stable_connection() {
+    for (seconds, should_retry) in [(1, false), (31, true)] {
+        let (mut mgr, _, _) = manager();
+        mgr.audio_cfg.local_vad_enabled = false;
+        mgr.handle_audio_event(AudioEvent::SpeechStart);
+        mgr.reconnect_attempts = MAX_RECONNECT_ATTEMPTS;
+        let session = mgr.active_stt.as_mut().unwrap();
+        let id = session.session_id;
+        session.connected_since = Some(Instant::now() - Duration::from_secs(seconds));
+        mgr.handle_stt_event(0, id, SttProviderEvent::Finished);
+        assert_eq!(mgr.reconnect_deadline.is_some(), should_retry);
+    }
+}
+
+#[tokio::test]
+async fn pcm_and_handshakes_cannot_bypass_four_retries() {
+    let (mut mgr, _, _) = manager();
+    mgr.handle_audio_event(AudioEvent::SpeechStart);
+    for attempt in 0..=4 {
+        let id = mgr.active_stt.as_ref().unwrap().session_id;
+        mgr.handle_stt_event(0, id, SttProviderEvent::Connected);
+        let now = Instant::now();
+        mgr.handle_stt_event(
+            0,
+            id,
+            SttProviderEvent::Error(vrc_speech::SpeechError::Connection("offline".into())),
+        );
+        mgr.handle_audio_event(AudioEvent::PcmFrame(vec![0; 256]));
+        assert!(mgr.active_stt.is_none());
+        if attempt < 4 {
+            let deadline = mgr.reconnect_deadline.take().unwrap();
+            assert!(deadline >= now + Duration::from_secs(1 << attempt));
+            mgr.spawn_stt_session(); // Simulate firing of the reconnect timer.
+        }
+    }
+    assert!(mgr.reconnect_deadline.is_none());
+    mgr.handle_audio_event(AudioEvent::SpeechEnd);
+    mgr.handle_audio_event(AudioEvent::SpeechStart);
+    assert!(mgr.active_stt.is_some());
+    assert_eq!(mgr.reconnect_attempts, 0);
+}
+
+#[test]
+fn speak_emits_in_memory_totals_when_usage_cannot_be_read() {
+    let (mut mgr, mut ui, _) = manager();
+    // A directory is not a readable usage file. No disk writes should be attempted.
+    mgr.usage_store = Some(SharedUsageStore::open(std::env::temp_dir()));
+    mgr.record_token_usage_for_model(
+        SttTokenUsage {
+            input_tokens: 3,
+            output_tokens: 1,
+        },
+        "mock",
+    );
+    let SpeakUiUpdate::UsageUpdated(snap) = ui.try_recv().unwrap() else {
+        panic!("missing usage update");
+    };
+    assert_eq!(snap.session_tokens, 4);
+    assert!(snap.unsaved);
+}
+
+#[test]
+fn usage_throttle_never_hides_failure_or_recovery() {
+    let (mut mgr, mut ui, _) = manager();
+    for (revision, unsaved) in [(1, false), (2, true), (3, false)] {
+        mgr.emit_usage(
+            UsageSnapshot {
+                revision,
+                unsaved,
+                ..Default::default()
+            },
+            false,
+        );
+        let SpeakUiUpdate::UsageUpdated(snap) = ui.try_recv().unwrap() else {
+            panic!("missing state change");
+        };
+        assert_eq!((snap.revision, snap.unsaved), (revision, unsaved));
+    }
+}
+
+#[test]
+fn desktop_confirmation_uses_editor_snapshot_and_restores_only_failed_text() {
+    let (mut mgr, mut ui, mut osc) = manager();
+    mgr.auto_send = false;
+    mgr.handle_set_manual_edit_mode(true, DesktopEditTranslateMode::AutoDebounce);
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    mgr.manual_cached_orig = "旧草稿".into();
+    mgr.manual_cached_translations = vec![("en", "old".into())];
+    mgr.manual_draft_text = "旧草稿".into();
+    mgr.handle_send_manual_draft("最后一次编辑".into());
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert!(drain_sent(&mut osc, &mut history).is_empty());
+    let mut retry = None;
+    while let Ok(msg) = ui.try_recv() {
+        if let SpeakUiUpdate::RetryManualDraft { text, .. } = msg {
+            retry = Some(text);
+        }
+    }
+    assert_eq!(retry.as_deref(), Some("最后一次编辑"));
+    mgr.handle_set_translate_targets(SpeakTranslateTargets::default());
+    mgr.handle_send_manual_draft(retry.unwrap());
+    assert_eq!(drain_sent(&mut osc, &mut history), ["最后一次编辑"]);
+}
+
+#[test]
+fn editing_cancels_preview_but_preserves_confirmed_translation() {
+    let (mut mgr, _, mut osc) = manager();
+    mgr.auto_send = false;
+    mgr.handle_set_manual_edit_mode(true, DesktopEditTranslateMode::AutoDebounce);
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    let (confirmed, confirmed_rx) = watch::channel(false);
+    let (preview, preview_rx) = watch::channel(false);
+    mgr.outbox.reserve(1, true, confirmed);
+    mgr.translate_cancels.push((2, preview));
+    mgr.manual_latest_translate_job_id = Some(2);
+    mgr.handle_sync_manual_draft("新内容".into(), false, true);
+    assert!(*preview_rx.borrow());
+    assert!(!*confirmed_rx.borrow());
+    for (job_id, confirmed) in [(2, false), (1, true)] {
+        mgr.handle_translate_outcome(SpeakTranslateOutcome {
+            generation: mgr.generation,
+            job_id,
+            group: vec![ChatboxUtterance::new("旧内容", &[("en", "old".into())])],
+            usage: vec![],
+            confirmed,
+        });
+    }
+    assert!(mgr.manual_cached_translations.is_empty());
+    assert_eq!(mgr.manual_draft_text, "新内容");
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert_eq!(drain_sent(&mut osc, &mut history), ["old"]);
+}
+
+#[test]
+fn failed_batch_preserves_completed_lines_for_retry() {
+    let (mut mgr, _, mut osc) = manager();
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    mgr.outbox.reserve(1, true, watch::channel(false).0);
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id: 1,
+        group: vec![
+            ChatboxUtterance::new("第一句", &[("en", "first".into())]),
+            ChatboxUtterance::new("第二句", &[]),
+        ],
+        usage: vec![],
+        confirmed: true,
+    });
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert!(drain_sent(&mut osc, &mut history).is_empty());
+    assert_eq!(mgr.preview_utterances[0].translations[0].1, "first");
+    mgr.preview_utterances[1]
+        .translations
+        .push(("en", "second".into()));
+    mgr.handle_send_text("first\nsecond\n第一句\n第二句".into());
+    assert_eq!(drain_sent(&mut osc, &mut history), ["first\nsecond"]);
+}
+
+#[tokio::test]
+async fn late_usage_is_billed_to_session_start_model() {
+    let (mut mgr, _, _) = manager();
+    let path = std::env::temp_dir().join(format!("speak-late-usage-{}.json", std::process::id()));
+    let store = SharedUsageStore::open(path.clone());
+    mgr.usage_store = Some(store.clone());
+    mgr.speak_cfg.model = "old-model".into();
+    mgr.spawn_stt_session();
+    mgr.handle_update_provider_config(SpeakProviderConfig::default());
+    let event = mgr.stt_event_rx.recv().await.unwrap();
+    mgr.handle_session_event(event);
+    let snapshot = store.snapshot();
+    let _ = std::fs::remove_file(path);
+    assert_eq!(snapshot.session_by_model["old-model"].total_tokens(), 42);
+}
+
+#[test]
+fn translation_failed_clears_on_config_reload_empty_draft_and_policy_change() {
+    // 1. Hot-reloading provider config (e.g. updating API key/model) should clear the sticky error.
+    let (mut mgr, mut ui, _) = manager();
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    confirm(&mut mgr, "原文");
+    assert!(mgr.translation_failed);
+    while ui.try_recv().is_ok() {}
+
+    mgr.handle_update_provider_config(SpeakProviderConfig {
+        api_key: "sk-new".into(),
+        translate_en: true,
+        send_translation_only: true,
+        ..Default::default()
+    });
+    assert!(
+        !mgr.translation_failed,
+        "provider config reload must clear translation_failed"
+    );
+
+    // 2. Deleting the entire desktop manual draft should clear translation_failed.
+    let (mut mgr, _, _) = manager();
+    mgr.auto_send = false;
+    mgr.manual_edit_mode = true;
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    mgr.translation_failed = true;
+    mgr.handle_sync_manual_draft(String::new(), false, false);
+    assert!(
+        !mgr.translation_failed,
+        "emptying the manual draft must clear translation_failed"
+    );
+
+    // 3. Disabling all target languages should clear translation_failed.
+    let (mut mgr, _, _) = manager();
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    mgr.translation_failed = true;
+    mgr.handle_set_translate_targets(SpeakTranslateTargets::default());
+    assert!(
+        !mgr.translation_failed,
+        "disabling all target languages must clear translation_failed"
+    );
+}
+
+#[tokio::test]
+async fn confirm_group_translates_untranslated_tail_sentence_when_earlier_sentence_cached() {
+    let (mut mgr, _, _) = manager();
+    mgr.auto_send = false;
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = false;
+    mgr.update_translation_policy();
+    mgr.translator = Some(
+        DashScopeTextTranslator::new("http://127.0.0.1:0", "test".into(), "mock", "en").unwrap(),
+    );
+    mgr.preview_utterances.push(PreviewUtterance {
+        id: 1,
+        orig: "第一句".into(),
+        translations: vec![("en", "first".into())],
+    });
+    mgr.preview_utterances.push(PreviewUtterance {
+        id: 2,
+        orig: "第二句".into(),
+        translations: vec![],
+    });
+
+    mgr.handle_send_text("第一句\n第二句".into());
+    assert!(
+        mgr.outbox.translating(),
+        "confirm_group skipped translating the second sentence because the first already had a translation"
+    );
+}
+
+#[tokio::test]
+async fn confirm_group_translates_newly_enabled_target_language_before_sending() {
+    let (mut mgr, _, _) = manager();
+    mgr.auto_send = false;
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.translate_ja = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    mgr.translator = Some(
+        DashScopeTextTranslator::new("http://127.0.0.1:0", "test".into(), "mock", "en").unwrap(),
+    );
+    mgr.preview_utterances.push(PreviewUtterance {
+        id: 1,
+        orig: "你好".into(),
+        translations: vec![("en", "hello".into())],
+    });
+
+    mgr.handle_send_text("你好".into());
+    assert!(
+        mgr.outbox.translating(),
+        "confirm_group must translate newly enabled missing language (ja) before sending"
+    );
+}
+
+/// Bug #8 (a): Switching from manual mode to `auto_send = true` after hitting the
+/// character cap must clear `limit_reached` so subsequent speech is recognized.
+#[tokio::test]
+async fn switching_to_auto_send_clears_manual_limit_reached_and_resumes_speech() {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    let (osc_tx, _osc_rx) = mpsc::unbounded_channel();
+    let (audio_tx, audio_rx) = mpsc::channel(8);
+
+    let mut mgr = SpeakSessionManager::new(
+        AudioConfig::default(),
+        SpeakProviderConfig::default(),
+        144,
+        false,
+        Arc::new(TestProvider),
+        None,
+        cmd_rx,
+        ui_tx,
+        osc_tx,
+    );
+    mgr.listening = true;
+    mgr.manual_edit_mode = true;
+    mgr.translator = None;
+    mgr.audio_rx = Some(audio_rx);
+
+    let task = tokio::spawn(mgr.run());
+
+    cmd_tx.send(SpeakCommand::SetManualLimitReached(true)).unwrap();
+    cmd_tx.send(SpeakCommand::SetAutoSend(true)).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Drain prior UI updates ("字数已满" etc.) before sending a fresh SpeechStart.
+    while ui_rx.try_recv().is_ok() {}
+
+    audio_tx.send((0, AudioEvent::SpeechStart)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    cmd_tx.send(SpeakCommand::Shutdown).unwrap();
+    task.await.unwrap();
+
+    let mut resumed = false;
+    while let Ok(ev) = ui_rx.try_recv() {
+        if let SpeakUiUpdate::Status { text, vad_active, .. } = ev {
+            if vad_active || text == "连接中" || text == "识别中" {
+                resumed = true;
+            }
+        }
+    }
+    assert!(
+        resumed,
+        "SetAutoSend(true) must clear limit_reached so new SpeechStart resumes recognition"
+    );
+}
+
+/// Bug #8 (b): Enabling `send_translation_only` after hitting the source character cap
+/// must immediately clear `limit_reached` and allow new speech without requiring an edit.
+#[tokio::test]
+async fn enabling_send_translation_only_clears_limit_reached_immediately() {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    let (osc_tx, _osc_rx) = mpsc::unbounded_channel();
+    let (audio_tx, audio_rx) = mpsc::channel(8);
+
+    let speak_cfg = SpeakProviderConfig {
+        translate_en: true,
+        send_translation_only: false,
+        ..Default::default()
+    };
+    let mut mgr = SpeakSessionManager::new(
+        AudioConfig::default(),
+        speak_cfg,
+        144,
+        false,
+        Arc::new(TestProvider),
+        None,
+        cmd_rx,
+        ui_tx,
+        osc_tx,
+    );
+    mgr.listening = true;
+    mgr.manual_edit_mode = true;
+    mgr.translator = None;
+    mgr.audio_rx = Some(audio_rx);
+
+    let task = tokio::spawn(mgr.run());
+
+    cmd_tx.send(SpeakCommand::SetManualLimitReached(true)).unwrap();
+    cmd_tx.send(SpeakCommand::SetSendTranslationOnly(true)).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    while ui_rx.try_recv().is_ok() {}
+
+    audio_tx.send((0, AudioEvent::SpeechStart)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    cmd_tx.send(SpeakCommand::Shutdown).unwrap();
+    task.await.unwrap();
+
+    let mut resumed = false;
+    while let Ok(ev) = ui_rx.try_recv() {
+        if let SpeakUiUpdate::Status { text, vad_active, .. } = ev {
+            if vad_active || text == "连接中" || text == "识别中" {
+                resumed = true;
+            }
+        }
+    }
+    assert!(
+        resumed,
+        "SetSendTranslationOnly(true) must clear limit_reached so new SpeechStart resumes recognition"
+    );
+}
+
+/// Bug #8 (c): In hands-free `auto_send` mode, a long non-final partial reaching `max_chars`
+/// must not leave recognition permanently latched at `limit_reached` without sending.
+#[test]
+fn auto_send_long_partial_reaching_cap_does_not_permanently_lock_recognition() {
+    let (mut mgr, _, mut osc) = manager();
+    mgr.auto_send = true;
+    mgr.max_chars = 20;
+
+    let long_partial = "这是一段超过二十个字符上限的连续自动发送语音识别中间结果测试文本";
+    mgr.handle_stt_event(
+        mgr.generation,
+        1,
+        SttProviderEvent::Transcript(vrc_speech::SttEvent {
+            sentence_id: "s1".into(),
+            text: long_partial.into(),
+            is_final: false,
+        }),
+    );
+
+    let mut history = ChatboxHistoryMerger::new(20, CHATBOX_PREV_RETENTION);
+    let sent = drain_sent(&mut osc, &mut history);
+    assert!(
+        !mgr.limit_reached,
+        "auto_send mode must not stay permanently locked on limit_reached after a capped partial"
+    );
+    assert!(
+        !sent.is_empty(),
+        "auto_send mode should flush the capped utterance instead of stalling unsent"
+    );
+}
+
+#[tokio::test]
+async fn active_stt_error_clears_residual_partial_and_bypass_fatal_stops_typing() {
+    let (mut mgr, _ui_rx, mut osc) = manager();
+    mgr.audio_cfg.local_vad_enabled = false;
+    mgr.handle_audio_event(AudioEvent::SpeechStart);
+    let sid = mgr.active_stt.as_ref().unwrap().session_id;
+    mgr.handle_stt_event(
+        mgr.generation,
+        sid,
+        SttProviderEvent::Transcript(vrc_speech::SttEvent {
+            sentence_id: "1".into(),
+            text: "半截识别词".into(),
+            is_final: false,
+        }),
+    );
+    assert!(mgr.transcript.full_text().contains("半截识别词"));
+
+    // Fatal error in bypass mode must clear the stranded partial AND turn off /chatbox/typing.
+    mgr.handle_stt_event(
+        mgr.generation,
+        sid,
+        SttProviderEvent::Error(vrc_speech::SpeechError::AuthFailed {
+            code: "401".into(),
+            message: "bad key".into(),
+        }),
+    );
+    assert!(
+        mgr.transcript.full_text().is_empty(),
+        "failed active STT session must not leave stranded partial in preview"
+    );
+    assert!(!mgr.speech_open);
+    let mut saw_typing_false = false;
+    while let Ok(msg) = osc.try_recv() {
+        if matches!(msg, OscTaskMsg::Typing(false)) {
+            saw_typing_false = true;
+        }
+    }
+    assert!(
+        saw_typing_false,
+        "fatal STT error in bypass mode must emit Typing(false) to clear VRChat indicator"
+    );
+}
+
+#[test]
+fn hot_swapping_translate_model_invalidates_stale_cached_translations() {
+    let (mut mgr, _, _) = manager();
+    mgr.manual_edit_mode = true;
+    mgr.translate_targets = SpeakTranslateTargets {
+        en: true,
+        ja: false,
+        ko: false,
+    };
+    mgr.manual_draft_text = "你好".into();
+    mgr.manual_cached_orig = "你好".into();
+    mgr.manual_cached_translations = vec![("en", "Old model hello".into())];
+    mgr.preview_utterances.push(PreviewUtterance {
+        id: 1,
+        orig: "你好".into(),
+        translations: vec![("en", "Old model hello".into())],
+    });
+
+    let mut new_cfg = mgr.speak_cfg.clone();
+    new_cfg.translate_model = "qwen-mt-plus".into();
+    mgr.handle_update_provider_config(new_cfg);
+
+    assert!(mgr.manual_cached_translations.is_empty());
+    assert!(mgr.manual_translation_dirty);
+    assert!(mgr.preview_utterances[0].translations.is_empty());
+}
+
+#[test]
+fn multiline_multilang_chatbox_truncation_preserves_language_labels() {
+    let mut merger = ChatboxHistoryMerger::new(30, CHATBOX_PREV_RETENTION);
+    let now = Instant::now();
+    // EN translation itself has an internal newline, followed by JA translation, exceeding 30 chars total.
+    let first = merger
+        .compose_with_translations_at(
+            "原文很长会被丢弃",
+            &[
+                ("en", "Line one\nLine two".to_string()),
+                ("ja", "これは日本語の長い翻訳文です".to_string()),
+            ],
+            now,
+        )
+        .unwrap();
+    assert!(first.chars().count() <= 30);
+    // Next sentence in JA must merge under JA, not get misaligned with EN's second line.
+    let second = merger
+        .compose_with_translations_at("第二句", &[("ja", "次".to_string())], now)
+        .unwrap();
+    assert!(
+        second.contains("Line one\nLine two") || second.contains("次"),
+        "expected coherent merged text, got: {second:?}"
+    );
+    // Verify the first rendered output preserved both EN lines intact and started JA cleanly.
+    assert!(
+        first.starts_with("Line one\nLine two\nこれは"),
+        "expected EN multiline + JA prefix, got: {first:?}"
+    );
+}
+
+#[tokio::test]
+async fn rapidly_enabling_multiple_languages_keeps_distinct_job_cancel_handles() {
+    let (mut mgr, _, _) = manager();
+    mgr.auto_send = false;
+    mgr.manual_edit_mode = false;
+    mgr.speak_cfg.api_key = "test-key".into();
+    mgr.translator = DashScopeTextTranslator::from_speak_config(&mgr.speak_cfg).ok();
+    mgr.preview_utterances.push(PreviewUtterance {
+        id: 10,
+        orig: "你好世界".into(),
+        translations: Vec::new(),
+    });
+
+    // Rapidly enable EN, then JA on the same preview utterance before EN completes.
+    mgr.handle_set_translate_targets(SpeakTranslateTargets {
+        en: true,
+        ja: false,
+        ko: false,
+    });
+    mgr.handle_set_translate_targets(SpeakTranslateTargets {
+        en: true,
+        ja: true,
+        ko: false,
+    });
+
+    assert_eq!(mgr.translate_cancels.len(), 2);
+    let first_job = mgr.translate_cancels[0].0;
+    let second_job = mgr.translate_cancels[1].0;
+    assert_ne!(
+        first_job, second_job,
+        "each spawned translation task must have a unique job_id"
+    );
+
+    // Completing the first job must NOT delete the second in-flight job's cancel handle.
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id: first_job,
+        group: vec![ChatboxUtterance::new(
+            "你好世界",
+            &[("en", "Hello world".into())],
+        )],
+        usage: Vec::new(),
+        confirmed: false,
+    });
+
+    assert_eq!(
+        mgr.translate_cancels.len(),
+        1,
+        "second in-flight language job's cancel handle must remain tracked"
+    );
+    assert_eq!(mgr.translate_cancels[0].0, second_job);
+    assert_eq!(
+        mgr.preview_utterances[0].translations,
+        vec![("en", "Hello world".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn osc_sender_processes_typing_immediately_during_chatbox_cooldown() {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let osc_cfg = vrc_core::OscConfig {
+        host: "127.0.0.1".into(),
+        port,
+        max_chars_per_message: 144,
+        min_send_interval_ms: 1500,
+        ..vrc_core::OscConfig::default()
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    let handle = tokio::spawn(super::osc_sender::run_osc_sender(osc_cfg, rx, ui_tx));
+
+    let (_c1, rx1) = watch::channel(false);
+    let (_c2, rx2) = watch::channel(false);
+    tx.send(OscTaskMsg::SendText(super::osc_sender::QueuedText::for_test(
+        ChatboxUtterance::new("First", &[]),
+        rx1,
+    )))
+    .unwrap();
+    // Wait until First is sent (starts 1500ms cooldown).
+    let ev = tokio::time::timeout(Duration::from_secs(1), ui_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, SpeakUiUpdate::ChatboxSent(_)));
+    let _ = tokio::time::timeout(Duration::from_millis(200), ui_rx.recv()).await; // Typing(false)
+
+    // Queue a second SendText (blocked by 1500ms cooldown) AND immediately send Typing(true).
+    tx.send(OscTaskMsg::SendText(super::osc_sender::QueuedText::for_test(
+        ChatboxUtterance::new("Second", &[]),
+        rx2,
+    )))
+    .unwrap();
+    tx.send(OscTaskMsg::Typing(true)).unwrap();
+
+    // Typing(true) MUST be processed promptly (< 300ms), NOT blocked behind the 1500ms cooldown.
+    let typing_ev = tokio::time::timeout(Duration::from_millis(300), ui_rx.recv())
+        .await
+        .expect("Typing(true) must not be blocked by chatbox send cooldown")
+        .unwrap();
+    assert!(matches!(typing_ev, SpeakUiUpdate::ChatboxTyping(true)));
+
+    drop(tx);
+    handle.abort();
+}

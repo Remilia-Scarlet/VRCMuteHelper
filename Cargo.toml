@@ -1,6 +1,7 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
+    "crates/vrc-platform",
     "crates/vrc-core",
     "crates/vrc-openvr",
     "crates/vrc-render",
@@ -11,8 +12,13 @@ members = [
 
 [workspace.package]
 version = "1.0.2"
-edition = "2021"
+edition = "2024"
+rust-version = "1.85"
 license-file = "LICENSE"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.dependencies]
 # Async & concurrency
@@ -33,7 +39,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Networking & OSC
 rosc = "0.10"
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls", "socks"] }
 base64 = "0.22"
 futures-util = "0.3"
 async-trait = "0.1"
@@ -55,6 +61,7 @@ slint = { version = "1.9", default-features = false, features = ["compat-1-2", "
 slint-build = "1.9"
 
 # Internal workspace crates
+vrc-platform = { path = "crates/vrc-platform" }
 vrc-core = { path = "crates/vrc-core" }
 vrc-openvr = { path = "crates/vrc-openvr" }
 vrc-render = { path = "crates/vrc-render" }

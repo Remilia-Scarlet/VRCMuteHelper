@@ -511,4 +511,73 @@ mod tests {
             .expect("VR symbol layer must redraw");
         assert!(sym_frame.iter().any(|&b| b != 0));
     }
+
+    /// Bug #13: At the minimum allowed VR Speak HUD width (440px), the right-aligned
+    /// "仅发送译文到VRC" toggle must fit inside the panel's right inner margin (`width - 16px`)
+    /// rather than overflowing and getting clipped off the right edge.
+    #[test]
+    fn narrow_speak_hud_keeps_send_translation_only_toggle_unclipped() {
+        use std::cell::Cell;
+        let _ = VrcSlintPlatform::install();
+
+        // Measure the horizontal clickable span [min_x, max_x] of "仅发送译文到VRC" at a given width.
+        let measure_toggle_span = |width: u32, height: u32| -> Option<(f32, f32)> {
+            let mut speak = SpeakHudHost::new(width, height).expect("create SpeakHudHost");
+            let _ = speak.surface.render_if_needed();
+            let hits = Rc::new(Cell::new(0u32));
+            {
+                let h = Rc::clone(&hits);
+                speak.ui.on_toggle_send_translation_only(move || h.set(h.get() + 1));
+            }
+            let mut found_y = None;
+            let mut y = 180.0_f32;
+            while y <= 290.0 && found_y.is_none() {
+                let mut x = 16.0_f32;
+                while x <= (width as f32) - 4.0 {
+                    let before = hits.get();
+                    speak.surface.inject_pointer_moved(x, y);
+                    speak.surface.inject_pointer_pressed(x, y);
+                    speak.surface.inject_pointer_released(x, y);
+                    if hits.get() > before {
+                        found_y = Some(y);
+                        break;
+                    }
+                    x += 12.0;
+                }
+                y += 10.0;
+            }
+            let row_y = found_y?;
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut x = 0.0_f32;
+            while x <= (width as f32) - 1.0 {
+                let before = hits.get();
+                speak.surface.inject_pointer_moved(x, row_y);
+                speak.surface.inject_pointer_pressed(x, row_y);
+                speak.surface.inject_pointer_released(x, row_y);
+                if hits.get() > before {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+                x += 2.0;
+            }
+            Some((min_x, max_x))
+        };
+
+        let (wide_min, wide_max) = measure_toggle_span(840, 350)
+            .expect("sanity check failed: toggle should be clickable at default 840x350 width");
+        let full_width = wide_max - wide_min;
+        assert!(
+            wide_max <= 840.0 - 14.0,
+            "at 840px width toggle should sit inside right padding, got [{wide_min}..{wide_max}]"
+        );
+
+        let (narrow_min, narrow_max) = measure_toggle_span(440, 350)
+            .expect("\"仅发送译文到VRC\" toggle was completely clipped out at 440px width");
+        let narrow_width = narrow_max - narrow_min;
+        assert!(
+            narrow_max <= 440.0 - 14.0 && narrow_width >= full_width * 0.85,
+            "\"仅发送译文到VRC\" toggle overflowed/clipped at 440px width: span=[{narrow_min}..{narrow_max}] (visible_w={narrow_width:.1}px vs full_w={full_width:.1}px)"
+        );
+    }
 }

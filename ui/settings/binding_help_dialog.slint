@@ -1,0 +1,146 @@
+import { Theme } from "../theme.slint";
+import { ActionButton, ScrollbarTrack, ModalOverlay } from "../components/settings_controls.slint";
+
+export component BindingHelpDialog inherits ModalOverlay {
+    callback open-steamvr-bindings;
+
+    Rectangle {
+        width: Math.min(parent.width - 56px, 640px);
+        height: Math.min(parent.height - 56px, 520px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        background: #141b29;
+        border-width: 1.5px;
+        border-color: Theme.border-active;
+        clip: true;
+
+        TouchArea {}
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "SteamVR 按键绑定说明";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    width: 64px;
+                    height: 30px;
+                    label: "关闭";
+                    clicked => { root.close-requested(); }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 10px;
+                background: #0d1320;
+                border-width: 1px;
+                border-color: Theme.border-color;
+                clip: true;
+
+                bind-help-flick := Flickable {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width - 12px;
+                    height: parent.height;
+                    content-width: self.width;
+                    content-height: bind-help-col.preferred-height;
+
+                    bind-help-col := VerticalLayout {
+                        width: bind-help-flick.width;
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "为什么要绑定按键？";
+                            color: Theme.accent-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "语音转文字（Speak）和翻译（Translate）窗口都是打开即开始识别、关闭即停止。你可以把它们绑定到平时很少用到的按键上（例如下压摇杆键），想说话时按一下就能在眼前唤出，说完再按一下收起停止识别。翻译窗口同理。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "如何绑定按键？（以下以绑定到摇杆键单双击为例）";
+                            color: Theme.accent-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "第 1 步：确保 SteamVR 已启动且手柄已开机连接，点击下方「打开SteamVR绑定页面」。\n\n第 2 步：在弹出的 SteamVR 控制器绑定页面中，确认当前应用为 VRCMuteHelper，选择「自定义」并点击「编辑此绑定」。\n\n第 3 步：在左手或右手面板中找到「摇杆（Thumbstick）」一栏，点击右侧的「+」号，选择「用作按钮（作为按钮使用）」。\n\n第 4 步：在新增的摇杆按钮项中分别绑定单双击：\n  • 点击「点击（单击）」右侧 → 选择「开关 Speak 窗口」\n  • 点击「双击」右侧 → 选择「开关 Translate 窗口」\n（也可以把两个窗口分别绑到左右手摇杆，或改用「长按」防止误触。）\n\n第 5 步：点击「保存个人绑定」后关闭绑定页面，本控制台会在 2 秒内自动刷新显示你的新按键。\n\n注：「HUD 交互（点击 / 拖拽 / 缩放）」（默认扳机，点按钮为点击、拉边缘为缩放、按空白处为拖动）与「HUD 页面滚动」（默认摇杆）已预设好，一般无需修改。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "小贴士";
+                            color: Theme.status-ok;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "• 在 VR 中关闭窗口后，如果还没绑定快捷键重新呼出，可以按住窗口上的交互按钮或重启软件，也可以随时回到这里完成按键绑定。";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                bind-help-sb := ScrollbarTrack {
+                    x: parent.width - 14px;
+                    y: 4px;
+                    height: parent.height - 8px;
+                    content-height: bind-help-flick.content-height;
+                    view-height: bind-help-flick.height;
+                    viewport-y <=> bind-help-flick.content-y;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+
+                ActionButton {
+                    width: 170px;
+                    height: 36px;
+                    label: "打开SteamVR绑定页面";
+                    base-color: #1c324a;
+                    hover-color: #254466;
+                    label-color: #7dd3fc;
+                    clicked => {
+                        root.close-requested();
+                        root.open-steamvr-bindings();
+                    }
+                }
+
+                ActionButton {
+                    width: 96px;
+                    height: 36px;
+                    label: "我知道了";
+                    base-color: Theme.accent-primary;
+                    hover-color: Theme.accent-primary-hover;
+                    label-color: #09101a;
+                    clicked => { root.close-requested(); }
+                }
+            }
+        }
+    }
+}

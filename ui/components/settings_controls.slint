@@ -1,0 +1,306 @@
+import { Theme } from "../theme.slint";
+
+export component TabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked;
+
+    height: 36px;
+    border-radius: 8px;
+    background: root.active ? Theme.accent-primary : (touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+    border-width: 1px;
+    border-color: root.active ? Theme.border-active : Theme.border-color;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        color: root.active ? #09101a : Theme.text-primary;
+        font-size: 15px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <color> base-color: Theme.accent-neutral;
+    in property <color> hover-color: Theme.accent-neutral-hover;
+    in property <color> label-color: Theme.text-primary;
+    callback clicked;
+
+    height: 36px;
+    border-radius: 8px;
+    background: touch.has-hover ? root.hover-color : root.base-color;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.border-active : Theme.border-color;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        color: root.label-color;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component EditTranslateTiming inherits VerticalLayout {
+    in property <int> mode;
+    in property <bool> vr: false;
+    callback mode-changed(int);
+
+    spacing: 6px;
+
+    Text {
+        text: root.vr
+            ? "Speak 手动编辑时的翻译时机（未勾选自动发送时生效，与桌面模式共用）"
+            : "Speak 手动编辑时的翻译时机（未勾选自动发送时生效）";
+        color: Theme.text-primary;
+        font-size: 14px;
+        font-weight: 600;
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+
+        ActionButton {
+            horizontal-stretch: 1;
+            label: "停手自动重译（实时预览）";
+            base-color: root.mode == 0 ? Theme.accent-primary : Theme.accent-neutral;
+            hover-color: root.mode == 0 ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+            label-color: root.mode == 0 ? #09101a : Theme.text-primary;
+            clicked => { root.mode-changed(0); }
+        }
+
+        ActionButton {
+            horizontal-stretch: 1;
+            label: "仅在发送时翻译（省 Token）";
+            base-color: root.mode == 1 ? Theme.accent-primary : Theme.accent-neutral;
+            hover-color: root.mode == 1 ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+            label-color: root.mode == 1 ? #09101a : Theme.text-primary;
+            clicked => { root.mode-changed(1); }
+        }
+    }
+
+    Text {
+        text: root.mode == 0
+            ? (root.vr
+                ? "停手约 0.6 秒后自动重译草稿并实时更新上方译文预览；发送时直接发出最新译文。"
+                : "停手约 0.6 秒后自动重译草稿并实时更新上方译文预览；按 Enter 发送时直接发出最新译文。")
+            : (root.vr
+                ? "编辑与语音插入期间不额外调用翻译接口，点击发送时按最新原文一次性翻译并发送。"
+                : "编辑与语音插入期间不额外调用翻译接口，按 Enter 或点击发送时按最新原文一次性翻译并发送。");
+        color: Theme.text-muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}
+
+export component DarkTextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> secret: false;
+    callback edited(string);
+
+    height: 34px;
+    border-radius: 7px;
+    background: #0d1320;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.border-active : Theme.border-color;
+    clip: true;
+
+    TouchArea {
+        clicked => { input.focus(); }
+    }
+
+    if root.text == "" && !input.has-focus : Text {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.text-muted;
+        font-size: 14px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        color: Theme.text-primary;
+        font-size: 14px;
+        vertical-alignment: center;
+        single-line: true;
+        input-type: root.secret ? InputType.password : InputType.text;
+        selection-background-color: #38bdf866;
+        selection-foreground-color: Theme.text-primary;
+        edited => { root.edited(self.text); }
+    }
+}
+
+export component PoseSliderRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value-text;
+    in property <float> value: 0.0;
+    in property <float> minimum: 0.0;
+    in property <float> maximum: 1.0;
+    in property <float> step: 0.02;
+    callback value-changed(float);
+
+    height: 36px;
+
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        spacing: 10px;
+
+        Text {
+            width: 124px;
+            text: root.label;
+            color: Theme.text-secondary;
+            font-size: 14px;
+            vertical-alignment: center;
+        }
+
+        ActionButton {
+            width: 30px;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            label: "-";
+            clicked => {
+                root.value-changed(Math.max(root.minimum, Math.min(root.maximum, root.value - root.step)));
+            }
+        }
+
+        // Interactive draggable slider track
+        track := Rectangle {
+            horizontal-stretch: 1;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+
+            Rectangle {
+                x: 0px;
+                y: (parent.height - 6px) / 2;
+                width: parent.width;
+                height: 6px;
+                border-radius: 3px;
+                background: #253044;
+            }
+
+            Rectangle {
+                x: 0px;
+                y: (parent.height - 6px) / 2;
+                width: parent.width * Math.max(0.0, Math.min(1.0, (root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum)));
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.accent-primary;
+            }
+
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                x: Math.max(0px, Math.min(parent.width - self.width,
+                    (parent.width - self.width) * Math.max(0.0, Math.min(1.0, (root.value - root.minimum) / Math.max(0.0001, root.maximum - root.minimum)))));
+                y: (parent.height - self.height) / 2;
+                background: #f2f5fa;
+                border-width: 2px;
+                border-color: Theme.accent-primary;
+            }
+
+            slider-touch := TouchArea {
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
+                        let ratio = Math.max(0.0, Math.min(1.0, self.mouse-x / Math.max(1px, track.width)));
+                        let next = root.minimum + ratio * (root.maximum - root.minimum);
+                        root.value-changed(next);
+                    }
+                }
+            }
+        }
+
+        ActionButton {
+            width: 30px;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            label: "+";
+            clicked => {
+                root.value-changed(Math.max(root.minimum, Math.min(root.maximum, root.value + root.step)));
+            }
+        }
+
+        Text {
+            width: 72px;
+            text: root.value-text;
+            color: Theme.text-primary;
+            font-size: 14px;
+            font-weight: 600;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ScrollbarTrack inherits Rectangle {
+    in property <length> content-height;
+    in property <length> view-height;
+    in-out property <length> viewport-y;
+
+    width: 12px;
+    border-radius: 6px;
+    background: #1b2436;
+    visible: root.content-height > root.view-height + 1px;
+
+    property <float> max-scroll: Math.max(1.0, (root.content-height - root.view-height) / 1px);
+    property <length> thumb-h: Math.max(32px, root.height * (root.view-height / Math.max(1px, root.content-height)));
+    property <float> scroll-ratio: Math.max(0.0, Math.min(1.0, (-root.viewport-y / 1px) / root.max-scroll));
+
+    Rectangle {
+        x: 2px;
+        y: (root.height - root.thumb-h) * root.scroll-ratio;
+        width: parent.width - 4px;
+        height: root.thumb-h;
+        border-radius: 4px;
+        background: sb-touch.has-hover || sb-touch.pressed ? Theme.accent-primary : #5a6d8e;
+    }
+
+    sb-touch := TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
+                let usable = Math.max(1px, root.height - root.thumb-h);
+                let ratio = Math.max(0.0, Math.min(1.0, (self.mouse-y - root.thumb-h / 2) / usable));
+                root.viewport-y = -(ratio * root.max-scroll) * 1px;
+            }
+        }
+    }
+}
+
+// The card above this backdrop absorbs clicks inside the dialog.
+export component ModalOverlay inherits Rectangle {
+    callback close-requested;
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: #060910cc;
+
+    TouchArea {
+        clicked => { root.close-requested(); }
+    }
+    @children
+}

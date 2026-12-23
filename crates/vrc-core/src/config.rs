@@ -5,6 +5,9 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+const DEFAULT_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
+const DEFAULT_LIVE_TRANSLATE_MODEL: &str = "qwen3.8-livetranslate-flash-realtime";
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to determine config directory")]
@@ -130,7 +133,6 @@ pub struct SpeakProviderConfig {
     pub language_hints: Vec<String>,
     pub semantic_punctuation_enabled: bool,
     pub max_sentence_silence_ms: u32,
-    pub idle_timeout_secs: u64,
 }
 
 impl Default for SpeakProviderConfig {
@@ -139,7 +141,7 @@ impl Default for SpeakProviderConfig {
             provider: "dashscope_paraformer".to_string(),
             base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".to_string(),
             api_key: String::new(),
-            model: "qwen-audio-3.1-asr-flash-streaming".to_string(),
+            model: DEFAULT_ASR_MODEL.to_string(),
             translate_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
             translate_model: "deepseek-v4.1-flash".to_string(),
             translate_en: false,
@@ -149,7 +151,6 @@ impl Default for SpeakProviderConfig {
             language_hints: vec!["zh".to_string(), "en".to_string()],
             semantic_punctuation_enabled: false,
             max_sentence_silence_ms: 600,
-            idle_timeout_secs: 15,
         }
     }
 }
@@ -211,9 +212,9 @@ impl Default for TranslateProviderConfig {
             mode: TranslateMode::CascadeAsrMt,
             base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
             api_key: String::new(),
-            model: "qwen3.8-livetranslate-flash-realtime".to_string(),
+            model: DEFAULT_LIVE_TRANSLATE_MODEL.to_string(),
             cascade_asr_base_url: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".to_string(),
-            cascade_asr_model: "qwen-audio-3.1-asr-flash-streaming".to_string(),
+            cascade_asr_model: DEFAULT_ASR_MODEL.to_string(),
             cascade_translate_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
                 .to_string(),
             cascade_translate_model: "deepseek-v4.1-flash".to_string(),
@@ -519,6 +520,14 @@ impl AppConfig {
             path: path.to_path_buf(),
             source,
         })?;
+        for model in [
+            &mut cfg.speak_provider.model,
+            &mut cfg.translate_provider.cascade_asr_model,
+        ] {
+            if model.trim().eq_ignore_ascii_case("paraformer-realtime-v2") {
+                *model = DEFAULT_ASR_MODEL.to_string();
+            }
+        }
         // Migrate retired Phase 1 placeholder `qwen3.5-livetranslate-flash-realtime` to 3.8
         // (which adds native speaker diarization and 1M free tokens at the exact same pricing).
         if cfg
@@ -527,7 +536,7 @@ impl AppConfig {
             .trim()
             .eq_ignore_ascii_case("qwen3.5-livetranslate-flash-realtime")
         {
-            cfg.translate_provider.model = "qwen3.8-livetranslate-flash-realtime".to_string();
+            cfg.translate_provider.model = DEFAULT_LIVE_TRANSLATE_MODEL.to_string();
         }
         Ok(cfg)
     }
@@ -557,21 +566,75 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn default_config_round_trip() {
-        let dir = std::env::temp_dir().join("vrcmutehelper_test_config");
+        let dir = TestDir::new();
         let path = dir.join("config.json");
-        let _ = fs::remove_file(&path);
 
         let created = AppConfig::load_or_create(&path).expect("create default config");
         assert_eq!(created, AppConfig::default());
 
         let loaded = AppConfig::load(&path).expect("reload config");
         assert_eq!(loaded, created);
+    }
 
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_dir(&dir);
+    #[test]
+    fn load_migrates_retired_models_without_rewriting_config() {
+        let dir = TestDir::new();
+        let path = dir.join("config.json");
+        let raw = r#"{
+            "speak_provider": {
+                "model": "paraformer-realtime-v2",
+                "translate_model": "paraformer-realtime-v2"
+            },
+            "translate_provider": {
+                "model": "qwen3.5-livetranslate-flash-realtime",
+                "cascade_asr_model": "  PARAFORMER-REALTIME-V2 ",
+                "cascade_translate_model": "custom-mt"
+            }
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let cfg = AppConfig::load(&path).unwrap();
+        assert_eq!(
+            cfg.speak_provider.model,
+            "qwen-audio-3.1-asr-flash-streaming"
+        );
+        assert_eq!(
+            cfg.translate_provider.cascade_asr_model,
+            cfg.speak_provider.model
+        );
+        assert_eq!(
+            cfg.translate_provider.model,
+            "qwen3.8-livetranslate-flash-realtime"
+        );
+        assert_eq!(cfg.speak_provider.translate_model, "paraformer-realtime-v2");
+        assert_eq!(cfg.translate_provider.cascade_translate_model, "custom-mt");
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn load_preserves_custom_models_and_reports_invalid_json() {
+        let dir = TestDir::new();
+        let path = dir.join("config.json");
+        let raw = r#"{
+            "speak_provider": {"model": "paraformer-realtime-v2-custom"},
+            "translate_provider": {
+                "model": "qwen3.5-livetranslate-flash-realtime-custom",
+                "cascade_asr_model": " custom-asr "
+            }
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let cfg = AppConfig::load_or_create(&path).unwrap();
+        assert_eq!(cfg, serde_json::from_str::<AppConfig>(raw).unwrap());
+
+        fs::write(&path, "{").unwrap();
+        assert!(matches!(
+            AppConfig::load_or_create(&path),
+            Err(ConfigError::Parse { .. })
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
     }
 
     #[test]
@@ -586,7 +649,10 @@ mod tests {
                 "api_key": "sk-test-123"
             }
         }"#;
-        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("parse legacy json");
+        let dir = TestDir::new();
+        let path = dir.join("config.json");
+        fs::write(&path, legacy_json).unwrap();
+        let cfg = AppConfig::load(&path).expect("load legacy json");
         assert!(!cfg.osc.auto_send);
         assert!(cfg.audio.local_vad_enabled);
         assert!((cfg.audio.vad_sensitivity - 0.6).abs() < 1e-6);
@@ -597,7 +663,6 @@ mod tests {
         assert!(!cfg.speak_provider.translate_ko);
         assert!(!cfg.speak_provider.semantic_punctuation_enabled);
         assert_eq!(cfg.speak_provider.max_sentence_silence_ms, 600);
-        assert_eq!(cfg.speak_provider.idle_timeout_secs, 15);
         assert_eq!(cfg.translate_provider.mode, TranslateMode::CascadeAsrMt);
         assert_eq!(
             cfg.translate_provider.model,

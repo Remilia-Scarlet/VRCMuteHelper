@@ -47,15 +47,16 @@ Rust 侧不接触任何像素排版细节，只负责：
 
 ## 4. 中/日/粤多语种字体与桌面设置窗宿主
 
+- **设置页结构**：`ui/settings_window.slint` 管理页面切换、共享属性和回调。各页及弹窗位于 `ui/settings/`，通用控件位于 `ui/components/settings_controls.slint`。VR 和桌面页绑定同一个编辑翻译时机，修改任一处都会同步更新。
 - **半透明暗色卡片风格**：背景使用低饱和深灰蓝（默认 Alpha `0.72 ~ 0.78`）+ `1px` 微亮半透明描边与圆角，兼顾 VRChat 明亮户外世界与暗黑夜店世界的可读性。
 - **CJK 字体保障**：在 `assets/fonts/` 预留字体配置，优先绑定支持简中、繁中/粤语常用字与日文假名汉字的开源字体（如 Noto Sans CJK / 思源黑体子集）或加载 Windows 系统字体，避免日/粤混排出现豆腐块缺字。
 - **原生 Win32 桌面控制窗宿主（`crates/vrc-app/src/settings_desktop.rs`）**：放弃额外的 `winit`/`softbuffer` 依赖，直接使用原生 Win32 窗口（默认 `840×720`）+ GDI `SetDIBitsToDevice` 呈现 `SettingsWindowHost` 软渲染帧，完整桥接鼠标移动/点击/拖拽/滚轮与键盘输入（含 `Ctrl+A/C/V/X`、方向键、焦点切换以及 `WM_SYSKEYDOWN` 全局热键录制捕获），非阻塞嵌入主循环（VR 模式、桌面悬浮窗模式与 `--preview` 模式下均同步可用），配置变更实时热重载到 `SpeakSessionManager`、`TranslateSessionManager` 与 HUD，并与 HUD 共享 `ui/theme.slint`。
 
 ## 5. 无头显桌面 3D 预览模式（`--preview` / `--desktop`）
 
-为避免在日常调整 HUD 排版与联调语音识别时反复佩戴头显或依赖第三方 VR 模拟器，`crates/vrc-app/src/preview.rs` 内置纯 Win32 窗口 + CPU 透视软合成器（`DesktopCompositor`），无需新增外部依赖：
+`preview.rs` 编排预览帧循环。`preview/win32_host.rs` 接收窗口消息，`input.rs` 按顺序记录指针事件和各自的坐标，`pointer.rs` 处理命中、拖动与缩放，`compositor.rs` 负责 CPU 透视合成。在展开键盘时使用完整面板进行命中测试，只持久化折叠后的基础位姿。
 
-- **完全复用核心管线**：直接渲染 `SpeakHudHost` / `TranslateHudHost` 的离屏预乘 `RGBA8` 缓冲，按真实 `WindowPose`（含 `pitch_deg`/`yaw_deg`/透明度与虚拟键盘展开布局）做双线性透视合成，并在视口右下角叠加 `ChatboxPreviewHost` 模拟展示 VRChat Chatbox 实际收到的消息与打字状态；共用 `intersect_hud_quad`、`InteractionController`、`SpeakController`（真实本机麦克风 + 百炼语音识别/翻译）、`SpeakDraftEditor` + `VrImeBridge`（完整复现 VR 虚拟键盘与 TSF 候选词输入）与 `config.json` 防抖落盘，同时拉起桌面控制窗方便实时调参。
+- **共用核心管线**：直接渲染 `SpeakHudHost` / `TranslateHudHost` 的离屏预乘 `RGBA8` 缓冲，按真实 `WindowPose`（含 `pitch_deg`/`yaw_deg`/透明度与虚拟键盘展开布局）做双线性透视合成，并在视口右下角叠加 `ChatboxPreviewHost` 模拟展示本机已写入 UDP 的消息与打字状态（不是 VRChat 回执）；共用 `intersect_hud_quad`、`InteractionController`、`SpeakController`（真实本机麦克风 + 百炼语音识别/翻译）、`SpeakInput` + `VrKeyboard`（虚拟键盘与 TSF 候选词输入）与 `config.json` 防抖落盘，同时拉起桌面控制窗方便实时调参。
 - **键鼠映射**：鼠标左键统一对应 VR `UiClick`（点按钮为点击、拉边缘为缩放、按空白处为拖移），滚轮调节悬停窗口前后距离（`offset_z`）；快捷键 `1`/`2` 开关窗口、`Space` 追加示例多语种字幕、`O` 切换原文显示、`R` 重置位姿、`Esc` 退出。
 
 ## 6. VRChat 桌面模式透明悬浮窗与全局热键（`crates/vrc-app/src/desktop_overlay.rs`）

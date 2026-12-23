@@ -1,0 +1,375 @@
+import { Theme } from "../theme.slint";
+import { TabButton, ActionButton, ScrollbarTrack, ModalOverlay } from "../components/settings_controls.slint";
+
+export struct ModelUsageRow {
+    model: string,
+    price-text: string,
+    price-tip: string,
+    input-text: string,
+    output-text: string,
+    total-text: string,
+    cost-text: string,
+}
+
+export component UsageDetailsDialog inherits ModalOverlay {
+    in-out property <int> usage-details-scope;
+    in property <[ModelUsageRow]> usage-detail-rows;
+    in property <string> usage-detail-summary;
+    in-out property <string> hovered-price-tip;
+    in-out property <int> hovered-price-tip-row;
+    in-out property <length> hovered-price-tip-y;
+
+    callback usage-details-scope-changed(int);
+
+    usage-dialog-card := Rectangle {
+        width: Math.min(parent.width - 40px, 740px);
+        height: Math.min(parent.height - 56px, 460px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        background: #141b29;
+        border-width: 1.5px;
+        border-color: Theme.border-active;
+        clip: true;
+
+        TouchArea {}
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Token 消耗详情";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "仅显示消耗非 0 的模型 · 单价单位：元/百万 token (入/出)";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Scope selector tabs
+            HorizontalLayout {
+                spacing: 8px;
+                TabButton {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    label: "本次";
+                    active: root.usage-details-scope == 0;
+                    clicked => {
+                        root.usage-details-scope = 0;
+                        root.hovered-price-tip = "";
+                        root.hovered-price-tip-row = -1;
+                        usage-flick.content-y = 0px;
+                        root.usage-details-scope-changed(0);
+                    }
+                }
+                TabButton {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    label: "今日";
+                    active: root.usage-details-scope == 1;
+                    clicked => {
+                        root.usage-details-scope = 1;
+                        root.hovered-price-tip = "";
+                        root.hovered-price-tip-row = -1;
+                        usage-flick.content-y = 0px;
+                        root.usage-details-scope-changed(1);
+                    }
+                }
+                TabButton {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    label: "本月";
+                    active: root.usage-details-scope == 2;
+                    clicked => {
+                        root.usage-details-scope = 2;
+                        root.hovered-price-tip = "";
+                        root.hovered-price-tip-row = -1;
+                        usage-flick.content-y = 0px;
+                        root.usage-details-scope-changed(2);
+                    }
+                }
+                TabButton {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    label: "累计";
+                    active: root.usage-details-scope == 3;
+                    clicked => {
+                        root.usage-details-scope = 3;
+                        root.hovered-price-tip = "";
+                        root.hovered-price-tip-row = -1;
+                        usage-flick.content-y = 0px;
+                        root.usage-details-scope-changed(3);
+                    }
+                }
+            }
+
+            // Table container
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 10px;
+                background: #0d1320;
+                border-width: 1px;
+                border-color: Theme.border-color;
+                clip: true;
+
+                VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    spacing: 0px;
+
+                    // Header row
+                    Rectangle {
+                        height: 34px;
+                        background: #172033;
+
+                        HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width - 14px;
+                            height: parent.height;
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            spacing: 8px;
+
+                            Text { horizontal-stretch: 1; text: "模型"; color: Theme.text-muted; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 100px; text: "单价(入/出)"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 72px; text: "输入"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 72px; text: "输出"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 78px; text: "合计"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 74px; text: "预估费用"; color: Theme.text-muted; font-size: 12px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+
+                        Rectangle {
+                            x: 0px;
+                            y: parent.height - 1px;
+                            width: parent.width;
+                            height: 1px;
+                            background: Theme.border-color;
+                        }
+                    }
+
+                    // Rows body
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        if root.usage-detail-rows.length == 0 : Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "当前周期暂无非零模型消耗记录";
+                            color: Theme.text-muted;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        usage-flick := Flickable {
+                            visible: root.usage-detail-rows.length > 0;
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width - 14px;
+                            height: parent.height;
+                            content-width: self.width;
+                            content-height: usage-col.preferred-height;
+
+                            usage-col := VerticalLayout {
+                                width: usage-flick.width;
+                                spacing: 0px;
+
+                                for row[idx] in root.usage-detail-rows : Rectangle {
+                                    height: 36px;
+                                    background: Math.mod(idx, 2) == 1 ? #111827 : transparent;
+
+                                    HorizontalLayout {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        padding-left: 12px;
+                                        padding-right: 10px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: row.model;
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        HorizontalLayout {
+                                            width: 100px;
+                                            spacing: 4px;
+                                            alignment: end;
+
+                                            if row.price-tip != "" : Rectangle {
+                                                width: 14px;
+                                                height: 14px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 7px;
+                                                background: q-touch.has-hover ? Theme.accent-primary : #25334a;
+                                                border-width: 1px;
+                                                border-color: q-touch.has-hover ? Theme.accent-primary : Theme.border-active;
+
+                                                Text {
+                                                    text: "?";
+                                                    color: q-touch.has-hover ? #09101a : Theme.text-primary;
+                                                    font-size: 10px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                q-touch := TouchArea {
+                                                    mouse-cursor: help;
+                                                    changed has-hover => {
+                                                        if (self.has-hover) {
+                                                            root.hovered-price-tip = row.price-tip;
+                                                            root.hovered-price-tip-row = idx;
+                                                            root.hovered-price-tip-y = Math.max(12px, self.absolute-position.y - usage-dialog-card.absolute-position.y + 20px);
+                                                        } else if (root.hovered-price-tip-row == idx) {
+                                                            root.hovered-price-tip = "";
+                                                            root.hovered-price-tip-row = -1;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: row.price-text;
+                                                color: Theme.text-muted;
+                                                font-size: 12px;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Text {
+                                            width: 72px;
+                                            text: row.input-text;
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 72px;
+                                            text: row.output-text;
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 78px;
+                                            text: row.total-text;
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 74px;
+                                            text: row.cost-text;
+                                            color: Theme.accent-primary;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        x: 12px;
+                                        y: parent.height - 1px;
+                                        width: parent.width - 22px;
+                                        height: 1px;
+                                        background: #1f2b42;
+                                    }
+                                }
+                            }
+                        }
+
+                        ScrollbarTrack {
+                            visible: root.usage-detail-rows.length > 0 && usage-flick.content-height > usage-flick.height + 1px;
+                            x: parent.width - self.width - 1px;
+                            y: 2px;
+                            height: parent.height - 4px;
+                            content-height: usage-flick.content-height;
+                            view-height: usage-flick.height;
+                            viewport-y <=> usage-flick.content-y;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 10px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.usage-detail-summary;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                ActionButton {
+                    width: 88px;
+                    height: 32px;
+                    label: "关闭";
+                    clicked => { root.close-requested(); }
+                }
+            }
+        }
+
+        // Floating hover tooltip for time-of-use pricing (rendered outside clipped Flickable)
+        if root.hovered-price-tip != "" : Rectangle {
+            x: Math.max(16px, (usage-dialog-card.width - self.width) / 2);
+            y: Math.min(usage-dialog-card.height - self.height - 16px, Math.max(16px, root.hovered-price-tip-y));
+            width: 344px;
+            height: price-tip-col.preferred-height;
+            border-radius: 8px;
+            background: #1b263b;
+            border-width: 1px;
+            border-color: Theme.border-active;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #000000aa;
+
+            price-tip-col := VerticalLayout {
+                padding: 10px;
+                spacing: 4px;
+
+                Text {
+                    text: "DeepSeek 忙时 / 闲时计费说明";
+                    color: Theme.accent-primary;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.hovered-price-tip;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

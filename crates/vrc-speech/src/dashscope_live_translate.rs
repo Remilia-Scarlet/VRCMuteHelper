@@ -395,7 +395,11 @@ impl LiveTranslateParser {
                             .clone()
                             .unwrap_or_else(|| self.next_fallback_id())
                     });
-                self.last_source_item_id = Some(item_id.clone());
+                // Only advance `last_source_item_id` for brand-new turns; late deltas for an
+                // older item must not rewind the cursor away from a newer overlapping speaker.
+                if self.last_source_item_id.is_none() || !self.utterances.contains_key(&item_id) {
+                    self.last_source_item_id = Some(item_id.clone());
+                }
                 let spk = val
                     .get("speaker_id")
                     .and_then(|v| self.resolve_speaker_label(v));
@@ -429,7 +433,9 @@ impl LiveTranslateParser {
                             .clone()
                             .unwrap_or_else(|| self.next_fallback_id())
                     });
-                self.last_source_item_id = Some(item_id.clone());
+                if self.last_source_item_id.is_none() || !self.utterances.contains_key(&item_id) {
+                    self.last_source_item_id = Some(item_id.clone());
+                }
                 let entry = self.utterances.entry(item_id.clone()).or_default();
                 if let Some(lang) = val
                     .get("language")
@@ -458,7 +464,12 @@ impl LiveTranslateParser {
                             .clone()
                             .unwrap_or_else(|| self.next_fallback_id())
                     });
-                self.last_source_item_id = Some(item_id.clone());
+                // Late `completed` for an earlier turn must never rewind `last_source_item_id`
+                // while a newer turn is already active, or the newer turn's fallback translation
+                // deltas would attach to the wrong utterance.
+                if self.last_source_item_id.is_none() || !self.utterances.contains_key(&item_id) {
+                    self.last_source_item_id = Some(item_id.clone());
+                }
                 let spk = val
                     .get("speaker_id")
                     .and_then(|v| self.resolve_speaker_label(v));
@@ -688,10 +699,8 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
 
         let connect_fut = connect_async(request);
         let ws_stream = tokio::select! {
-            _ = cancel.changed() => {
-                if *cancel.borrow() {
-                    return Err(SpeechError::Cancelled);
-                }
+            biased;
+            _ = wait_cancelled(&mut cancel) => {
                 return Err(SpeechError::Cancelled);
             }
             res = tokio::time::timeout(CONNECT_TIMEOUT, connect_fut) => {
@@ -734,17 +743,16 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
 
         loop {
             tokio::select! {
-                _ = cancel.changed() => {
-                    if *cancel.borrow() {
-                        let _ = ws_write.close().await;
-                        return Err(SpeechError::Cancelled);
-                    }
+                biased;
+                _ = wait_cancelled(&mut cancel) => {
+                    best_effort_close(&mut ws_write).await;
+                    return Err(SpeechError::Cancelled);
                 }
                 _ = tokio::time::sleep_until(ready_deadline) => {
-                    let _ = ws_write.close().await;
+                    best_effort_close(&mut ws_write).await;
                     return Err(SpeechError::Connection("timed out waiting for session.created".to_string()));
                 }
-                maybe_audio = audio_rx.recv() => {
+                maybe_audio = audio_rx.recv(), if !pending_finish => {
                     match maybe_audio {
                         Some(TranslateAudioInput::PcmBytes(bytes)) => {
                             if !bytes.is_empty() {
@@ -788,7 +796,13 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
                             }
                         }
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = ws_write.send(Message::Pong(p)).await;
+                            if let Err(SpeechError::Cancelled) =
+                                send_ws_cancellable(&mut ws_write, Message::Pong(p), &mut cancel)
+                                    .await
+                            {
+                                best_effort_close(&mut ws_write).await;
+                                return Err(SpeechError::Cancelled);
+                            }
                         }
                         Some(Ok(Message::Close(frame))) => {
                             return Err(SpeechError::Connection(format!(
@@ -810,10 +824,18 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
         // Configure session (text-only output + speaker_detection or manual mode)
         let update_json = build_session_update_json(&self.config);
         debug!(model = %self.config.model, "Sending realtime session.update (text-only)");
-        ws_write
-            .send(Message::Text(update_json.into()))
-            .await
-            .map_err(|e| SpeechError::Connection(format!("failed to send session.update: {e}")))?;
+        if let Err(e) =
+            send_ws_cancellable(&mut ws_write, Message::Text(update_json.into()), &mut cancel).await
+        {
+            best_effort_close(&mut ws_write).await;
+            return Err(match e {
+                SpeechError::Cancelled => SpeechError::Cancelled,
+                SpeechError::Connection(msg) => {
+                    SpeechError::Connection(format!("failed to send session.update: {msg}"))
+                }
+                other => other,
+            });
+        }
 
         info!(
             model = %self.config.model,
@@ -823,28 +845,61 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
         );
         let _ = event_tx.send(TranslateProviderEvent::Connected).await;
 
-        // Flush buffered audio frames queued during handshake
+        // Flush buffered audio frames queued during handshake (abort immediately on cancel)
         while let Some(chunk) = pre_ready_audio.pop_front() {
             let frame = build_audio_append_json(&chunk);
-            ws_write
-                .send(Message::Text(frame.into()))
-                .await
-                .map_err(|e| SpeechError::Connection(format!("failed to flush audio: {e}")))?;
+            if let Err(e) =
+                send_ws_cancellable(&mut ws_write, Message::Text(frame.into()), &mut cancel).await
+            {
+                best_effort_close(&mut ws_write).await;
+                return Err(match e {
+                    SpeechError::Cancelled => SpeechError::Cancelled,
+                    SpeechError::Connection(msg) => {
+                        SpeechError::Connection(format!("failed to flush audio: {msg}"))
+                    }
+                    other => other,
+                });
+            }
         }
         if pending_commit {
-            ws_write
-                .send(Message::Text(build_audio_commit_json().into()))
-                .await
-                .map_err(|e| SpeechError::Connection(format!("failed to send commit: {e}")))?;
+            if let Err(e) = send_ws_cancellable(
+                &mut ws_write,
+                Message::Text(build_audio_commit_json().into()),
+                &mut cancel,
+            )
+            .await
+            {
+                best_effort_close(&mut ws_write).await;
+                return Err(match e {
+                    SpeechError::Cancelled => SpeechError::Cancelled,
+                    SpeechError::Connection(msg) => {
+                        SpeechError::Connection(format!("failed to send commit: {msg}"))
+                    }
+                    other => other,
+                });
+            }
         }
 
         let mut finish_sent = false;
         let mut finish_deadline: Option<Instant> = None;
 
         if pending_finish {
-            let _ = ws_write
-                .send(Message::Text(build_session_finish_json().into()))
-                .await;
+            if let Err(e) = send_ws_cancellable(
+                &mut ws_write,
+                Message::Text(build_session_finish_json().into()),
+                &mut cancel,
+            )
+            .await
+            {
+                best_effort_close(&mut ws_write).await;
+                return Err(match e {
+                    SpeechError::Cancelled => SpeechError::Cancelled,
+                    SpeechError::Connection(msg) => {
+                        SpeechError::Connection(format!("failed to send session.finish: {msg}"))
+                    }
+                    other => other,
+                });
+            }
             finish_sent = true;
             finish_deadline = Some(Instant::now() + FINISH_WAIT_TIMEOUT);
         }
@@ -860,15 +915,14 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
             };
 
             tokio::select! {
-                _ = cancel.changed() => {
-                    if *cancel.borrow() {
-                        let _ = ws_write.close().await;
-                        return Err(SpeechError::Cancelled);
-                    }
+                biased;
+                _ = wait_cancelled(&mut cancel) => {
+                    best_effort_close(&mut ws_write).await;
+                    return Err(SpeechError::Cancelled);
                 }
                 _ = finish_timer => {
                     debug!("LiveTranslate finish wait window elapsed; closing session");
-                    let _ = ws_write.close().await;
+                    best_effort_close(&mut ws_write).await;
                     let _ = event_tx.send(TranslateProviderEvent::Finished).await;
                     return Ok(());
                 }
@@ -877,24 +931,61 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
                         Some(TranslateAudioInput::PcmBytes(bytes)) => {
                             if !bytes.is_empty() {
                                 let frame = build_audio_append_json(&bytes);
-                                ws_write
-                                    .send(Message::Text(frame.into()))
-                                    .await
-                                    .map_err(|e| SpeechError::Connection(format!("send audio failed: {e}")))?;
+                                if let Err(e) = send_ws_cancellable(
+                                    &mut ws_write,
+                                    Message::Text(frame.into()),
+                                    &mut cancel,
+                                )
+                                .await
+                                {
+                                    best_effort_close(&mut ws_write).await;
+                                    return Err(match e {
+                                        SpeechError::Cancelled => SpeechError::Cancelled,
+                                        SpeechError::Connection(msg) => SpeechError::Connection(
+                                            format!("send audio failed: {msg}"),
+                                        ),
+                                        other => other,
+                                    });
+                                }
                             }
                         }
                         Some(TranslateAudioInput::Commit) => {
                             debug!("Sending input_audio_buffer.commit");
-                            ws_write
-                                .send(Message::Text(build_audio_commit_json().into()))
-                                .await
-                                .map_err(|e| SpeechError::Connection(format!("send commit failed: {e}")))?;
+                            if let Err(e) = send_ws_cancellable(
+                                &mut ws_write,
+                                Message::Text(build_audio_commit_json().into()),
+                                &mut cancel,
+                            )
+                            .await
+                            {
+                                best_effort_close(&mut ws_write).await;
+                                return Err(match e {
+                                    SpeechError::Cancelled => SpeechError::Cancelled,
+                                    SpeechError::Connection(msg) => SpeechError::Connection(
+                                        format!("send commit failed: {msg}"),
+                                    ),
+                                    other => other,
+                                });
+                            }
                         }
                         Some(TranslateAudioInput::Finish) | None => {
                             debug!("Sending session.finish to LiveTranslate");
-                            let _ = ws_write
-                                .send(Message::Text(build_session_finish_json().into()))
-                                .await;
+                            if let Err(e) = send_ws_cancellable(
+                                &mut ws_write,
+                                Message::Text(build_session_finish_json().into()),
+                                &mut cancel,
+                            )
+                            .await
+                            {
+                                best_effort_close(&mut ws_write).await;
+                                return Err(match e {
+                                    SpeechError::Cancelled => SpeechError::Cancelled,
+                                    SpeechError::Connection(msg) => SpeechError::Connection(
+                                        format!("send session.finish failed: {msg}"),
+                                    ),
+                                    other => other,
+                                });
+                            }
                             finish_sent = true;
                             finish_deadline = Some(Instant::now() + FINISH_WAIT_TIMEOUT);
                         }
@@ -913,12 +1004,12 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
                                         let _ = event_tx.send(TranslateProviderEvent::TokenUsageDelta(u)).await;
                                     }
                                     LiveTranslateServerEvent::SessionFinished => {
-                                        let _ = ws_write.close().await;
+                                        best_effort_close(&mut ws_write).await;
                                         let _ = event_tx.send(TranslateProviderEvent::Finished).await;
                                         return Ok(());
                                     }
                                     LiveTranslateServerEvent::Error { code, message } => {
-                                        let _ = ws_write.close().await;
+                                        best_effort_close(&mut ws_write).await;
                                         return Err(classify_realtime_error(code, message));
                                     }
                                     LiveTranslateServerEvent::SessionCreated
@@ -927,7 +1018,13 @@ impl LiveTranslateProvider for DashScopeLiveTranslateProvider {
                             }
                         }
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = ws_write.send(Message::Pong(p)).await;
+                            if let Err(SpeechError::Cancelled) =
+                                send_ws_cancellable(&mut ws_write, Message::Pong(p), &mut cancel)
+                                    .await
+                            {
+                                best_effort_close(&mut ws_write).await;
+                                return Err(SpeechError::Cancelled);
+                            }
                         }
                         Some(Ok(Message::Close(frame))) => {
                             if finish_sent {
@@ -974,6 +1071,47 @@ fn classify_realtime_error(code: String, message: String) -> SpeechError {
     } else {
         SpeechError::TaskFailed { code, message }
     }
+}
+
+/// Wait until the cancellation watch channel becomes `true`.
+/// If the sender is dropped while still `false`, pend forever so callers are not falsely cancelled.
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Send one WebSocket frame while remaining immediately abortable on cancellation.
+async fn send_ws_cancellable<S>(
+    ws_write: &mut S,
+    msg: Message,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), SpeechError>
+where
+    S: SinkExt<Message, Error = WsError> + Unpin,
+{
+    if *cancel.borrow() {
+        return Err(SpeechError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => Err(SpeechError::Cancelled),
+        res = ws_write.send(msg) => res.map_err(|e| SpeechError::Connection(e.to_string())),
+    }
+}
+
+/// Attempt a bounded WebSocket close handshake so half-open sockets cannot stall cancellation.
+async fn best_effort_close<S>(ws_write: &mut S)
+where
+    S: SinkExt<Message, Error = WsError> + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_millis(100), ws_write.close()).await;
 }
 
 #[cfg(test)]
@@ -1269,5 +1407,55 @@ mod tests {
         println!("[live_translate_smoke] result: {res:?}");
         assert!(connected, "expected LiveTranslate session to connect");
         res.expect("live translate smoke succeeded");
+    }
+
+    #[test]
+    fn late_completed_for_older_speaker_does_not_rewind_last_source_item_id() {
+        let mut parser = LiveTranslateParser::new();
+
+        // Speaker 1 starts item_1.
+        parser
+            .parse_frame(
+                r#"{"type":"conversation.item.created","item":{"id":"item_1","role":"user","speaker_id":"1"}}"#,
+            )
+            .unwrap();
+        parser
+            .parse_frame(
+                r#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_1","delta":"Hello"}"#,
+            )
+            .unwrap();
+
+        // Speaker 2 jumps in with item_2 before item_1's transcription.completed arrives.
+        parser
+            .parse_frame(
+                r#"{"type":"conversation.item.created","item":{"id":"item_2","role":"user","speaker_id":"2"}}"#,
+            )
+            .unwrap();
+        parser
+            .parse_frame(
+                r#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"Bonjour"}"#,
+            )
+            .unwrap();
+
+        // Late transcription.completed for older item_1 arrives.
+        parser
+            .parse_frame(
+                r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"Hello world"}"#,
+            )
+            .unwrap();
+
+        // Subsequent fallback translation delta (without previous_item_id) must still attach to item_2.
+        let events = parser
+            .parse_frame(
+                r#"{"type":"response.text.delta","item_id":"out_2","delta":"你好(法)"}"#,
+            )
+            .unwrap();
+        let tr = match events.into_iter().next() {
+            Some(LiveTranslateServerEvent::Update(tr)) => tr,
+            other => panic!("expected Update event, got {other:?}"),
+        };
+        assert_eq!(tr.utterance_id, "item_2");
+        assert_eq!(tr.speaker_id, "S2");
+        assert_eq!(tr.translated_text, "你好(法)");
     }
 }

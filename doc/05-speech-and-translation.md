@@ -1,13 +1,13 @@
 # 05. AI 语音识别、说话人分离与翻译抽象层
 
-## 1. Rust Trait 抽象（云端 / 本地无感切换）
+## 1. 接口与职责
 
-为满足“前期先用云端，后期视支出情况改 `base_url` 切本地”的目标，`vrc-speech` 将底层协议隐藏在两个异步 Trait 之后：
+`vrc-speech` 负责连接、协议解析和用量增量；`vrc-app` 负责采集、会话生命周期、重连和字幕。Translate 的 `provider` 模块在启动和配置热更时使用同一套 DashScope 构造逻辑。`live`、`cascade` 分别处理两条链路，`subtitle` 管理字幕缓冲与显示策略，`controller` 在主线程应用 UI 更新。
 
-### 1.1 `SpeechToTextProvider`（服务于 Speak 窗口，已落地）
+### 1.1 `SpeechToTextProvider`（Speak 和 Translate 级联识别）
 
-- **职责**：接收麦克风 16kHz PCM 流（`SttAudioInput::{PcmBytes, Finish}`）与取消信号（`watch::Receiver<bool>`），输出实时转写与计费事件（`SttProviderEvent`），不做翻译。
-- **取消语义**：向 `cancel_tx` 发送 `true` 立即毫秒级硬断开 WebSocket（用于清空/手动发送/关闭/触及字数上限）；仅发送 `SttAudioInput::Finish`（不发 `true`）则走优雅 `finish-task` → `task-finished` 收尾流程。
+- **职责**：接收麦克风或环回的 16 kHz 单声道 PCM16 流（`SttAudioInput::{PcmBytes, Finish}`）与取消信号（`watch::Receiver<bool>`），输出实时转写与用量事件，不做翻译。
+- **取消语义**：向 `cancel_tx` 发送 `true` 请求中止；仅发送 `SttAudioInput::Finish` 则走 `finish-task` → `task-finished` 收尾流程。
 - **事件结构（`SttProviderEvent`）**：
   - `Connected`（收到服务端 `task-started`）
   - `Transcript(SttEvent)`：`sentence_id: String`、`text: String`、`is_final: bool`
@@ -24,31 +24,41 @@
   - `original_text: String`
   - `translated_text: String`
   - `is_final: bool`
-- **计费事件（`TranslateTokenUsage`）**：包含 `model`、`audio_input_tokens`、`text_input_tokens`、`text_output_tokens`、`audio_output_tokens`，由 `SharedUsageStore` 统一换算。
+- **计量事件（`TranslateTokenUsage`）**：只有 `audio_input_tokens`、`text_input_tokens`、`text_output_tokens`、`audio_output_tokens` 四个字段。模型名不在事件里，由会话启动时记录。
 
-## 2. 首期云端推荐接入（阿里云百炼）
+### 1.3 `TextTranslationProvider`（Translate 级联文本翻译）
 
-| 通道 | 推荐模型 / 服务 | 协议与 VAD 配合策略 |
-| :--- | :--- | :--- |
-| **Speak 通道（已落地）** | 阿里云百炼 [Qwen-Audio 3.1 ASR](https://help.aliyun.com/zh/model-studio/asr-model)：`qwen-audio-3.1-asr-flash-streaming`（默认）与 `qwen-audio-3.1-asr-flash-message`；可选并发文本翻译（`qwen-mt-flash` 默认 / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`） | 统一走 `wss://dashscope.aliyuncs.com/api-ws/v1/inference` 全双工协议。`run-task` 显式传入 `format: "pcm"`、`sample_rate: 16000` 与 `intermediate_result_enabled: true`；`streaming` 模式附带 `vad_model: "near_meeting_16k"`、`keep_dialect: false`。过滤 `heartbeat: true` 心跳帧文本但保留其 `payload.usage`；`sentence_id > 0` 优先作为句标识。本地 VAD 触发 `SpeechEnd` 后立即 flush 尾帧并发送 `finish-task`，云端数百毫秒内返回带标点的 `sentence_end: true`；若勾选了英/日/韩翻译则通过 `DashScopeTextTranslator` 并发翻译并计入共享 Token 用量，随后按语言聚合发往 Chatbox |
-| **Translate 同传模式（已落地）** | `qwen3.8-livetranslate-flash-realtime`（`wss://dashscope.aliyuncs.com/api-ws/v1/realtime`） | 原生支持**实时说话人分离**（`speaker_detection`）与多语种同传；`session.update` 强制 `output_modalities: ["text"]` 省去 ¥160/M 音频输出费用。服务端 `response.done.response.usage` 返回**会话级累计用量**，客户端按会话做差值去重避免二次叠加 |
-| **Translate 级联模式（已落地）** | `qwen-audio-3.1-asr-flash-streaming` + SSE 文本翻译（`qwen-mt-flash` / `qwen-mt-lite` / `deepseek-v4.1-flash` / `qwen3.8-flash`） | ASR 识别出句后立即在下方显示原文、上方占位 `"译文中…"`，随即异步调用 `/compatible-mode/v1/chat/completions` 流式补齐译文。普通话（显式排除粤语标志词 `係/唔/咁/咗/佢/啲/嘅/冇/喺/嚟` 等）直接单行展示原文、零翻译费；空闲 25 秒自动收尾省流 |
+接收原文、近期上下文和取消信号。回调传递当前完整译文，最终结果包含译文及输入/输出用量。DashScope 实现复用 `DashScopeTextTranslator`，通过 `/compatible-mode/v1/chat/completions` 的 SSE 流更新同一条字幕。
 
-## 3. 后期本地部署平滑迁移
+这些接口隔离了协议与会话处理，但不代表任意服务都能只改 `base_url` 接入。地址替换要求协议、认证和事件语义兼容；否则还要实现适配器、接入配置和 Provider 构造，核对模型计价。Speak 仍使用具体的文本客户端接口，尚不存在通用本地模型切换器。
 
-`vrc-speech` 通过 `SpeechToTextProvider` / `LiveTranslateProvider` Trait 与上层彻底解耦，桌面设置窗「模型设置」页的「自身语音转文字」卡片已预留「本地模型或中转站（待实现）」切换标签：
+## 2. 默认模型与断句
 
-- 当后续决定自建本地服务（如本地部署 FunASR / Faster-Whisper 负责语音识别，配合本地轻量说话人分离与小参数翻译模型暴露统一本地网关）时，只需实现对应 Trait 并在本地模型卡片接入配置，无需改动任何 HUD 或业务编排代码。
+- **Speak**：默认使用 [Qwen-Audio 3.1 ASR](https://help.aliyun.com/zh/model-studio/asr-model) 的 `qwen-audio-3.1-asr-flash-streaming`，也可选 `qwen-audio-3.1-asr-flash-message`。英、日、韩翻译默认关闭；开启后默认用 `deepseek-v4.1-flash`。`SpeechEnd` 即发送尾帧和 `finish-task`，不保活空闲连接。
+- **Translate 同传**：`qwen3.8-livetranslate-flash-realtime`，连接 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`。只请求文字输出。默认开启 `speaker_detection`，`SpeechEnd` 后补约 512 ms 静音；关闭分离时显式 `Commit`。随后保留连接，若继续说话则复用；否则按 `translate_provider.idle_timeout_secs`（默认 25 秒，最短 5 秒）发送 `session.finish`。这是空闲窗口，不是等待最终结果的时限。
+- **Translate 级联（默认模式）**：默认 `qwen-audio-3.1-asr-flash-streaming` → `deepseek-v4.1-flash`。先显示 ASR 原文，等最终句再翻译。与 Speak 一样，`SpeechEnd` 即发送 `finish-task`，不使用同传的 25 秒计时器。默认目标语言为 `zh` 且开启跳过普通话翻译；命中普通话启发式规则时单行显示原文，不发文本翻译请求，但 ASR 仍计量。粤语标志词用于避免误跳过。同传的单行显示仅改变展示，不免除同传费用。
 
-## 4. 健壮性、多会话隔离与精准 Token 计费
+两条 ASR 链路使用 `wss://dashscope.aliyuncs.com/api-ws/v1/inference`，过滤心跳文本但保留附带用量。ASR 和同传的握手缓冲各有 320,000 字节上限（约 10 秒 PCM），积压时可能丢帧。发出结束请求后，ASR 和同传等待收尾的上限分别约为 2.5 秒和 3 秒。
 
-- **按需懒连与 `SpeechEnd` 立即结句**：窗口隐藏即关闭麦克风与 WebSocket，零后台空转费用；窗口打开后仅在本地 VAD 触发 `SpeechStart` 时建连（握手与等待 `task-started` 期间在内存队列缓冲最多 10s / 320KB 音频，连上后按序冲刷，不丢句首字）；说完停顿触发 `SpeechEnd` 时立即发 `finish-task` 结句，不再干等 15 秒空闲超时。
-- **双维度隔离（`generation` + `session_id`）**：
-  - `generation` 隔离上下文代次：点击清空/手动发送/关闭/触及 144 字上限时递增 `generation` 并硬取消所有在途及收尾中的 WebSocket，丢弃迟到的旧文字包（但仍保留其已计费的 `TokenUsageDelta`）。
-  - `session_id` 隔离连续说话重叠窗口：当上一句正处于 `finish-task` 收尾期间、用户立刻开口说下一句时，新旧会话的 partial/final/Finished 互不干扰，不串句也不误杀新会话；若服务端在 `Finished` 前未推送 `sentence_end: true`，自动兜底刷出残留文字。
-- **错误分级与指数退避重连**：鉴权失败/欠费/模型未开通等致命错误直接锁存并在 HUD 提示中文状态，避免死循环重连；瞬态网络波动按 `1s → 2s → 4s → 8s`（最多 4 次）自动重连，不阻塞 VR 渲染。
-- **基于服务端实返 Token 的精准计费（`SharedUsageStore` / `usage.json`）**：Speak 与 Translate 共享线程安全的 `SharedUsageStore`，按北京区官方单价实时换算精确人民币费用，原子落盘至 `%AppData%\VRCMuteHelper\usage.json`（跨日/跨月自动归零）：
-  - `qwen-audio-3.1-asr-flash-streaming / message`：输入 **¥6.0 / M**，输出 **¥4.5 / M**；
-  - `qwen3.8-livetranslate-flash-realtime`：语音输入 **¥40.0 / M**，文字输出 **¥100.0 / M**（内部免费提示词 `text_input_tokens` 不计费也不计入展示总数）；
-  - 级联文本翻译：`qwen-mt-flash`（**¥0.70 / ¥1.95 / M**）、`qwen-mt-lite`（**¥0.60 / ¥1.60 / M**）、`deepseek-v4.1-flash`（**¥2.0 / ¥8.0 / M**）、`qwen3.8-flash`（**¥0.80 / ¥2.70 / M**）。
-  - 并在桌面设置窗「模型设置」页顶部常驻展示「本次 / 今日 / 本月」用量与「清零统计」按钮。
+## 3. 会话边界与重连
+
+- Speak 对连续瞬断按 1、2、4、8 秒退避。开启本地 VAD 时新语段重置重试次数；关闭本地 VAD 时，当前连接收到非空转写或稳定连接满 30 秒也可重置。单次握手成功不重置次数。
+
+- `generation` 隔离清空、暂停、模型热更和采集重启。旧连接（包括收尾中）和文本请求收到取消通知，迟到的旧字幕和状态不再生效。清空或切换模型时也会清理积压音频并重置本地 VAD；关闭本地 VAD 时，新的 PCM 帧可以恢复上传，不依赖再次检测到开口。
+- 每次建连分配独立的 `session_id`。同代同传连接收尾时，只能补全自己的未完成字幕，不能覆盖新连接的字幕或重置其空闲计时器。级联识别收尾期间仍接收该句的更新；若到 `Finished` 仍只有 partial，则按最终句处理一次。已收到 final 的句子不再补译。
+- DashScope ASR 失败时既发送 `Error`（兼容只消费事件的 Speak），也返回 `Err`；同传失败可仅返回 `Err`。Translate 统一转发终态，已有终态时不再根据返回值重复报错。鉴权、余额等致命错误锁存；活动语音流的瞬态错误按 1、2、4、8 秒退避，连接成功重置次数。
+
+## 4. 用量与费用估算
+
+Speak 和 Translate 共用 `SharedUsageStore`，统计本次、今日和本月用量，持久化文件是配置旁的 `usage.json`。ASR 按任务处理累计用量，同传将 `response.done.response.usage` 作为会话累计值做差，文本翻译使用返回的最终用量。Translate 在启动 WebSocket 或文本请求时记录模型，迟到的用量仍按该模型入账，即使字幕已被清空或模型已切换。
+
+写入失败时，设置页继续显示内存统计并提示未保存。临时写入错误恢复后，下次成功保存会一并写入此前的增量。若启动时原文件无法读取或解析，则不会覆盖它；需修复后重启程序才能恢复保存，重启前未保存的增量不会自动合并。
+
+以下是 `vrc-core` 内置估算单价，单位为元 / 百万 Token，双数值依次为输入 / 输出：
+
+- Qwen-Audio 3.1 ASR：6 / 4.5。
+- LiveTranslate：音频输入 40，文字输出 100，音频输出 160；文字输入不计费，也不计入展示总数。
+- DeepSeek：按**入账时的北京时间**区分，08:00 至 22:00 为 2 / 8，22:00 至次日 08:00 为 1 / 4。闲时单列为带 ` (闲时)` 后缀的模型。
+- `qwen-mt-flash`：0.70 / 1.95；`qwen-mt-lite`：0.60 / 1.60；`qwen3.8-flash`：0.80 / 2.70。
+
+统计只覆盖已收到的用量。取消或断线可能使最终用量缺失，免费额度和实际折扣也未纳入估算；结算以服务商账单为准。

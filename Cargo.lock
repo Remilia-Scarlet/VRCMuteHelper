@@ -5130,10 +5130,9 @@ dependencies = [
  "vrc-audio",
  "vrc-core",
  "vrc-openvr",
+ "vrc-platform",
  "vrc-render",
  "vrc-speech",
- "windows 0.62.2",
- "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -5147,8 +5146,7 @@ dependencies = [
  "tokio",
  "tracing",
  "vrc-core",
- "windows 0.62.2",
- "windows-core 0.62.2",
+ "vrc-platform",
 ]
 
 [[package]]
@@ -5170,12 +5168,23 @@ name = "vrc-openvr"
 version = "1.0.2"
 dependencies = [
  "glam",
- "libloading",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "vrc-core",
+ "vrc-platform",
+]
+
+[[package]]
+name = "vrc-platform"
+version = "1.0.2"
+dependencies = [
+ "anyhow",
+ "libloading",
+ "serde_json",
+ "tracing",
  "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -5185,7 +5194,7 @@ dependencies = [
  "slint",
  "slint-build",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "vrc-platform",
 ]
 
 [[package]]
