@@ -1,0 +1,761 @@
+//! Offline Slint UI screenshot preview generator for visual regression inspection.
+//!
+//! Renders every major UI surface (`SettingsWindow`, `SpeakHud`, `TranslateHud`,
+//! `ChatboxPreview`) using `vrc-render`'s pure-CPU Slint software renderer—requiring
+//! no GPU, display server, SteamVR, or API credentials—and writes standard PNG files
+//! directly with zero external crate dependencies.
+//!
+//! # Usage
+//! ```powershell
+//! # Render all scenes to target/ui-preview/
+//! cargo run -p vrc-render --example ui_preview
+//!
+//! # Render only specific groups or scene names (comma-separated)
+//! cargo run -p vrc-render --example ui_preview -- --only settings
+//! cargo run -p vrc-render --example ui_preview -- --only speak,translate
+//! cargo run -p vrc-render --example ui_preview -- --only settings_models --size 720x520
+//!
+//! # Custom output directory or list available scenes
+//! cargo run -p vrc-render --example ui_preview -- --out target/ui-preview
+//! cargo run -p vrc-render --example ui_preview -- --list
+//! ```
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use vrc_render::{
+    ChatboxPreviewHost, Color, ModelUsageRow, SettingsWindowHost, SharedString, SpeakHudHost,
+    SubtitleItem, TranslateHudHost, VecModel, VrcSlintPlatform,
+};
+
+/// Default output directory (already ignored by `.gitignore` under `/target/`).
+const DEFAULT_OUT_DIR: &str = "target/ui-preview";
+
+/// Dark VR-like backdrop RGB used when compositing translucent HUD surfaces.
+const BACKDROP_RGB: [u8; 3] = [0x08, 0x0b, 0x12];
+
+/// Parsed CLI options for the preview generator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliOptions {
+    out_dir: PathBuf,
+    only: Vec<String>,
+    size_override: Option<(u32, u32)>,
+    list_only: bool,
+}
+
+/// Static descriptor for a renderable UI preview scene.
+#[derive(Debug, Clone, Copy)]
+struct SceneSpec {
+    name: &'static str,
+    group: &'static str,
+    default_w: u32,
+    default_h: u32,
+    description: &'static str,
+}
+
+const SCENES: &[SceneSpec] = &[
+    SceneSpec {
+        name: "settings_models",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 模型设置（用量统计、百炼 API Key、识别/翻译模型）",
+    },
+    SceneSpec {
+        name: "settings_models_cascade",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 模型设置（展开模型下拉框与先转文字后翻译模式）",
+    },
+    SceneSpec {
+        name: "settings_audio",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 音频设置（麦克风列表、音频捕获源、静音检测滑块）",
+    },
+    SceneSpec {
+        name: "settings_vr",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - VR 模式设置（窗口固定、虚拟键盘勾选、SteamVR 绑定）",
+    },
+    SceneSpec {
+        name: "settings_desktop",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 桌面模式设置（悬浮窗控制、快捷键、置顶与透明度）",
+    },
+    SceneSpec {
+        name: "settings_usage_dialog",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - Token 消耗详情弹窗",
+    },
+    SceneSpec {
+        name: "settings_update_dialog",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 自动更新进度弹窗",
+    },
+    SceneSpec {
+        name: "settings_apikey_dialog",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 阿里云百炼 API Key 教程弹窗",
+    },
+    SceneSpec {
+        name: "speak_desktop",
+        group: "speak",
+        default_w: 840,
+        default_h: 350,
+        description: "Speak 悬浮窗 - 桌面标准宽度（草稿编辑 + 实时译文 + 语言开关）",
+    },
+    SceneSpec {
+        name: "speak_narrow",
+        group: "speak",
+        default_w: 540,
+        default_h: 350,
+        description: "Speak 悬浮窗 - 窄窗口布局回归检查",
+    },
+    SceneSpec {
+        name: "speak_vr_keyboard",
+        group: "speak",
+        default_w: 840,
+        default_h: 692,
+        description: "Speak 悬浮窗 - VR 展开虚拟键盘与 IME 候选条",
+    },
+    SceneSpec {
+        name: "translate_hud",
+        group: "translate",
+        default_w: 960,
+        default_h: 540,
+        description: "Translate 实时翻译字幕窗口（多说话人 + 原文/译文）",
+    },
+    SceneSpec {
+        name: "chatbox_preview",
+        group: "chatbox",
+        default_w: 420,
+        default_h: 220,
+        description: "VRChat Chatbox 头顶气泡模拟窗口",
+    },
+];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opts = match parse_args(&args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("参数错误: {msg}");
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+
+    if opts.list_only {
+        println!("可用预览场景（可用 --only 按 group 或 name 逗号过滤）：");
+        for s in SCENES {
+            println!(
+                "  {:<24} [{:<9}] {:>4}x{:<4}  {}",
+                s.name, s.group, s.default_w, s.default_h, s.description
+            );
+        }
+        return;
+    }
+
+    let selected = match select_scenes(&opts.only) {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+
+    fs::create_dir_all(&opts.out_dir).unwrap_or_else(|e| {
+        eprintln!("无法创建输出目录 {}: {e}", opts.out_dir.display());
+        std::process::exit(1);
+    });
+
+    let _ = VrcSlintPlatform::install();
+
+    for scene in selected {
+        let (w, h) = opts.size_override.unwrap_or((scene.default_w, scene.default_h));
+        let rgba = render_scene(scene.name, w, h);
+        let out_path = opts.out_dir.join(format!("{}.png", scene.name));
+        write_png_composited(&out_path, w, h, &rgba, BACKDROP_RGB).unwrap_or_else(|e| {
+            eprintln!("写入 {} 失败: {e}", out_path.display());
+            std::process::exit(1);
+        });
+        println!("[ok] {} ({}x{}) -> {}", scene.name, w, h, out_path.display());
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "用法: cargo run -p vrc-render --example ui_preview -- [--out <DIR>] [--only <LIST>] [--size <WxH>] [--list]"
+    );
+}
+
+/// Parses command-line flags into [`CliOptions`].
+fn parse_args(args: &[String]) -> Result<CliOptions, String> {
+    let mut opts = CliOptions {
+        out_dir: PathBuf::from(DEFAULT_OUT_DIR),
+        only: Vec::new(),
+        size_override: None,
+        list_only: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--list" | "-l" => {
+                opts.list_only = true;
+                i += 1;
+            }
+            "--out" | "-o" => {
+                let val = args.get(i + 1).ok_or("--out 需要提供目录路径")?;
+                opts.out_dir = PathBuf::from(val);
+                i += 2;
+            }
+            "--only" => {
+                let val = args.get(i + 1).ok_or("--only 需要提供逗号分隔的场景或分组名")?;
+                for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.only.push(item.to_ascii_lowercase());
+                }
+                i += 2;
+            }
+            "--size" => {
+                let val = args.get(i + 1).ok_or("--size 需要提供 WxH 格式，例如 720x520")?;
+                opts.size_override = Some(parse_size(val)?);
+                i += 2;
+            }
+            "--help" | "-h" => {
+                opts.list_only = true;
+                i += 1;
+            }
+            other => return Err(format!("未知参数: {other}")),
+        }
+    }
+
+    Ok(opts)
+}
+
+/// Parses a `WIDTHxHEIGHT` string (case-insensitive `x`) with non-zero bounds.
+fn parse_size(raw: &str) -> Result<(u32, u32), String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let (w_str, h_str) = lower
+        .split_once('x')
+        .ok_or_else(|| format!("尺寸格式无效 `{raw}`，应为 WxH（如 840x720）"))?;
+    let w: u32 = w_str
+        .parse()
+        .map_err(|_| format!("宽度不是有效正整数: `{w_str}`"))?;
+    let h: u32 = h_str
+        .parse()
+        .map_err(|_| format!("高度不是有效正整数: `{h_str}`"))?;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return Err(format!("尺寸超出合理范围 (1..=4096): {w}x{h}"));
+    }
+    Ok((w, h))
+}
+
+/// Filters [`SCENES`] by exact scene name or group name (`--only`).
+fn select_scenes(filters: &[String]) -> Result<Vec<SceneSpec>, String> {
+    if filters.is_empty() {
+        return Ok(SCENES.to_vec());
+    }
+
+    // Validate every filter matches at least one scene or group so typos fail loudly.
+    for f in filters {
+        let matched = SCENES.iter().any(|s| s.name == f || s.group == f);
+        if !matched {
+            return Err(format!(
+                "未找到匹配的场景或分组 `{f}`，可运行 --list 查看所有可用名称"
+            ));
+        }
+    }
+
+    Ok(SCENES
+        .iter()
+        .copied()
+        .filter(|s| filters.iter().any(|f| s.name == f || s.group == f))
+        .collect())
+}
+
+/// Populates a `SettingsWindowHost` with realistic sample data for visual inspection.
+fn build_populated_settings(w: u32, h: u32) -> SettingsWindowHost {
+    let host = SettingsWindowHost::new(w, h).expect("create SettingsWindowHost");
+    host.ui
+        .set_config_path("C:\\Users\\demo\\AppData\\Roaming\\VRCMuteHelper\\config.json".into());
+    host.ui
+        .set_bailian_api_key("sk-1234567890abcdef1234567890abcdef".into());
+    host.ui.set_usage_session_text("0 tok (¥0.000)".into());
+    host.ui.set_usage_today_text("15.2K tok (¥0.499)".into());
+    host.ui.set_usage_month_text("121.0K tok (¥3.71)".into());
+    host.ui
+        .set_speak_model("qwen-audio-3.1-asr-flash-streaming".into());
+    host.ui
+        .set_speak_translate_model("deepseek-v4.1-flash".into());
+    host.ui.set_translate_mode(0);
+    host.ui
+        .set_translate_cascade_mt_model("deepseek-v4.1-flash".into());
+    host.ui.set_status_banner(
+        "桌面模式已就绪：按 Alt + 1 开关 Speak 窗口、Alt + 2 开关 Translate 窗口（可在「桌面模式设置」修改）"
+            .into(),
+    );
+    host.ui.set_status_banner_level(1);
+    host.ui.set_desktop_mode_active(true);
+    host.ui.set_steamvr_connected(true);
+    host.ui.set_steamvr_auto_launch(true);
+    host.ui.set_vr_keyboard_default_open(true);
+    host.ui.set_binding_speak("左手摇杆 单击".into());
+    host.ui.set_binding_translate("左手摇杆 双击".into());
+    host.ui.set_binding_click("右手扳机".into());
+    host.ui.set_binding_scroll("右手摇杆".into());
+    let mics = Rc::new(VecModel::from(vec![
+        SharedString::from("麦克风 (Steam Streaming Microphone)"),
+        SharedString::from("麦克风 (Realtek High Definition Audio)"),
+        SharedString::from("VoiceMeeter Out B1 (VB-Audio)"),
+    ]));
+    host.ui.set_mic_devices(mics.into());
+    let outputs = Rc::new(VecModel::from(vec![
+        SharedString::from("扬声器 (Steam Streaming Speakers)"),
+        SharedString::from("耳机 (Realtek USB Audio)"),
+    ]));
+    host.ui.set_output_devices(outputs.into());
+    host
+}
+
+/// Renders one named preview scene into a premultiplied RGBA8 pixel buffer.
+fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
+    match name {
+        "settings_models" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(0);
+            host.surface.render_if_needed().expect("render settings_models").to_vec()
+        }
+        "settings_models_cascade" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(0);
+            host.ui.set_speak_model_dropdown_open(true);
+            host.ui.set_translate_mode(1);
+            host.surface
+                .render_if_needed()
+                .expect("render settings_models_cascade")
+                .to_vec()
+        }
+        "settings_audio" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(1);
+            host.surface.render_if_needed().expect("render settings_audio").to_vec()
+        }
+        "settings_vr" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(2);
+            host.surface.render_if_needed().expect("render settings_vr").to_vec()
+        }
+        "settings_desktop" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(3);
+            host.surface.render_if_needed().expect("render settings_desktop").to_vec()
+        }
+        "settings_usage_dialog" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(0);
+            host.ui.set_show_usage_details_dialog(true);
+            host.ui.set_usage_details_scope(1);
+            host.ui
+                .set_usage_detail_summary("共 2 个模型 · 15.2K tok · ¥0.499".into());
+            let rows = Rc::new(VecModel::from(vec![
+                ModelUsageRow {
+                    model: "qwen-audio-3.1-asr-flash-streaming".into(),
+                    price_text: "¥6 / ¥4.5".into(),
+                    price_tip: "".into(),
+                    input_text: "10.5K".into(),
+                    output_text: "1.2K".into(),
+                    total_text: "11.7K".into(),
+                    cost_text: "¥0.068".into(),
+                },
+                ModelUsageRow {
+                    model: "deepseek-v4.1-flash".into(),
+                    price_text: "¥2 / ¥8".into(),
+                    price_tip: "22:00-08:00 闲时半价".into(),
+                    input_text: "2.1K".into(),
+                    output_text: "1.4K".into(),
+                    total_text: "3.5K".into(),
+                    cost_text: "¥0.015".into(),
+                },
+            ]));
+            host.ui.set_usage_detail_rows(rows.into());
+            host.surface
+                .render_if_needed()
+                .expect("render settings_usage_dialog")
+                .to_vec()
+        }
+        "settings_update_dialog" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_update_available(true);
+            host.ui.set_update_current_version("1.1.0".into());
+            host.ui.set_update_latest_version("1.2.0".into());
+            host.ui.set_update_progress(0.68);
+            host.ui.set_update_status_text("正在下载更新包... 68% (8.4 MB / 12.3 MB)".into());
+            host.ui.set_update_release_notes(
+                "• 控制台升级为侧栏导航 + Material 分组风格\n• 新增离线 UI 预览工具\n• 修复窄窗口下控件布局细节"
+                    .into(),
+            );
+            host.ui.set_show_update_dialog(true);
+            host.surface
+                .render_if_needed()
+                .expect("render settings_update_dialog")
+                .to_vec()
+        }
+        "settings_apikey_dialog" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_show_apikey_tutorial(true);
+            host.surface
+                .render_if_needed()
+                .expect("render settings_apikey_dialog")
+                .to_vec()
+        }
+        "speak_desktop" | "speak_narrow" => {
+            let mut host = SpeakHudHost::new(w, h).expect("create SpeakHudHost");
+            host.ui.set_status_text("识别中".into());
+            host.ui.set_status_level(1);
+            host.ui.set_mic_name("Steam Streaming Microphone".into());
+            host.ui.set_vad_active(true);
+            let bars = Rc::new(VecModel::from(vec![
+                0.2_f32, 0.45, 0.8, 0.65, 0.9, 0.5, 0.35, 0.7, 0.85, 0.6, 0.4, 0.55, 0.3, 0.2,
+            ]));
+            host.ui.set_wave_bars(bars.into());
+            host.ui.set_editable_mode(true);
+            host.ui
+                .set_draft_text("大家好，今天晚上一起去逛新的夜景世界吧！".into());
+            host.ui
+                .set_preview_translation_text("Hello everyone, let's visit the new night-view world tonight!".into());
+            host.ui.set_char_count(20);
+            host.ui.set_translate_en(true);
+            host.ui.set_send_translation_only(true);
+            host.ui.set_auto_send(name == "speak_narrow");
+            host.ui.set_locked(name == "speak_narrow");
+            host.ui.set_send_hotkey_hint("Enter".into());
+            host.ui.set_clear_hotkey_hint("Backspace".into());
+            host.surface.render_if_needed().expect("render speak_hud").to_vec()
+        }
+        "speak_vr_keyboard" => {
+            let mut host = SpeakHudHost::new(w, h).expect("create SpeakHudHost");
+            host.ui.set_vr_mode(true);
+            host.ui.set_editable_mode(true);
+            host.ui.set_vr_keyboard_open(true);
+            host.ui.set_status_text("待命".into());
+            host.ui.set_status_level(1);
+            host.ui.set_draft_text("今天天气真不错，".into());
+            host.ui.set_vr_ime_badge("中".into());
+            host.ui.set_vr_ime_native(true);
+            host.ui.set_vr_ime_reading("nihao".into());
+            let cands = Rc::new(VecModel::from(vec![
+                SharedString::from("1. 你好"),
+                SharedString::from("2. 拟好"),
+                SharedString::from("3. 妮好"),
+                SharedString::from("4. 逆号"),
+            ]));
+            host.ui.set_vr_candidates(cands.into());
+            host.ui.set_vr_candidate_selected(0);
+            host.ui.set_vr_cand_has_next(true);
+            host.ui.set_char_count(8);
+            host.surface
+                .render_if_needed()
+                .expect("render speak_vr_keyboard")
+                .to_vec()
+        }
+        "translate_hud" => {
+            let mut host = TranslateHudHost::new(w, h).expect("create TranslateHudHost");
+            host.ui.set_status_text("实时同传中".into());
+            host.ui.set_source_label("VRChat.exe".into());
+            host.ui.set_status_level(1);
+            host.ui.set_show_original(true);
+            let items = Rc::new(VecModel::from(vec![
+                SubtitleItem {
+                    speaker_id: "S1".into(),
+                    speaker_color: Color::from_rgb_u8(0x38, 0xbd, 0xf8),
+                    source_lang: "JA".into(),
+                    original_text: "こんばんは！このワールドすごく綺麗ですね。".into(),
+                    translated_text: "晚上好！这个世界真的好漂亮啊。".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S2".into(),
+                    speaker_color: Color::from_rgb_u8(0x34, 0xd3, 0x99),
+                    source_lang: "EN".into(),
+                    original_text: "Yeah, wait until you see the rooftop mirror area!".into(),
+                    translated_text: "是啊，等会儿你去看看天台的镜子区！".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S1".into(),
+                    speaker_color: Color::from_rgb_u8(0x38, 0xbd, 0xf8),
+                    source_lang: "JA".into(),
+                    original_text: "今から一緒に写真撮りましょうか…".into(),
+                    translated_text: "现在要不要一起去拍张照呢…".into(),
+                    is_final: false,
+                },
+            ]));
+            host.ui.set_items(items.into());
+            host.surface
+                .render_if_needed()
+                .expect("render translate_hud")
+                .to_vec()
+        }
+        "chatbox_preview" => {
+            let mut host = ChatboxPreviewHost::new(w, h).expect("create ChatboxPreviewHost");
+            host.ui.set_message_text(
+                "大家好，今天晚上一起去逛新的夜景世界吧！\nHello everyone, let's visit the new night-view world tonight!"
+                    .into(),
+            );
+            host.ui.set_char_count(78);
+            host.ui.set_typing(false);
+            host.surface
+                .render_if_needed()
+                .expect("render chatbox_preview")
+                .to_vec()
+        }
+        other => panic!("unknown scene: {other}"),
+    }
+}
+
+/// Composites a premultiplied RGBA8 buffer over `backdrop` and encodes a standard 24-bit RGB PNG.
+fn write_png_composited(
+    path: &Path,
+    width: u32,
+    height: u32,
+    premul_rgba: &[u8],
+    backdrop: [u8; 3],
+) -> Result<(), String> {
+    let png = encode_png_rgb_from_premul(width, height, premul_rgba, backdrop)?;
+    fs::write(path, png).map_err(|e| format!("I/O error: {e}"))
+}
+
+/// Encodes premultiplied RGBA8 pixels composited onto `backdrop` as a valid RGB PNG byte stream.
+///
+/// Uses uncompressed (stored) zlib blocks so no external compression crate is required while
+/// staying 100% compliant with RFC 1950 and the PNG specification.
+fn encode_png_rgb_from_premul(
+    width: u32,
+    height: u32,
+    premul_rgba: &[u8],
+    backdrop: [u8; 3],
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("image dimensions must be non-zero".into());
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("image size overflow")?;
+    if premul_rgba.len() != expected_len {
+        return Err(format!(
+            "pixel buffer length mismatch: got {}, expected {expected_len}",
+            premul_rgba.len()
+        ));
+    }
+
+    // Build filtered scanlines (filter type 0 = None + RGB triplets per row).
+    let row_bytes = 1 + (width as usize) * 3;
+    let mut raw_scanlines = Vec::with_capacity(row_bytes * (height as usize));
+    for y in 0..height as usize {
+        raw_scanlines.push(0u8); // Filter type 0 (None)
+        for x in 0..width as usize {
+            let idx = (y * (width as usize) + x) * 4;
+            let [r, g, b] = composite_premul_pixel(
+                [
+                    premul_rgba[idx],
+                    premul_rgba[idx + 1],
+                    premul_rgba[idx + 2],
+                    premul_rgba[idx + 3],
+                ],
+                backdrop,
+            );
+            raw_scanlines.push(r);
+            raw_scanlines.push(g);
+            raw_scanlines.push(b);
+        }
+    }
+
+    let zlib_data = wrap_zlib_stored(&raw_scanlines);
+
+    let mut png = Vec::with_capacity(64 + zlib_data.len());
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type: Truecolor RGB
+    ihdr[10] = 0; // compression: deflate
+    ihdr[11] = 0; // filter: adaptive
+    ihdr[12] = 0; // interlace: none
+    append_png_chunk(&mut png, *b"IHDR", &ihdr);
+    append_png_chunk(&mut png, *b"IDAT", &zlib_data);
+    append_png_chunk(&mut png, *b"IEND", &[]);
+    Ok(png)
+}
+
+/// Composites one premultiplied RGBA8 pixel onto an opaque RGB backdrop.
+fn composite_premul_pixel(premul: [u8; 4], backdrop: [u8; 3]) -> [u8; 3] {
+    let inv_a = 255u16 - u16::from(premul[3]);
+    let blend = |fg: u8, bg: u8| -> u8 {
+        let out = u16::from(fg) + (u16::from(bg) * inv_a + 127) / 255;
+        out.min(255) as u8
+    };
+    [
+        blend(premul[0], backdrop[0]),
+        blend(premul[1], backdrop[1]),
+        blend(premul[2], backdrop[2]),
+    ]
+}
+
+/// Wraps raw bytes in a valid RFC 1950 zlib stream using uncompressed DEFLATE stored blocks.
+fn wrap_zlib_stored(data: &[u8]) -> Vec<u8> {
+    const MAX_BLOCK: usize = 65_535;
+    let block_count = data.len().div_ceil(MAX_BLOCK).max(1);
+    let mut out = Vec::with_capacity(2 + data.len() + block_count * 5 + 4);
+
+    // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (FCHECK makes (CMF<<8|FLG)%31 == 0).
+    out.push(0x78);
+    out.push(0x01);
+
+    let mut offset = 0;
+    loop {
+        let remaining = data.len() - offset;
+        let chunk_len = remaining.min(MAX_BLOCK);
+        let is_final = offset + chunk_len >= data.len();
+
+        out.push(if is_final { 0x01 } else { 0x00 }); // BFINAL | BTYPE=00 (stored)
+        let len_u16 = chunk_len as u16;
+        out.extend_from_slice(&len_u16.to_le_bytes());
+        out.extend_from_slice(&(!len_u16).to_le_bytes());
+        out.extend_from_slice(&data[offset..offset + chunk_len]);
+
+        offset += chunk_len;
+        if is_final {
+            break;
+        }
+    }
+
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+fn append_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_png(&chunk_type, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + u32::from(byte)) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
+fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_handles_filters_size_and_output_dir() {
+        let args: Vec<String> = vec![
+            "--out",
+            "custom/dir",
+            "--only",
+            "settings, Speak_Narrow",
+            "--size",
+            "720x520",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let opts = parse_args(&args).expect("parse valid args");
+        assert_eq!(opts.out_dir, PathBuf::from("custom/dir"));
+        assert_eq!(opts.only, vec!["settings", "speak_narrow"]);
+        assert_eq!(opts.size_override, Some((720, 520)));
+        assert!(!opts.list_only);
+    }
+
+    #[test]
+    fn parse_size_and_scene_selection_reject_invalid_inputs() {
+        assert!(parse_size("0x100").is_err());
+        assert!(parse_size("800").is_err());
+        assert!(parse_size("5000x500").is_err());
+        assert_eq!(parse_size("840X720").unwrap(), (840, 720));
+
+        assert!(select_scenes(&["nonexistent".into()]).is_err());
+        let settings = select_scenes(&["settings".into()]).unwrap();
+        assert!(settings.iter().all(|s| s.group == "settings"));
+        assert!(settings.len() >= 5);
+    }
+
+    #[test]
+    fn premul_compositing_handles_opaque_transparent_and_half_alpha() {
+        assert_eq!(
+            composite_premul_pixel([100, 150, 200, 255], [10, 20, 30]),
+            [100, 150, 200]
+        );
+        assert_eq!(
+            composite_premul_pixel([0, 0, 0, 0], [10, 20, 30]),
+            [10, 20, 30]
+        );
+        // Half-alpha premultiplied white (128,128,128,128) over black (0,0,0) stays 128
+        assert_eq!(
+            composite_premul_pixel([128, 128, 128, 128], [0, 0, 0]),
+            [128, 128, 128]
+        );
+    }
+
+    #[test]
+    fn png_encoder_produces_valid_signature_chunks_and_checksums() {
+        // Known Adler-32 vector for "Wikipedia" is 0x11E60398
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+        // Known PNG CRC32 for empty IEND chunk is 0xAE426082
+        assert_eq!(crc32_png(b"IEND", &[]), 0xAE42_6082);
+
+        assert!(encode_png_rgb_from_premul(0, 10, &[], BACKDROP_RGB).is_err());
+        assert!(encode_png_rgb_from_premul(2, 2, &[0u8; 4], BACKDROP_RGB).is_err());
+
+        // Multi-block zlib test (> 65535 raw scanline bytes: 200x120 => 72,120 bytes)
+        let pixels = vec![0x80u8; 200 * 120 * 4];
+        let png = encode_png_rgb_from_premul(200, 120, &pixels, BACKDROP_RGB).expect("encode png");
+        assert_eq!(&png[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        assert_eq!(&png[png.len() - 4..], &0xAE42_6082u32.to_be_bytes());
+    }
+}

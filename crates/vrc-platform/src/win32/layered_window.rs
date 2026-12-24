@@ -18,8 +18,8 @@ use windows::Win32::UI::Input::Ime::{
     GCS_COMPSTR, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW, NI_COMPOSITIONSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
-    VK_PROCESSKEY, VK_RETURN,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_PROCESSKEY, VK_RBUTTON, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetCursorPos, GetForegroundWindow, GetWindowLongW, IsWindow,
@@ -213,6 +213,20 @@ pub fn cursor_screen_pos() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     // SAFETY: `pt` is a valid output `POINT`.
     unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+}
+
+/// Returns `true` if any primary physical mouse button (left, right, or middle) is currently held.
+///
+/// Used by locked desktop overlays to avoid disarming click-through when the user sweeps across
+/// the unlock button while holding a mouse button in an underlying game (e.g., turning the camera).
+pub fn any_mouse_button_down() -> bool {
+    let is_down = |vk: i32| -> bool {
+        // SAFETY: `GetAsyncKeyState` is thread-safe and valid for any virtual-key code; it reads
+        // global async key state without dereferencing caller memory.
+        let state = unsafe { GetAsyncKeyState(vk) };
+        (state as u16 & 0x8000) != 0
+    };
+    is_down(VK_LBUTTON.0 as i32) || is_down(VK_RBUTTON.0 as i32) || is_down(VK_MBUTTON.0 as i32)
 }
 
 fn key_down_event(vk: u16, ctrl_down: bool, alt_down: bool, shift_down: bool) -> OverlayTextEvent {

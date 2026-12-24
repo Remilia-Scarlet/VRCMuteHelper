@@ -22,6 +22,14 @@ export component TranslateHud inherits Window {
     in property <bool> locked: false;
     in property <bool> resize-highlight: false;
     in property <[SubtitleItem]> items: [];
+    out property <length> lock-btn-x: lock-btn.absolute-position.x;
+    out property <length> lock-btn-y: lock-btn.absolute-position.y;
+    out property <length> lock-btn-width: lock-btn.width;
+    out property <length> lock-btn-height: lock-btn.height;
+    out property <length> header-drag-x: header-bar.absolute-position.x;
+    out property <length> header-drag-y: header-bar.absolute-position.y;
+    out property <length> header-drag-width: Math.max(0px, header-actions.absolute-position.x - header-bar.absolute-position.x);
+    out property <length> header-drag-height: header-bar.height;
 
     callback close-clicked;
     callback toggle-lock;
@@ -53,8 +61,8 @@ export component TranslateHud inherits Window {
             spacing: 8px;
 
             // Minimal top bar
-            Rectangle {
-                height: 36px;
+            header-bar := Rectangle {
+                height: 46px;
                 border-radius: 10px;
                 background: Theme.header-bg;
 
@@ -81,8 +89,8 @@ export component TranslateHud inherits Window {
 
                         Text {
                             text: root.source-label != ""
-                                ? ("Translate · " + root.status-text + " · " + root.source-label)
-                                : ("Translate · " + root.status-text);
+                                ? ("Translate 窗口 · " + root.status-text + " · " + root.source-label)
+                                : ("Translate 窗口 · " + root.status-text);
                             color: Theme.text-primary;
                             font-size: 15px;
                             font-weight: 600;
@@ -91,98 +99,114 @@ export component TranslateHud inherits Window {
                         }
                     }
 
-                    HorizontalLayout {
-                        spacing: 6px;
+                    header-actions := HorizontalLayout {
+                        spacing: 8px;
                         alignment: end;
 
                         Rectangle {
-                            width: 56px;
-                            height: 26px;
+                            width: 66px;
+                            height: 34px;
                             y: (parent.height - self.height) / 2;
-                            border-radius: 8px;
+                            border-radius: 9px;
                             background: root.show-original
                                 ? (orig-touch.has-hover ? #285778 : #1e425c)
                                 : (orig-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+                            border-width: 1px;
+                            border-color: orig-touch.has-hover || root.show-original ? Theme.border-active : Theme.border-color;
                             orig-touch := TouchArea {
                                 clicked => { root.toggle-show-original(); }
                             }
                             Text {
                                 text: "原文";
                                 color: root.show-original ? #7dd3fc : Theme.text-secondary;
-                                font-size: 13px;
-                                font-weight: root.show-original ? 600 : 400;
+                                font-size: 15px;
+                                font-weight: 600;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
                         }
 
                         Rectangle {
-                            width: 56px;
-                            height: 26px;
+                            width: 66px;
+                            height: 34px;
                             y: (parent.height - self.height) / 2;
-                            border-radius: 8px;
+                            border-radius: 9px;
                             background: clr-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                            border-width: 1px;
+                            border-color: clr-touch.has-hover ? Theme.border-active : Theme.border-color;
                             clr-touch := TouchArea {
                                 clicked => { root.clear-clicked(); }
                             }
                             Text {
                                 text: "清空";
                                 color: Theme.text-primary;
-                                font-size: 13px;
+                                font-size: 15px;
+                                font-weight: 600;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
                         }
 
-                        Rectangle {
-                            width: 58px;
-                            height: 26px;
+                        lock-btn := Rectangle {
+                            width: 66px;
+                            height: 34px;
                             y: (parent.height - self.height) / 2;
-                            border-radius: 8px;
-                            background: lock-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                            border-radius: 9px;
+                            background: root.locked
+                                ? (lock-touch.has-hover ? #254466 : #1c324a)
+                                : (lock-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+                            border-width: 1px;
+                            border-color: lock-touch.has-hover || root.locked ? Theme.border-active : Theme.border-color;
                             lock-touch := TouchArea {
                                 clicked => { root.toggle-lock(); }
                             }
                             Text {
                                 text: root.locked ? "已锁" : "锁定";
-                                color: Theme.text-primary;
-                                font-size: 13px;
+                                color: root.locked ? #7dd3fc : Theme.text-primary;
+                                font-size: 15px;
+                                font-weight: 600;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
                         }
 
                         Rectangle {
-                            width: 48px;
-                            height: 26px;
+                            width: 66px;
+                            height: 34px;
                             y: (parent.height - self.height) / 2;
-                            border-radius: 8px;
+                            border-radius: 9px;
                             background: cfg-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                            border-width: 1px;
+                            border-color: cfg-touch.has-hover ? Theme.border-active : Theme.border-color;
                             cfg-touch := TouchArea {
                                 clicked => { root.settings-clicked(); }
                             }
                             Text {
                                 text: "设置";
                                 color: Theme.text-primary;
-                                font-size: 13px;
+                                font-size: 15px;
+                                font-weight: 600;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
                         }
 
                         Rectangle {
-                            width: 58px;
-                            height: 26px;
+                            width: 66px;
+                            height: 34px;
                             y: (parent.height - self.height) / 2;
-                            border-radius: 8px;
+                            border-radius: 9px;
                             background: close-touch.has-hover ? Theme.accent-danger-hover : Theme.accent-danger;
+                            border-width: 1px;
+                            border-color: close-touch.has-hover ? #fda4af : #f43f5e88;
                             close-touch := TouchArea {
                                 clicked => { root.close-clicked(); }
                             }
                             Text {
                                 text: "关闭";
                                 color: Theme.text-primary;
-                                font-size: 13px;
+                                font-size: 15px;
+                                font-weight: 600;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }

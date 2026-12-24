@@ -429,27 +429,27 @@ mod tests {
                 .on_drag_surface_pressed(move || d.set(d.get() + 1));
         }
 
-        // Click on title text in header (left side, non-interactive)
-        settings.surface.inject_pointer_moved(80.0, 50.0);
-        settings.surface.inject_pointer_pressed(80.0, 50.0);
-        settings.surface.inject_pointer_released(80.0, 50.0);
-        assert_eq!(settings_drag_hits.get(), 1, "empty settings header must trigger drag");
+        // Click on brand header in left sidebar (non-interactive)
+        settings.surface.inject_pointer_moved(80.0, 36.0);
+        settings.surface.inject_pointer_pressed(80.0, 36.0);
+        settings.surface.inject_pointer_released(80.0, 36.0);
+        assert_eq!(settings_drag_hits.get(), 1, "empty settings sidebar header must trigger drag");
 
-        // Click on empty area inside Flickable body (e.g. card padding / label on Tab 0)
-        settings.surface.inject_pointer_moved(60.0, 180.0);
-        settings.surface.inject_pointer_pressed(60.0, 180.0);
-        settings.surface.inject_pointer_released(60.0, 180.0);
+        // Click on empty area inside Flickable body (right content pane, e.g. GroupBox padding)
+        settings.surface.inject_pointer_moved(240.0, 180.0);
+        settings.surface.inject_pointer_pressed(240.0, 180.0);
+        settings.surface.inject_pointer_released(240.0, 180.0);
         assert_eq!(
             settings_drag_hits.get(),
             2,
             "empty space inside non-interactive Flickable body must trigger drag"
         );
 
-        // Click on Tab 1 ("音频设置") button -> switches tab, does NOT trigger drag
-        settings.surface.inject_pointer_moved(520.0, 56.0);
-        settings.surface.inject_pointer_pressed(520.0, 56.0);
-        settings.surface.inject_pointer_released(520.0, 56.0);
-        assert_eq!(settings_drag_hits.get(), 2, "tab button must NOT trigger drag");
+        // Click on Sidebar Nav Item 1 ("音频设置") -> switches tab, does NOT trigger drag
+        settings.surface.inject_pointer_moved(80.0, 144.0);
+        settings.surface.inject_pointer_pressed(80.0, 144.0);
+        settings.surface.inject_pointer_released(80.0, 144.0);
+        assert_eq!(settings_drag_hits.get(), 2, "sidebar nav item must NOT trigger drag");
         assert_eq!(settings.ui.get_active_tab(), 1);
 
         // Switch back to Tab 0 (tall content > 560px) and verify PointerScrolled triggers scroll redraw
@@ -578,6 +578,163 @@ mod tests {
         assert!(
             narrow_max <= 440.0 - 14.0 && narrow_width >= full_width * 0.85,
             "\"仅发送译文到VRC\" toggle overflowed/clipped at 440px width: span=[{narrow_min}..{narrow_max}] (visible_w={narrow_width:.1}px vs full_w={full_width:.1}px)"
+        );
+    }
+
+    #[test]
+    fn hud_header_drag_zone_tracks_live_button_edges_without_overlap() {
+        use std::cell::Cell;
+        let _ = VrcSlintPlatform::install();
+
+        // 1. SpeakHud: drag zone stops cleanly at `lock-btn` left edge and adapts on resize.
+        let mut speak = SpeakHudHost::new(840, 350).expect("create SpeakHudHost");
+        let _ = speak.surface.render_if_needed();
+        let speak_drag_hits = Rc::new(Cell::new(0u32));
+        let speak_lock_hits = Rc::new(Cell::new(0u32));
+        {
+            let d = Rc::clone(&speak_drag_hits);
+            speak.ui.on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+        {
+            let l = Rc::clone(&speak_lock_hits);
+            speak.ui.on_toggle_lock(move || l.set(l.get() + 1));
+        }
+
+        let sx = speak.ui.get_header_drag_x();
+        let sy = speak.ui.get_header_drag_y();
+        let sw = speak.ui.get_header_drag_width();
+        let sh = speak.ui.get_header_drag_height();
+        let s_mid_y = sy + sh * 0.5;
+        assert!(sw > 200.0 && sh >= 40.0, "Speak header drag rect invalid: ({sx}, {sy}, {sw}, {sh})");
+        assert!(
+            (sx + sw - speak.ui.get_lock_btn_x()).abs() <= 1.0,
+            "Speak header drag zone right edge ({}) must align with lock-btn left edge ({})",
+            sx + sw,
+            speak.ui.get_lock_btn_x()
+        );
+
+        // 2px inside right edge of drag zone -> triggers drag, NOT lock button.
+        speak.surface.inject_pointer_moved(sx + sw - 2.0, s_mid_y);
+        speak.surface.inject_pointer_pressed(sx + sw - 2.0, s_mid_y);
+        speak.surface.inject_pointer_released(sx + sw - 2.0, s_mid_y);
+        assert_eq!(speak_drag_hits.get(), 1);
+        assert_eq!(speak_lock_hits.get(), 0);
+
+        // 2px past right edge of drag zone -> hits lock button, NOT drag.
+        speak.surface.inject_pointer_moved(sx + sw + 2.0, s_mid_y);
+        speak.surface.inject_pointer_pressed(sx + sw + 2.0, s_mid_y);
+        speak.surface.inject_pointer_released(sx + sw + 2.0, s_mid_y);
+        assert_eq!(speak_drag_hits.get(), 1);
+        assert_eq!(speak_lock_hits.get(), 1);
+
+        // Resizing narrows the drag zone dynamically while keeping it aligned to lock-btn.
+        speak.surface.resize(560, 230);
+        let _ = speak.surface.render_if_needed();
+        let sw_narrow = speak.ui.get_header_drag_width();
+        assert!(sw_narrow < sw && sw_narrow > 100.0);
+        assert!((speak.ui.get_header_drag_x() + sw_narrow - speak.ui.get_lock_btn_x()).abs() <= 1.0);
+
+        // 2. TranslateHud: drag zone stops cleanly before the leftmost action button ("原文").
+        let mut tr = TranslateHudHost::new(960, 540).expect("create TranslateHudHost");
+        let _ = tr.surface.render_if_needed();
+        let tr_drag_hits = Rc::new(Cell::new(0u32));
+        let tr_orig_hits = Rc::new(Cell::new(0u32));
+        {
+            let d = Rc::clone(&tr_drag_hits);
+            tr.ui.on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+        {
+            let o = Rc::clone(&tr_orig_hits);
+            tr.ui.on_toggle_show_original(move || o.set(o.get() + 1));
+        }
+
+        let tx = tr.ui.get_header_drag_x();
+        let ty = tr.ui.get_header_drag_y();
+        let tw = tr.ui.get_header_drag_width();
+        let th = tr.ui.get_header_drag_height();
+        let t_mid_y = ty + th * 0.5;
+        assert!(tw > 200.0 && th >= 40.0, "Translate header drag rect invalid: ({tx}, {ty}, {tw}, {th})");
+
+        // 2px inside right edge -> drags window, does NOT toggle "原文".
+        tr.surface.inject_pointer_moved(tx + tw - 2.0, t_mid_y);
+        tr.surface.inject_pointer_pressed(tx + tw - 2.0, t_mid_y);
+        tr.surface.inject_pointer_released(tx + tw - 2.0, t_mid_y);
+        assert_eq!(tr_drag_hits.get(), 1);
+        assert_eq!(tr_orig_hits.get(), 0);
+
+        // 2px past right edge -> toggles "原文", does NOT drag window.
+        tr.surface.inject_pointer_moved(tx + tw + 2.0, t_mid_y);
+        tr.surface.inject_pointer_pressed(tx + tw + 2.0, t_mid_y);
+        tr.surface.inject_pointer_released(tx + tw + 2.0, t_mid_y);
+        assert_eq!(tr_drag_hits.get(), 1);
+        assert_eq!(tr_orig_hits.get(), 1);
+    }
+
+    #[test]
+    fn material_checkbox_in_vertical_layout_only_absorbs_clicks_over_box_and_label() {
+        use std::cell::Cell;
+        let _ = VrcSlintPlatform::install();
+
+        let mut settings = SettingsWindowHost::new(840, 720).expect("create SettingsWindowHost");
+        settings.ui.set_active_tab(2); // VR page with MaterialCheckBox inside VerticalLayout
+        let _ = settings.surface.render_if_needed();
+
+        let toggle_hits = Rc::new(Cell::new(0u32));
+        let drag_hits = Rc::new(Cell::new(0u32));
+        {
+            let t = Rc::clone(&toggle_hits);
+            settings
+                .ui
+                .on_toggle_vr_keyboard_default_open(move || t.set(t.get() + 1));
+        }
+        {
+            let d = Rc::clone(&drag_hits);
+            settings
+                .ui
+                .on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+
+        // Locate the checkbox row vertically by scanning along x = 250px (inside the checkbox box+label).
+        let mut checkbox_y = None;
+        let mut y = 220.0_f32;
+        while y <= 380.0 {
+            let before = toggle_hits.get();
+            settings.surface.inject_pointer_moved(250.0, y);
+            settings.surface.inject_pointer_pressed(250.0, y);
+            settings.surface.inject_pointer_released(250.0, y);
+            if toggle_hits.get() > before {
+                checkbox_y = Some(y);
+                break;
+            }
+            y += 8.0;
+        }
+        let cb_y = checkbox_y.expect("should find MaterialCheckBox hit row on VR settings page");
+
+        // Clicking on the checkbox itself toggles it and does not drag.
+        let drag_before_cb = drag_hits.get();
+        let toggle_before_cb = toggle_hits.get();
+        settings.surface.inject_pointer_moved(250.0, cb_y);
+        settings.surface.inject_pointer_pressed(250.0, cb_y);
+        settings.surface.inject_pointer_released(250.0, cb_y);
+        assert_eq!(toggle_hits.get(), toggle_before_cb + 1);
+        assert_eq!(drag_hits.get(), drag_before_cb);
+
+        // Clicking empty background far to the right of the checkbox label must NOT toggle it
+        // and must fall through to `bg-drag-touch` for VR panel dragging.
+        let drag_before_empty = drag_hits.get();
+        let toggle_before_empty = toggle_hits.get();
+        settings.surface.inject_pointer_moved(760.0, cb_y);
+        settings.surface.inject_pointer_pressed(760.0, cb_y);
+        settings.surface.inject_pointer_released(760.0, cb_y);
+        assert_eq!(
+            toggle_hits.get(),
+            toggle_before_empty,
+            "clicking empty space right of MaterialCheckBox must not toggle it"
+        );
+        assert_eq!(
+            drag_hits.get(),
+            drag_before_empty + 1,
+            "empty space right of MaterialCheckBox must allow VR drag-surface-pressed"
         );
     }
 }

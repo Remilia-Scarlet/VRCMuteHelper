@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { TabButton, ActionButton, ScrollbarTrack } from "components/settings_controls.slint";
+import { SidebarNavItem, ActionButton, ScrollbarTrack } from "components/settings_controls.slint";
 import { ModelsPage } from "settings/models_page.slint";
 import { AudioPage } from "settings/audio_page.slint";
 import { VrPage } from "settings/vr_page.slint";
@@ -104,8 +104,6 @@ export component SettingsWindow inherits Window {
     in property <bool> desktop-mode-active <=> desktop-page.desktop-mode-active;
     in property <bool> desktop-speak-visible <=> desktop-page.desktop-speak-visible;
     in property <bool> desktop-translate-visible <=> desktop-page.desktop-translate-visible;
-    in property <bool> desktop-click-through-locked <=> desktop-page.desktop-click-through-locked;
-    in property <string> desktop-lock-status-text <=> desktop-page.desktop-lock-status-text;
     in property <string> desktop-hotkey-speak <=> desktop-page.desktop-hotkey-speak;
     in property <string> desktop-hotkey-translate <=> desktop-page.desktop-hotkey-translate;
     in property <string> desktop-hotkey-click-through <=> desktop-page.desktop-hotkey-click-through;
@@ -135,7 +133,6 @@ export component SettingsWindow inherits Window {
     callback toggle-vr-keyboard-default-open <=> vr-page.toggle-vr-keyboard-default-open;
     callback save-config-clicked;
     callback toggle-desktop-hud <=> desktop-page.toggle-desktop-hud;
-    callback toggle-desktop-click-through <=> desktop-page.toggle-desktop-click-through;
     callback start-hotkey-record(int);
     callback clear-desktop-hotkey <=> desktop-page.clear-desktop-hotkey;
     callback reset-desktop-hotkeys <=> desktop-page.reset-desktop-hotkeys;
@@ -159,270 +156,361 @@ export component SettingsWindow inherits Window {
         }
     }
 
-    VerticalLayout {
-        padding: 18px;
-        spacing: 14px;
+    HorizontalLayout {
+        padding: 0px;
+        spacing: 0px;
 
-        // Top title + config path + tabs
+        // Left navigation sidebar (Slint Material Widgets Gallery style)
         Rectangle {
-            height: 76px;
-            border-radius: 12px;
-            background: Theme.header-bg;
-            border-width: 1px;
-            border-color: Theme.border-color;
+            width: 188px;
+            background: #171f2e;
 
-            HorizontalLayout {
+            // Right hairline divider (active nav item sits above it to merge seamlessly into main pane)
+            Rectangle {
+                x: parent.width - 1px;
+                y: 0px;
+                width: 1px;
+                height: parent.height;
+                background: Theme.border-color;
+            }
+
+            VerticalLayout {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
                 height: parent.height;
-                padding-left: 16px;
-                padding-right: 16px;
-                spacing: 14px;
-                alignment: space-between;
+                padding-top: 18px;
+                padding-bottom: 14px;
+                spacing: 0px;
 
+                // App brand header
                 VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
+                    padding-left: 18px;
+                    padding-right: 14px;
+                    padding-bottom: 16px;
                     spacing: 4px;
 
-                    HorizontalLayout {
-                        spacing: 10px;
-                        alignment: start;
-
-                        Text {
-                            text: "VRCMuteHelper 控制台";
-                            color: Theme.text-primary;
-                            font-size: 20px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-
-                        if root.update-available : Rectangle {
-                            height: 24px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 12px;
-                            background: root.update-ready
-                                ? (upd-touch.has-hover ? #1f4d35 : #163b28)
-                                : (upd-touch.has-hover ? #522634 : #3d1c27);
-                            border-width: 1px;
-                            border-color: root.update-ready ? Theme.status-ok : Theme.accent-danger;
-
-                            upd-touch := TouchArea {
-                                clicked => { root.update-badge-clicked(); }
-                            }
-
-                            HorizontalLayout {
-                                padding-left: 9px;
-                                padding-right: 9px;
-                                spacing: 5px;
-                                alignment: center;
-
-                                Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 3px;
-                                    background: root.update-ready ? Theme.status-ok : Theme.accent-danger;
-                                }
-
-                                Text {
-                                    text: root.update-badge-text;
-                                    color: root.update-ready ? #86efac : #fda4af;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
+                    Text {
+                        text: "VRCMuteHelper";
+                        color: Theme.text-primary;
+                        font-size: 18px;
+                        font-weight: 700;
+                        overflow: elide;
                     }
 
                     Text {
-                        text: root.config-path;
+                        text: "控制台";
                         color: Theme.text-muted;
                         font-size: 12px;
-                        overflow: elide;
+                    }
+
+                    if root.update-available : Rectangle {
+                        height: 24px;
+                        border-radius: 12px;
+                        background: root.update-ready
+                            ? (upd-touch.has-hover ? #1f4d35 : #163b28)
+                            : (upd-touch.has-hover ? #522634 : #3d1c27);
+                        border-width: 1px;
+                        border-color: root.update-ready ? Theme.status-ok : Theme.accent-danger;
+
+                        upd-touch := TouchArea {
+                            clicked => { root.update-badge-clicked(); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            spacing: 5px;
+                            alignment: center;
+
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: root.update-ready ? Theme.status-ok : Theme.accent-danger;
+                            }
+
+                            Text {
+                                text: root.update-badge-text;
+                                color: root.update-ready ? #86efac : #fda4af;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: end;
-
-                    TabButton {
-                        width: 86px;
-                        y: (parent.height - self.height) / 2;
-                        label: "模型设置";
-                        active: root.active-tab == 0;
-                        clicked => {
-                            if (root.desktop-recording-slot != -1) {
-                                root.start-hotkey-record(-1);
-                            }
-                            root.active-tab = 0;
-                            body-flick.content-y = 0px;
+                // Vertical navigation list
+                SidebarNavItem {
+                    label: "模型设置";
+                    active: root.active-tab == 0;
+                    clicked => {
+                        if (root.desktop-recording-slot != -1) {
+                            root.start-hotkey-record(-1);
                         }
+                        root.active-tab = 0;
+                        body-flick.content-y = 0px;
                     }
+                }
 
-                    TabButton {
-                        width: 86px;
-                        y: (parent.height - self.height) / 2;
-                        label: "音频设置";
-                        active: root.active-tab == 1;
-                        clicked => {
-                            if (root.desktop-recording-slot != -1) {
-                                root.start-hotkey-record(-1);
-                            }
-                            root.active-tab = 1;
-                            body-flick.content-y = 0px;
+                SidebarNavItem {
+                    label: "音频设置";
+                    active: root.active-tab == 1;
+                    clicked => {
+                        if (root.desktop-recording-slot != -1) {
+                            root.start-hotkey-record(-1);
                         }
+                        root.active-tab = 1;
+                        body-flick.content-y = 0px;
                     }
+                }
 
-                    TabButton {
-                        width: 108px;
-                        y: (parent.height - self.height) / 2;
-                        label: "VR模式设置";
-                        active: root.active-tab == 2;
-                        clicked => {
-                            if (root.desktop-recording-slot != -1) {
-                                root.start-hotkey-record(-1);
-                            }
-                            root.active-tab = 2;
-                            root.anchor-mode-dropdown-open = false;
-                            body-flick.content-y = 0px;
+                SidebarNavItem {
+                    label: "VR 模式设置";
+                    active: root.active-tab == 2;
+                    clicked => {
+                        if (root.desktop-recording-slot != -1) {
+                            root.start-hotkey-record(-1);
                         }
+                        root.active-tab = 2;
+                        root.anchor-mode-dropdown-open = false;
+                        body-flick.content-y = 0px;
                     }
+                }
 
-                    TabButton {
-                        width: 118px;
-                        y: (parent.height - self.height) / 2;
-                        label: "桌面模式设置";
-                        active: root.active-tab == 3;
-                        clicked => {
-                            root.active-tab = 3;
-                            body-flick.content-y = 0px;
+                SidebarNavItem {
+                    label: "桌面模式设置";
+                    active: root.active-tab == 3;
+                    clicked => {
+                        root.active-tab = 3;
+                        body-flick.content-y = 0px;
+                    }
+                }
+
+                // Empty flexible space (drags VR overlay when pressed)
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: transparent;
+                }
+
+                // Config path footer (fixed compact height so spacer takes all excess height)
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: 54px;
+                    background: transparent;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        padding-left: 16px;
+                        padding-right: 14px;
+                        spacing: 5px;
+                        alignment: end;
+
+                        Rectangle {
+                            height: 1px;
+                            background: #25334a;
                         }
-                    }
 
-                    if root.vr-overlay-visible : ActionButton {
-                        width: 58px;
-                        height: 36px;
-                        y: (parent.height - self.height) / 2;
-                        label: "关闭";
-                        base-color: Theme.accent-danger;
-                        hover-color: Theme.accent-danger-hover;
-                        clicked => { root.close-vr-overlay(); }
+                        Text {
+                            text: "配置文件";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: root.config-path;
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
                     }
                 }
             }
         }
 
-        // Scrollable middle body so the bottom footer action bar is ALWAYS pinned and visible
-        body-box := Rectangle {
-            vertical-stretch: 1;
-            clip: true;
+        // Right main content pane
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: 22px;
+            padding-right: 18px;
+            padding-top: 16px;
+            padding-bottom: 14px;
+            spacing: 12px;
 
-            body-flick := Flickable {
-                x: 0px;
-                y: 0px;
-                width: parent.width - 18px;
-                height: parent.height;
-                interactive: false;
-                content-width: self.width;
-                content-height: root.active-tab == 0 ? models-page.preferred-height
-                    : root.active-tab == 1 ? audio-page.preferred-height
-                    : root.active-tab == 2 ? vr-page.preferred-height
-                    : desktop-page.preferred-height;
+            // Page header bar (matches Material Gallery right-pane header)
+            HorizontalLayout {
+                height: 36px;
+                spacing: 12px;
+                alignment: space-between;
 
-                models-page := ModelsPage {
-                    visible: root.active-tab == 0;
-                    width: body-flick.width;
-                    status-banner <=> root.status-banner;
-                    status-banner-level <=> root.status-banner-level;
-                    show-apikey-tutorial <=> root.show-apikey-tutorial;
-                    show-translate-mode-dialog <=> root.show-translate-mode-dialog;
-                    open-bailian-console => { root.open-bailian-console(); }
-                    open-usage-details => {
-                        root.show-usage-details-dialog = true;
-                        root.usage-details-scope-changed(root.usage-details-scope);
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.active-tab == 0 ? "模型设置"
+                        : root.active-tab == 1 ? "音频设置"
+                        : root.active-tab == 2 ? "VR 模式设置"
+                        : "桌面模式设置";
+                    color: Theme.text-primary;
+                    font-size: 22px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.active-tab == 3 : Rectangle {
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 13px;
+                    background: root.desktop-mode-active ? #163a2a : #1c2638;
+                    border-width: 1px;
+                    border-color: root.desktop-mode-active ? #22c55e66 : Theme.border-color;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text {
+                            text: root.desktop-mode-active ? "桌面模式运行中" : "当前处于 VR 模式";
+                            color: root.desktop-mode-active ? Theme.status-ok : Theme.text-secondary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
                     }
                 }
 
-                audio-page := AudioPage {
-                    visible: root.active-tab == 1;
-                    width: body-flick.width;
-                }
-
-                vr-page := VrPage {
-                    visible: root.active-tab == 2;
-                    width: body-flick.width;
-                    anchor-mode-dropdown-open <=> root.anchor-mode-dropdown-open;
-                    desktop-edit-translate-mode: root.desktop-edit-translate-mode;
-                    desktop-edit-translate-mode-changed(idx) => { root.desktop-edit-translate-mode-changed(idx); }
-                    show-binding-help-dialog <=> root.show-binding-help-dialog;
-                    open-steamvr-bindings => { root.open-steamvr-bindings(); }
-                }
-
-                desktop-page := DesktopPage {
-                    visible: root.active-tab == 3;
-                    width: body-flick.width;
-                    desktop-recording-slot: root.desktop-recording-slot;
-                    desktop-edit-translate-mode: root.desktop-edit-translate-mode;
-                    desktop-edit-translate-mode-changed(idx) => { root.desktop-edit-translate-mode-changed(idx); }
-                    start-hotkey-record(slot) => { root.start-hotkey-record(slot); }
+                if root.vr-overlay-visible : ActionButton {
+                    width: 68px;
+                    height: 32px;
+                    y: (parent.height - self.height) / 2;
+                    label: "关闭";
+                    base-color: Theme.accent-danger;
+                    hover-color: Theme.accent-danger-hover;
+                    clicked => { root.close-vr-overlay(); }
                 }
             }
 
-            body-sb := ScrollbarTrack {
-                x: parent.width - 12px;
-                y: 0px;
-                height: parent.height;
-                content-height: body-flick.content-height;
-                view-height: body-flick.height;
-                viewport-y <=> body-flick.content-y;
+            // Scrollable middle body so the bottom footer action bar is ALWAYS pinned and visible
+            body-box := Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                body-flick := Flickable {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    interactive: false;
+                    content-width: self.width;
+                    content-height: root.active-tab == 0 ? models-page.preferred-height
+                        : root.active-tab == 1 ? audio-page.preferred-height
+                        : root.active-tab == 2 ? vr-page.preferred-height
+                        : desktop-page.preferred-height;
+
+                    models-page := ModelsPage {
+                        visible: root.active-tab == 0;
+                        width: body-flick.width;
+                        status-banner <=> root.status-banner;
+                        status-banner-level <=> root.status-banner-level;
+                        show-apikey-tutorial <=> root.show-apikey-tutorial;
+                        show-translate-mode-dialog <=> root.show-translate-mode-dialog;
+                        open-bailian-console => { root.open-bailian-console(); }
+                        open-usage-details => {
+                            root.show-usage-details-dialog = true;
+                            root.usage-details-scope-changed(root.usage-details-scope);
+                        }
+                    }
+
+                    audio-page := AudioPage {
+                        visible: root.active-tab == 1;
+                        width: body-flick.width;
+                    }
+
+                    vr-page := VrPage {
+                        visible: root.active-tab == 2;
+                        width: body-flick.width;
+                        anchor-mode-dropdown-open <=> root.anchor-mode-dropdown-open;
+                        desktop-edit-translate-mode: root.desktop-edit-translate-mode;
+                        desktop-edit-translate-mode-changed(idx) => { root.desktop-edit-translate-mode-changed(idx); }
+                        show-binding-help-dialog <=> root.show-binding-help-dialog;
+                        open-steamvr-bindings => { root.open-steamvr-bindings(); }
+                    }
+
+                    desktop-page := DesktopPage {
+                        visible: root.active-tab == 3;
+                        width: body-flick.width;
+                        desktop-recording-slot: root.desktop-recording-slot;
+                        desktop-edit-translate-mode: root.desktop-edit-translate-mode;
+                        desktop-edit-translate-mode-changed(idx) => { root.desktop-edit-translate-mode-changed(idx); }
+                        start-hotkey-record(slot) => { root.start-hotkey-record(slot); }
+                    }
+                }
+
+                body-sb := ScrollbarTrack {
+                    x: parent.width - 10px;
+                    y: 0px;
+                    height: parent.height;
+                    content-height: body-flick.content-height;
+                    view-height: body-flick.height;
+                    viewport-y <=> body-flick.content-y;
+                }
             }
-        }
 
-        // Bottom footer action bar
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: space-between;
-
-            Text {
-                horizontal-stretch: 1;
-                text: root.status-banner;
-                color: root.status-banner-level == 1 ? Theme.status-ok
-                    : root.status-banner-level == 3 ? Theme.status-err
-                    : Theme.text-secondary;
-                font-size: 14px;
-                vertical-alignment: center;
-                overflow: elide;
+            Rectangle {
+                height: 1px;
+                background: #1e2a3f;
             }
 
-            if root.active-tab == 2 || root.active-tab == 3 : ActionButton {
-                width: 96px;
-                label: "保存配置";
-                base-color: Theme.accent-primary;
-                hover-color: Theme.accent-primary-hover;
-                label-color: #09101a;
-                clicked => { root.save-config-clicked(); }
-            }
+            // Bottom footer action bar
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
 
-            if root.active-tab == 1 : ActionButton {
-                width: 146px;
-                label: "保存并切换音频";
-                base-color: Theme.accent-primary;
-                hover-color: Theme.accent-primary-hover;
-                label-color: #09101a;
-                clicked => { root.save-audio-clicked(); }
-            }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status-banner;
+                    color: root.status-banner-level == 1 ? Theme.status-ok
+                        : root.status-banner-level == 3 ? Theme.status-err
+                        : Theme.text-secondary;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
 
-            if root.active-tab == 0 : ActionButton {
-                width: 132px;
-                label: "保存并热生效";
-                base-color: Theme.accent-primary;
-                hover-color: Theme.accent-primary-hover;
-                label-color: #09101a;
-                clicked => { root.save-models-clicked(); }
+                if root.active-tab == 2 || root.active-tab == 3 : ActionButton {
+                    width: 104px;
+                    height: 36px;
+                    label: "保存配置";
+                    base-color: Theme.accent-primary;
+                    hover-color: Theme.accent-primary-hover;
+                    label-color: #09101a;
+                    clicked => { root.save-config-clicked(); }
+                }
+
+                if root.active-tab == 1 : ActionButton {
+                    width: 148px;
+                    height: 36px;
+                    label: "保存并切换音频";
+                    base-color: Theme.accent-primary;
+                    hover-color: Theme.accent-primary-hover;
+                    label-color: #09101a;
+                    clicked => { root.save-audio-clicked(); }
+                }
+
+                if root.active-tab == 0 : ActionButton {
+                    width: 136px;
+                    height: 36px;
+                    label: "保存并热生效";
+                    base-color: Theme.accent-primary;
+                    hover-color: Theme.accent-primary-hover;
+                    label-color: #09101a;
+                    clicked => { root.save-models-clicked(); }
+                }
             }
         }
     }

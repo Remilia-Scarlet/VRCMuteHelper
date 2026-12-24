@@ -1,5 +1,5 @@
 import { Theme } from "../theme.slint";
-import { ActionButton, EditTranslateTiming } from "../components/settings_controls.slint";
+import { GroupBox, ActionButton, MaterialCheckBox, EditTranslateTiming } from "../components/settings_controls.slint";
 
 export component VrPage inherits VerticalLayout {
     in-out property <int> anchor-mode: 0; // 0=相对VRC世界固定, 1=相对头显画面固定
@@ -22,49 +22,105 @@ export component VrPage inherits VerticalLayout {
     callback toggle-vr-keyboard-default-open;
     callback desktop-edit-translate-mode-changed(int);
 
-    spacing: 12px;
+    spacing: 14px;
 
-    // Window Settings Card
-    Rectangle {
-        border-radius: 12px;
-        background: Theme.card-bg;
-        border-width: 1px;
-        border-color: Theme.border-color;
+    // Window Settings GroupBox
+    GroupBox {
+        title: "窗口设置";
 
-        VerticalLayout {
-            padding: 14px;
+        HorizontalLayout {
             spacing: 10px;
 
             Text {
-                text: "窗口设置";
-                color: Theme.text-primary;
-                font-size: 16px;
-                font-weight: 700;
+                width: 96px;
+                text: "窗口固定方式";
+                color: Theme.text-secondary;
+                font-size: 13px;
+                vertical-alignment: center;
             }
 
-            HorizontalLayout {
-                spacing: 10px;
+            // Material outlined ComboBox trigger
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 36px;
+                border-radius: 5px;
+                background: #0d1320;
+                border-width: root.anchor-mode-dropdown-open ? 1.5px : 1px;
+                border-color: root.anchor-mode-dropdown-open || anchor-dd-touch.has-hover ? Theme.border-active : Theme.border-color;
 
-                Text {
-                    width: 104px;
-                    text: "窗口固定方式";
-                    color: Theme.text-secondary;
-                    font-size: 14px;
-                    vertical-alignment: center;
+                anchor-dd-touch := TouchArea {
+                    clicked => {
+                        root.anchor-mode-dropdown-open = !root.anchor-mode-dropdown-open;
+                    }
                 }
 
-                // ComboBox trigger for window anchor mode
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: 36px;
-                    border-radius: 7px;
-                    background: #0d1320;
-                    border-width: 1px;
-                    border-color: root.anchor-mode-dropdown-open || anchor-dd-touch.has-hover ? Theme.border-active : Theme.border-color;
+                HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
 
-                    anchor-dd-touch := TouchArea {
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.anchor-mode == 0 ? "相对VRC世界固定" : "相对头显画面固定";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Path {
+                        width: 14px;
+                        height: 14px;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 14;
+                        viewbox-height: 14;
+                        stroke: Theme.text-secondary;
+                        stroke-width: 1.8px;
+                        fill: transparent;
+                        commands: root.anchor-mode-dropdown-open ? "M 2.5 9 L 7 4.5 L 11.5 9" : "M 2.5 5 L 7 9.5 L 11.5 5";
+                    }
+                }
+            }
+
+            if root.anchor-mode == 0 : ActionButton {
+                width: 128px;
+                height: 36px;
+                label: "重新锚定到眼前";
+                base-color: #1c324a;
+                hover-color: #254466;
+                label-color: #7dd3fc;
+                clicked => { root.recenter-world-anchor(); }
+            }
+        }
+
+        if root.anchor-mode-dropdown-open : Rectangle {
+            border-radius: 6px;
+            background: #0b101b;
+            border-width: 1px;
+            border-color: Theme.border-active;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 4px;
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 5px;
+                    background: root.anchor-mode == 0 ? #38bdf82e
+                        : (anchor-opt0-touch.has-hover ? #1d2739 : transparent);
+
+                    anchor-opt0-touch := TouchArea {
                         clicked => {
-                            root.anchor-mode-dropdown-open = !root.anchor-mode-dropdown-open;
+                            root.anchor-mode = 0;
+                            root.anchor-mode-dropdown-open = false;
+                            root.anchor-mode-changed(0);
                         }
                     }
 
@@ -73,427 +129,304 @@ export component VrPage inherits VerticalLayout {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        spacing: 8px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
 
                         Text {
-                            horizontal-stretch: 1;
-                            text: root.anchor-mode == 0 ? "相对VRC世界固定" : "相对头显画面固定";
+                            text: "相对VRC世界固定";
                             color: Theme.text-primary;
-                            font-size: 14px;
+                            font-size: 13px;
                             font-weight: 600;
                             vertical-alignment: center;
                         }
+                        Text {
+                            text: "默认 · 转头时面板保持在世界中固定";
+                            color: Theme.status-ok;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 5px;
+                    background: root.anchor-mode == 1 ? #38bdf82e
+                        : (anchor-opt1-touch.has-hover ? #1d2739 : transparent);
+
+                    anchor-opt1-touch := TouchArea {
+                        clicked => {
+                            root.anchor-mode = 1;
+                            root.anchor-mode-dropdown-open = false;
+                            root.anchor-mode-changed(1);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
 
                         Text {
-                            width: 14px;
-                            text: root.anchor-mode-dropdown-open ? "▲" : "▼";
-                            color: Theme.text-secondary;
-                            font-size: 11px;
-                            horizontal-alignment: center;
+                            text: "相对头显画面固定";
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
                             vertical-alignment: center;
                         }
+                        Text {
+                            text: "随玩家转头同步移动";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
                     }
-                }
-
-                if root.anchor-mode == 0 : ActionButton {
-                    width: 132px;
-                    height: 36px;
-                    label: "重新锚定到眼前";
-                    base-color: #1c324a;
-                    hover-color: #254466;
-                    label-color: #7dd3fc;
-                    clicked => { root.recenter-world-anchor(); }
                 }
             }
+        }
 
-            // Inline ComboBox dropdown options
-            if root.anchor-mode-dropdown-open : Rectangle {
-                border-radius: 8px;
-                background: #0b101b;
-                border-width: 1px;
-                border-color: Theme.border-active;
+        Text {
+            text: root.anchor-mode == 0
+                ? "面板固定在摄像机所在的世界空间中，转头时面板保持在世界中相对固定（打开窗口时自动锚定在当前视野前方）"
+                : "面板固定在头显视野中的相对位置，玩家转头时面板随视野同步移动";
+            color: Theme.text-muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
 
-                VerticalLayout {
-                    padding: 6px;
-                    spacing: 4px;
+        Rectangle {
+            height: 1px;
+            background: #253044;
+        }
 
-                    Rectangle {
-                        height: 36px;
-                        border-radius: 6px;
-                        background: root.anchor-mode == 0 ? #38bdf82e
-                            : (anchor-opt0-touch.has-hover ? #1d2739 : transparent);
+        HorizontalLayout {
+            spacing: 10px;
 
-                        anchor-opt0-touch := TouchArea {
-                            clicked => {
-                                root.anchor-mode = 0;
-                                root.anchor-mode-dropdown-open = false;
-                                root.anchor-mode-changed(0);
-                            }
-                        }
+            ActionButton {
+                horizontal-stretch: 1;
+                height: 36px;
+                label: "重置 Speak 窗口";
+                clicked => { root.reset-hud-pose(0); }
+            }
 
-                        HorizontalLayout {
-                            x: 0px;
-                            y: 0px;
-                            width: parent.width;
-                            height: parent.height;
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 10px;
-                            alignment: space-between;
+            ActionButton {
+                horizontal-stretch: 1;
+                height: 36px;
+                label: "重置 Translate 窗口";
+                clicked => { root.reset-hud-pose(1); }
+            }
+        }
+    }
 
-                            Text {
-                                text: "相对VRC世界固定";
-                                color: Theme.text-primary;
-                                font-size: 14px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: "默认 · 转头时面板保持在世界中固定";
-                                color: Theme.status-ok;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
+    // VR Virtual Keyboard & Speak Editing GroupBox
+    GroupBox {
+        title: "Speak 键盘与编辑设置";
 
-                    Rectangle {
-                        height: 36px;
-                        border-radius: 6px;
-                        background: root.anchor-mode == 1 ? #38bdf82e
-                            : (anchor-opt1-touch.has-hover ? #1d2739 : transparent);
+        VerticalLayout {
+            spacing: 4px;
 
-                        anchor-opt1-touch := TouchArea {
-                            clicked => {
-                                root.anchor-mode = 1;
-                                root.anchor-mode-dropdown-open = false;
-                                root.anchor-mode-changed(1);
-                            }
-                        }
-
-                        HorizontalLayout {
-                            x: 0px;
-                            y: 0px;
-                            width: parent.width;
-                            height: parent.height;
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 10px;
-                            alignment: space-between;
-
-                            Text {
-                                text: "相对头显画面固定";
-                                color: Theme.text-primary;
-                                font-size: 14px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: "随玩家转头同步移动";
-                                color: Theme.text-secondary;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
+            MaterialCheckBox {
+                checked: root.vr-keyboard-default-open;
+                label: "打开 Speak 窗口时默认展开虚拟键盘";
+                toggled => { root.toggle-vr-keyboard-default-open(); }
             }
 
             Text {
-                text: root.anchor-mode == 0
-                    ? "面板固定在摄像机所在的世界空间中，转头时面板保持在世界中相对固定（打开窗口时自动锚定在当前视野前方）"
-                    : "面板固定在头显视野中的相对位置，玩家转头时面板随视野同步移动";
+                text: "开启后，每次打开 Speak 窗口时底部虚拟键盘会自动展开。";
                 color: Theme.text-muted;
                 font-size: 12px;
                 wrap: word-wrap;
             }
+        }
 
-            Rectangle {
-                height: 1px;
-                background: #253044;
-            }
+        Rectangle {
+            height: 1px;
+            background: #253044;
+        }
 
-            HorizontalLayout {
-                spacing: 10px;
-
-                ActionButton {
-                    horizontal-stretch: 1;
-                    height: 36px;
-                    label: "重置语音转文字窗口";
-                    clicked => { root.reset-hud-pose(0); }
-                }
-
-                ActionButton {
-                    horizontal-stretch: 1;
-                    height: 36px;
-                    label: "重置翻译窗口";
-                    clicked => { root.reset-hud-pose(1); }
-                }
-            }
+        EditTranslateTiming {
+            vr: true;
+            mode: root.desktop-edit-translate-mode;
+            mode-changed(idx) => { root.desktop-edit-translate-mode-changed(idx); }
         }
     }
 
-    // VR Virtual Keyboard & Speak Editing Card
-    Rectangle {
-        border-radius: 12px;
-        background: Theme.card-bg;
-        border-width: 1px;
-        border-color: Theme.border-color;
+    // SteamVR Binding Settings GroupBox
+    GroupBox {
+        title: "绑定设置";
 
-        VerticalLayout {
-            padding: 14px;
-            spacing: 10px;
+        Rectangle {
+            border-radius: 6px;
+            background: #0d1320;
+            border-width: 1px;
+            border-color: Theme.border-color;
 
-            Text {
-                text: "Speak 键盘与编辑设置";
-                color: Theme.text-primary;
-                font-size: 16px;
-                font-weight: 700;
-            }
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
 
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: space-between;
-
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 3px;
-
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: space-between;
                     Text {
-                        text: "打开 Speak 窗口时默认展开虚拟键盘";
-                        color: Theme.text-primary;
-                        font-size: 14px;
+                        text: "开关 Speak 窗口";
+                        color: Theme.text-secondary;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.binding-speak;
+                        color: root.binding-speak == "未绑定" ? Theme.text-muted : Theme.accent-primary;
+                        font-size: 13px;
                         font-weight: 600;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
+                }
 
+                Rectangle { height: 1px; background: #1c2638; }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: space-between;
                     Text {
-                        text: "开启后，每次打开 Speak 窗口时底部虚拟键盘会自动展开（不受「自动发送」开关影响）；关闭时默认收起，点击 Speak 底部「键盘」按钮随时展开/收起。";
-                        color: Theme.text-muted;
-                        font-size: 12px;
-                        wrap: word-wrap;
+                        text: "开关 Translate 窗口";
+                        color: Theme.text-secondary;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.binding-translate;
+                        color: root.binding-translate == "未绑定" ? Theme.text-muted : Theme.accent-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
 
-                ActionButton {
-                    width: 96px;
-                    height: 34px;
-                    y: (parent.height - self.height) / 2;
-                    label: root.vr-keyboard-default-open ? "默认展开" : "默认收起";
-                    base-color: root.vr-keyboard-default-open ? Theme.accent-primary : Theme.accent-neutral;
-                    hover-color: root.vr-keyboard-default-open ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
-                    label-color: root.vr-keyboard-default-open ? #09101a : Theme.text-primary;
-                    clicked => { root.toggle-vr-keyboard-default-open(); }
+                Rectangle { height: 1px; background: #1c2638; }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: space-between;
+                    Text {
+                        text: "HUD 交互（点击 / 拖拽 / 缩放）";
+                        color: Theme.text-secondary;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.binding-click;
+                        color: root.binding-click == "未绑定" ? Theme.text-muted : Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
-            }
 
-            Rectangle {
-                height: 1px;
-                background: #253044;
-            }
+                Rectangle { height: 1px; background: #1c2638; }
 
-            EditTranslateTiming {
-                vr: true;
-                mode: root.desktop-edit-translate-mode;
-                mode-changed(idx) => { root.desktop-edit-translate-mode-changed(idx); }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: space-between;
+                    Text {
+                        text: "HUD 页面滚动（摇杆）";
+                        color: Theme.text-secondary;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.binding-scroll;
+                        color: root.binding-scroll == "未绑定" ? Theme.text-muted : Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
             }
         }
-    }
 
-    // SteamVR Binding Settings Card
-    Rectangle {
-        border-radius: 12px;
-        background: Theme.card-bg;
-        border-width: 1px;
-        border-color: Theme.border-color;
-
-        VerticalLayout {
-            padding: 14px;
+        HorizontalLayout {
             spacing: 10px;
 
-            Text {
-                text: "绑定设置";
-                color: Theme.text-primary;
-                font-size: 16px;
-                font-weight: 700;
+            ActionButton {
+                horizontal-stretch: 1;
+                height: 36px;
+                label: "打开SteamVR绑定页面";
+                base-color: #1c324a;
+                hover-color: #254466;
+                label-color: #7dd3fc;
+                clicked => { root.open-steamvr-bindings(); }
             }
 
-            Rectangle {
-                border-radius: 8px;
-                background: #0d1320;
-                border-width: 1px;
-                border-color: Theme.border-color;
-
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: 8px;
-
-                    HorizontalLayout {
-                        spacing: 12px;
-                        alignment: space-between;
-                        Text {
-                            text: "开关语音转文字窗口";
-                            color: Theme.text-secondary;
-                            font-size: 14px;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: root.binding-speak;
-                            color: root.binding-speak == "未绑定" ? Theme.text-muted : Theme.accent-primary;
-                            font-size: 14px;
-                            font-weight: 600;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #1c2638; }
-
-                    HorizontalLayout {
-                        spacing: 12px;
-                        alignment: space-between;
-                        Text {
-                            text: "开关翻译窗口";
-                            color: Theme.text-secondary;
-                            font-size: 14px;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: root.binding-translate;
-                            color: root.binding-translate == "未绑定" ? Theme.text-muted : Theme.accent-primary;
-                            font-size: 14px;
-                            font-weight: 600;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #1c2638; }
-
-                    HorizontalLayout {
-                        spacing: 12px;
-                        alignment: space-between;
-                        Text {
-                            text: "HUD 交互（点击 / 拖拽 / 缩放）";
-                            color: Theme.text-secondary;
-                            font-size: 14px;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: root.binding-click;
-                            color: root.binding-click == "未绑定" ? Theme.text-muted : Theme.text-primary;
-                            font-size: 14px;
-                            font-weight: 600;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #1c2638; }
-
-                    HorizontalLayout {
-                        spacing: 12px;
-                        alignment: space-between;
-                        Text {
-                            text: "HUD 页面滚动（摇杆）";
-                            color: Theme.text-secondary;
-                            font-size: 14px;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: root.binding-scroll;
-                            color: root.binding-scroll == "未绑定" ? Theme.text-muted : Theme.text-primary;
-                            font-size: 14px;
-                            font-weight: 600;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 10px;
-
-                ActionButton {
-                    horizontal-stretch: 1;
-                    height: 36px;
-                    label: "打开SteamVR绑定页面";
-                    base-color: #1c324a;
-                    hover-color: #254466;
-                    label-color: #7dd3fc;
-                    clicked => { root.open-steamvr-bindings(); }
-                }
-
-                ActionButton {
-                    width: 66px;
-                    height: 36px;
-                    label: "?";
-                    base-color: root.show-binding-help-dialog ? Theme.accent-primary : Theme.accent-neutral;
-                    hover-color: root.show-binding-help-dialog ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
-                    label-color: root.show-binding-help-dialog ? #09101a : Theme.text-primary;
-                    clicked => {
-                        root.show-binding-help-dialog = true;
-                    }
+            ActionButton {
+                width: 64px;
+                height: 36px;
+                label: "?";
+                base-color: root.show-binding-help-dialog ? Theme.accent-primary : Theme.accent-neutral;
+                hover-color: root.show-binding-help-dialog ? Theme.accent-primary-hover : Theme.accent-neutral-hover;
+                label-color: root.show-binding-help-dialog ? #09101a : Theme.text-primary;
+                clicked => {
+                    root.show-binding-help-dialog = true;
                 }
             }
         }
     }
 
-    // Startup Settings Card (SteamVR Auto-Launch)
-    Rectangle {
-        border-radius: 12px;
-        background: Theme.card-bg;
-        border-width: 1px;
-        border-color: Theme.border-color;
+    // Startup Settings GroupBox (SteamVR Auto-Launch)
+    GroupBox {
+        title: "启动设置";
 
         VerticalLayout {
-            padding: 14px;
-            spacing: 8px;
+            spacing: 4px;
 
             HorizontalLayout {
                 spacing: 10px;
                 alignment: space-between;
 
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 3px;
-
-                    Text {
-                        text: "随 SteamVR 自动启动";
-                        color: Theme.text-primary;
-                        font-size: 15px;
-                        font-weight: 700;
-                    }
-
-                    Text {
-                        text: root.steamvr-connected
-                            ? "开启后，启动 SteamVR 时会自动启动 VRCMuteHelper（与 SteamVR 启动叠加界面列表同步）"
-                            : "请先启动 SteamVR 后即可在此开启或关闭自动启动";
-                        color: Theme.text-muted;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
+                MaterialCheckBox {
+                    enabled: root.steamvr-connected;
+                    checked: root.steamvr-connected && root.steamvr-auto-launch;
+                    label: "随 SteamVR 自动启动";
+                    toggled => { root.toggle-steamvr-auto-launch(); }
                 }
 
-                ActionButton {
-                    width: 96px;
-                    height: 34px;
-                    y: (parent.height - self.height) / 2;
-                    label: !root.steamvr-connected ? "未连接" : (root.steamvr-auto-launch ? "已开启" : "已关闭");
-                    base-color: root.steamvr-connected && root.steamvr-auto-launch ? #1e4635 : Theme.accent-neutral;
-                    hover-color: root.steamvr-connected && root.steamvr-auto-launch ? #275e47 : Theme.accent-neutral-hover;
-                    clicked => { root.toggle-steamvr-auto-launch(); }
+                Text {
+                    text: !root.steamvr-connected ? "未连接 SteamVR" : (root.steamvr-auto-launch ? "已开启" : "已关闭");
+                    color: !root.steamvr-connected ? Theme.text-muted : (root.steamvr-auto-launch ? Theme.status-ok : Theme.text-secondary);
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
                 }
+            }
+
+            Text {
+                text: root.steamvr-connected
+                    ? "开启后，启动 SteamVR 时会自动启动 VRCMuteHelper（与 SteamVR 启动叠加界面列表同步）"
+                    : "请先启动 SteamVR 后即可在此开启或关闭自动启动";
+                color: Theme.text-muted;
+                font-size: 12px;
+                wrap: word-wrap;
             }
         }
     }

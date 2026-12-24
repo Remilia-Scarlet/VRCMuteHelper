@@ -51,7 +51,35 @@
 
 ---
 
-## 4. 变更验证清单
+## 4. UI 变更可视化预览规范
+
+本仓库通过 `crates/vrc-render` 的纯 CPU Slint 软件渲染器实现了离线截图工具 `crates/vrc-render/examples/ui_preview.rs`，无需 GPU、图形桌面、SteamVR 或 API Key 即可直接输出各界面 PNG。
+
+1. **何时必须执行**
+   - 凡是修改了 `ui/**/*.slint`、`crates/vrc-render` 中的布局/主题/绘制逻辑，或新增/调整设置页、弹窗与 HUD 控件，交付前**必须**生成受影响界面的离线预览图，并用图像查看工具（如 `read_file`）逐张核查。
+2. **标准工作流**
+   ```powershell
+   # 1) 查看全部可用场景与分组
+   cargo run -p vrc-render --example ui_preview -- --list
+
+   # 2) 按本次改动范围渲染（默认输出到 target/ui-preview/，已被 .gitignore 忽略）
+   cargo run -p vrc-render --example ui_preview -- --only settings
+   cargo run -p vrc-render --example ui_preview -- --only speak,translate
+   cargo run -p vrc-render --example ui_preview -- --only settings_models --size 720x520
+
+   # 3) 或一键渲染全部界面
+   cargo run -p vrc-render --example ui_preview
+   ```
+   - 生成后直接查看 `target/ui-preview/*.png`，不要把生成的预览图提交到仓库。
+3. **视觉核查清单**
+   - **文本与截断**：窄按钮、统计栏、长中文文案是否出现异常省略号（`...`）或溢出裁切。
+   - **字体与图标**：Windows `Microsoft YaHei UI` 在 Slint 软件渲染器下缺少部分生僻 Unicode 符号（如小箭头、勾选符）；若发现字符空白，应改用 Slint `Path` 矢量图形绘制。
+   - **布局与边界**：分组边框缺口（`GroupBox`）、侧边栏与底栏留白、滚动条、弹窗居中及窄窗口（如 `--size 720x520` / `speak_narrow`）表现是否正常。
+   - **同步维护**：新增页面、弹窗或重要 UI 状态时，应同步在 `crates/vrc-render/examples/ui_preview.rs` 补充对应场景。
+
+---
+
+## 5. 变更验证清单
 
 提交或交付改动前，按需运行并确保零警告、全部通过：
 
@@ -61,6 +89,9 @@ cargo test --workspace
 
 # 全特性编译检查
 cargo check --workspace --all-targets --all-features
+
+# 若修改了 ui/ 或 crates/vrc-render，生成并肉眼核查受影响界面的预览图
+cargo run -p vrc-render --example ui_preview -- --only settings,speak,translate,chatbox
 
 # 若修改了 crates/vrc-platform，额外执行严格 clippy 与无默认特性检查
 cargo check -p vrc-platform --no-default-features

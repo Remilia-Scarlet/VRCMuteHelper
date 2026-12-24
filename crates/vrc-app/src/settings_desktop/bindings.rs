@@ -53,18 +53,6 @@ pub(super) fn populate_desktop_ui(
     ui.set_desktop_speak_visible(speak_visible);
     ui.set_desktop_translate_visible(translate_visible);
 
-    let s_lock = cfg.desktop.speak.locked;
-    let t_lock = cfg.desktop.translate.locked;
-    let any_locked = s_lock || t_lock;
-    ui.set_desktop_click_through_locked(any_locked);
-    let lock_text = match (s_lock, t_lock) {
-        (true, true) => "全部已锁定（鼠标完全穿透，不影响 VRChat 视角）",
-        (true, false) => "仅语音转文字窗口已锁定穿透 · 翻译窗口可拖拽",
-        (false, true) => "仅翻译窗口已锁定穿透 · 语音转文字窗口可拖拽",
-        (false, false) => "未锁定（可拖动标题栏/右键移动、拖边缘缩放及点击按钮）",
-    };
-    ui.set_desktop_lock_status_text(lock_text.into());
-
     ui.set_desktop_hotkey_speak(format_hotkey_display(&cfg.desktop.hotkey_toggle_speak).into());
     ui.set_desktop_hotkey_translate(
         format_hotkey_display(&cfg.desktop.hotkey_toggle_translate).into(),
@@ -90,8 +78,8 @@ pub(super) fn populate_desktop_ui(
 
 pub(super) fn hotkey_slot_label(slot: i32) -> &'static str {
     match slot {
-        0 => "开关语音转文字窗口",
-        1 => "开关翻译窗口",
+        0 => "开关 Speak 窗口",
+        1 => "开关 Translate 窗口",
         2 => "切换鼠标穿透",
         3 => "发送到 Chatbox",
         4 => "清空",
@@ -240,15 +228,6 @@ pub(super) fn bind(
         ui.on_toggle_desktop_hud(move |idx| {
             acts.borrow_mut()
                 .push(SettingsAction::ToggleDesktopHud(hud_from_index(idx)));
-        });
-    }
-
-    // Callback: Toggle desktop overlay click-through (lock/unlock)
-    {
-        let acts = Rc::clone(actions);
-        ui.on_toggle_desktop_click_through(move || {
-            acts.borrow_mut()
-                .push(SettingsAction::ToggleDesktopClickThrough);
         });
     }
 

@@ -87,7 +87,7 @@ impl VrLoop<'_> {
                 &self.translate_hud,
                 &self.desktop_settings,
             ),
-            SettingsAction::ToggleDesktopHud(_) | SettingsAction::ToggleDesktopClickThrough => {
+            SettingsAction::ToggleDesktopHud(_) => {
                 self.desktop_settings.set_banner(
                     "当前处于 VR 模式（未启动 SteamVR 时自动启用桌面悬浮窗）",
                     0,

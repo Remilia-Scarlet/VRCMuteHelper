@@ -11,7 +11,8 @@ use anyhow::Result;
 use tracing::debug;
 use vrc_core::{DesktopWindowRect, HudKind};
 use vrc_platform::win32::layered_window::{
-    cursor_screen_pos, LayeredCursorKind, LayeredWindowEvent, NativeLayeredWindow,
+    any_mouse_button_down, cursor_screen_pos, LayeredCursorKind, LayeredWindowEvent,
+    NativeLayeredWindow,
 };
 use vrc_render::OffscreenSurface;
 
@@ -26,12 +27,72 @@ pub use input::{is_nav_or_edit_vk, map_vk_to_slint_key, OverlayTextEvent};
 pub use vrc_platform::win32::layered_window::primary_work_area;
 
 use geometry::{
-    anchored_present_pos, classify_edges, cursor_for_edges, is_in_header_drag_zone,
-    min_size_for_hud, ActiveDrag, MAX_OVERLAY_H, MAX_OVERLAY_W, RESIZE_BORDER_PX,
+    anchored_present_pos, classify_edges, cursor_for_edges, min_size_for_hud, point_in_rect,
+    ActiveDrag, MAX_OVERLAY_H, MAX_OVERLAY_W, RESIZE_BORDER_PX,
 };
 use presentation::PresentState;
 
 const OVERLAY_LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Pure state machine governing temporary click-through suspension over a locked HUD's unlock button.
+///
+/// While a desktop HUD is locked (`click_through == true`), the OS window keeps `WS_EX_TRANSPARENT`
+/// everywhere except when the user cleanly moves an unpressed cursor onto the `已锁` button, letting
+/// them click to unlock directly while preventing accidental interception during game drags.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct LockButtonPassthrough {
+    rect: (f32, f32, f32, f32),
+    armed: bool,
+    pressed: bool,
+}
+
+impl LockButtonPassthrough {
+    fn set_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.rect = (x, y, w.max(0.0), h.max(0.0));
+    }
+
+    fn reset(&mut self) {
+        self.armed = false;
+        self.pressed = false;
+    }
+
+    fn contains(&self, lx: f32, ly: f32) -> bool {
+        let (x, y, w, h) = self.rect;
+        w > 0.0 && h > 0.0 && lx >= x && lx <= x + w && ly >= y && ly <= y + h
+    }
+
+    /// Evaluates whether the native window should keep `WS_EX_TRANSPARENT` enabled on this frame.
+    ///
+    /// Returns `true` when the window must stay click-through, or `false` when the `已锁` button
+    /// is temporarily interactive for hovering/clicking.
+    fn update_native_click_through(
+        &mut self,
+        cursor_local: Option<(f32, f32)>,
+        any_btn_down: bool,
+    ) -> bool {
+        let in_btn = cursor_local.is_some_and(|(lx, ly)| self.contains(lx, ly));
+        if !in_btn {
+            self.armed = false;
+            if !any_btn_down {
+                self.pressed = false;
+            }
+            return true;
+        }
+
+        if self.armed || self.pressed {
+            return false;
+        }
+
+        // Only arm when entering without a held mouse button so game drags sweeping across the HUD
+        // stay 100% click-through.
+        if !any_btn_down {
+            self.armed = true;
+            return false;
+        }
+
+        true
+    }
+}
 
 /// Outcome of a single desktop overlay tick so the caller can sync UI / persist config.
 #[derive(Debug, Default)]
@@ -55,6 +116,9 @@ pub struct LayeredHudWindow {
     visible: bool,
     always_on_top: bool,
     click_through: bool,
+    native_click_through: bool,
+    lock_btn: LockButtonPassthrough,
+    header_drag_rect: (f32, f32, f32, f32),
     opacity: f32,
     drag: Option<ActiveDrag>,
     resize_highlight: bool,
@@ -96,6 +160,9 @@ impl LayeredHudWindow {
             visible: false,
             always_on_top,
             click_through: rect.locked,
+            native_click_through: rect.locked,
+            lock_btn: LockButtonPassthrough::default(),
+            header_drag_rect: (0.0, 0.0, 0.0, 0.0),
             opacity: opacity.clamp(0.25, 1.0),
             drag: None,
             resize_highlight: false,
@@ -118,6 +185,11 @@ impl LayeredHudWindow {
             self.present_state = PresentState::Forced;
         } else {
             self.drag = None;
+            self.lock_btn.reset();
+            if self.native_click_through != self.click_through {
+                self.native_click_through = self.click_through;
+                self.native.set_click_through_style(self.click_through);
+            }
             if self.native.has_focus() {
                 self.exit_text_edit_and_restore_focus();
             }
@@ -178,17 +250,41 @@ impl LayeredHudWindow {
         self.native.exit_text_edit_and_restore_focus();
     }
 
+    /// Update the client-area rectangle `(x, y, w, h)` of the header lock/unlock button so it can
+    /// temporarily suspend click-through on hover while the rest of the locked HUD stays transparent.
+    pub fn set_lock_btn_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.lock_btn.set_rect(x, y, w, h);
+    }
+
+    /// Update the client-area rectangle `(x, y, w, h)` of the non-button header drag zone from
+    /// Slint's live layout so the move cursor (`SizeAll`) never overlaps header buttons.
+    pub fn set_header_drag_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.header_drag_rect = (x, y, w.max(0.0), h.max(0.0));
+    }
+
     pub fn set_click_through(&mut self, click_through: bool, surface: &OffscreenSurface) {
         if self.click_through == click_through {
             return;
         }
         self.click_through = click_through;
+        self.lock_btn.reset();
         if click_through {
             if self.native.has_focus() {
                 self.exit_text_edit_and_restore_focus();
             }
             self.drag = None;
             self.resize_highlight = false;
+            surface.inject_pointer_exited();
+        }
+        self.apply_native_click_through(click_through, surface);
+    }
+
+    fn apply_native_click_through(&mut self, click_through: bool, surface: &OffscreenSurface) {
+        if self.native_click_through == click_through {
+            return;
+        }
+        self.native_click_through = click_through;
+        if click_through {
             surface.inject_pointer_exited();
         }
         self.native.set_click_through_style(click_through);
@@ -239,7 +335,49 @@ impl LayeredHudWindow {
             return out;
         }
 
-        if !self.click_through {
+        if self.click_through {
+            // Dynamically suspend WS_EX_TRANSPARENT only while hovering/clicking the `已锁` button.
+            let cursor_local =
+                cursor_screen_pos().map(|(cx, cy)| ((cx - self.x) as f32, (cy - self.y) as f32));
+            let desired_native_ct = self
+                .lock_btn
+                .update_native_click_through(cursor_local, any_mouse_button_down());
+            self.apply_native_click_through(desired_native_ct, surface);
+
+            if !self.native_click_through {
+                for ev in events {
+                    match ev {
+                        LayeredWindowEvent::MouseMoved(lx, ly) => {
+                            if self.lock_btn.contains(lx, ly) {
+                                self.native.set_cursor(LayeredCursorKind::Arrow);
+                                surface.inject_pointer_moved(lx, ly);
+                            } else {
+                                surface.inject_pointer_exited();
+                            }
+                        }
+                        LayeredWindowEvent::MouseLeftDown(lx, ly) => {
+                            if self.lock_btn.contains(lx, ly) {
+                                self.lock_btn.pressed = true;
+                                surface.inject_pointer_moved(lx, ly);
+                                surface.inject_pointer_pressed(lx, ly);
+                            }
+                        }
+                        LayeredWindowEvent::MouseLeftUp(lx, ly) => {
+                            if self.lock_btn.pressed {
+                                self.lock_btn.pressed = false;
+                                surface.inject_pointer_moved(lx, ly);
+                                surface.inject_pointer_released(lx, ly);
+                            }
+                        }
+                        LayeredWindowEvent::MouseLeave => {
+                            self.lock_btn.pressed = false;
+                            surface.inject_pointer_exited();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else {
             for ev in events {
                 match ev {
                     LayeredWindowEvent::MouseMoved(lx, ly) => {
@@ -251,7 +389,7 @@ impl LayeredHudWindow {
                             if edges.any() {
                                 self.native.set_cursor(cursor_for_edges(edges));
                                 self.resize_highlight = true;
-                            } else if is_in_header_drag_zone(self.hud, lx, ly, self.width as f32) {
+                            } else if point_in_rect(self.header_drag_rect, lx, ly) {
                                 self.native.set_cursor(LayeredCursorKind::SizeAll);
                                 self.resize_highlight = false;
                             } else if self.native.point_in_edit_rect(lx, ly) {
@@ -441,5 +579,53 @@ impl LayeredHudWindow {
             h = self.height,
             "Committed desktop overlay rect"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LockButtonPassthrough;
+
+    #[test]
+    fn lock_button_passthrough_arms_only_on_unpressed_hover_and_re_enables_on_exit() {
+        let mut lb = LockButtonPassthrough::default();
+        lb.set_rect(600.0, 25.0, 56.0, 26.0);
+
+        // Cursor outside button stays click-through.
+        assert!(lb.update_native_click_through(Some((100.0, 100.0)), false));
+        assert!(lb.update_native_click_through(None, false));
+
+        // Sweeping into the button while holding a mouse button (e.g. game camera drag) stays click-through.
+        assert!(lb.update_native_click_through(Some((620.0, 35.0)), true));
+        assert!(!lb.armed);
+
+        // Once mouse button is released on the button, hovering cleanly suspends click-through.
+        assert!(!lb.update_native_click_through(Some((620.0, 35.0)), false));
+        assert!(lb.armed);
+
+        // Pressing the mouse button after arming keeps click-through suspended so the click completes.
+        lb.pressed = true;
+        assert!(!lb.update_native_click_through(Some((620.0, 35.0)), true));
+
+        // Moving outside immediately re-enables click-through and disarms.
+        assert!(lb.update_native_click_through(Some((599.0, 35.0)), false));
+        assert!(!lb.armed);
+        assert!(!lb.pressed);
+    }
+
+    #[test]
+    fn lock_button_passthrough_ignores_degenerate_rect_and_resets_cleanly() {
+        let mut lb = LockButtonPassthrough::default();
+        assert!(lb.update_native_click_through(Some((0.0, 0.0)), false));
+
+        lb.set_rect(10.0, 10.0, -5.0, 26.0);
+        assert!(!lb.contains(10.0, 15.0));
+        assert!(lb.update_native_click_through(Some((10.0, 15.0)), false));
+
+        lb.set_rect(10.0, 10.0, 56.0, 26.0);
+        assert!(!lb.update_native_click_through(Some((10.0, 10.0)), false));
+        assert!(!lb.update_native_click_through(Some((66.0, 36.0)), false));
+        lb.reset();
+        assert!(!lb.armed && !lb.pressed);
     }
 }

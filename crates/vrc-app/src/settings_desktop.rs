@@ -46,7 +46,6 @@ pub enum SettingsAction {
     VrKeyboardDefaultOpenChanged(bool),
     Change(SettingsChange),
     ToggleDesktopHud(HudKind),
-    ToggleDesktopClickThrough,
     DesktopHotkeyRecordingChanged(bool),
     DesktopHotkeysChanged,
     DesktopOpacityChanged(f32),

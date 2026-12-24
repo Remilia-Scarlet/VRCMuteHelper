@@ -1,5 +1,5 @@
 import { Theme } from "../theme.slint";
-import { TabButton, ActionButton, DarkTextField, PoseSliderRow, ScrollbarTrack } from "../components/settings_controls.slint";
+import { GroupBox, TabButton, ActionButton, DarkTextField, PoseSliderRow, ScrollbarTrack } from "../components/settings_controls.slint";
 
 export component AudioPage inherits VerticalLayout {
     in property <[string]> mic-devices: [];
@@ -21,144 +21,134 @@ export component AudioPage inherits VerticalLayout {
     callback select-output-device(int);
     callback audio-field-changed(string, float);
 
-    spacing: 12px;
+    spacing: 14px;
 
-    Rectangle {
-        border-radius: 12px;
-        background: Theme.card-bg;
-        border-width: 1px;
-        border-color: Theme.border-color;
+    GroupBox {
+        title: "麦克风输入设备";
+        subtitle: "点击列表项切换";
 
-        VerticalLayout {
-            padding: 14px;
-            spacing: 10px;
+        HorizontalLayout {
+            alignment: end;
 
-            HorizontalLayout {
-                alignment: space-between;
-                Text {
-                    text: "麦克风输入设备（点击切换）";
-                    color: Theme.text-primary;
-                    font-size: 16px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-                ActionButton {
-                    width: 94px;
-                    height: 28px;
-                    label: "刷新设备";
-                    clicked => { root.refresh-mic-devices(); }
-                }
+            ActionButton {
+                width: 96px;
+                height: 30px;
+                label: "刷新设备";
+                clicked => { root.refresh-mic-devices(); }
             }
+        }
 
-            mic-list-box := Rectangle {
-                height: 152px;
-                border-radius: 8px;
-                background: #0d1320;
-                border-width: 1px;
-                border-color: Theme.border-color;
-                clip: true;
+        mic-list-box := Rectangle {
+            height: 152px;
+            border-radius: 6px;
+            background: #0d1320;
+            border-width: 1px;
+            border-color: Theme.border-color;
+            clip: true;
 
-                mic-flick := Flickable {
-                    x: 0px;
-                    y: 0px;
+            mic-flick := Flickable {
+                x: 0px;
+                y: 0px;
+                width: parent.width - 12px;
+                height: parent.height;
+                content-height: Math.max(parent.height, root.mic-devices.length * 36px + 8px);
+
+                for dev[idx] in root.mic-devices : Rectangle {
+                    x: 6px;
+                    y: 4px + idx * 36px;
                     width: parent.width - 12px;
-                    height: parent.height;
-                    content-height: Math.max(parent.height, root.mic-devices.length * 36px + 8px);
+                    height: 32px;
+                    border-radius: 5px;
+                    background: root.selected-mic-index == idx ? #38bdf833
+                        : (dev-touch.has-hover ? #253044 : transparent);
+                    border-width: root.selected-mic-index == idx ? 1px : 0px;
+                    border-color: Theme.accent-primary;
 
-                    for dev[idx] in root.mic-devices : Rectangle {
-                        x: 6px;
-                        y: 4px + idx * 36px;
-                        width: parent.width - 12px;
-                        height: 32px;
-                        border-radius: 6px;
-                        background: root.selected-mic-index == idx ? #38bdf833
-                            : (dev-touch.has-hover ? #253044 : transparent);
-                        border-width: root.selected-mic-index == idx ? 1px : 0px;
-                        border-color: Theme.accent-primary;
+                    dev-touch := TouchArea {
+                        clicked => {
+                            root.selected-mic-index = idx;
+                            root.select-mic-device(idx);
+                        }
+                    }
 
-                        dev-touch := TouchArea {
-                            clicked => {
-                                root.selected-mic-index = idx;
-                                root.select-mic-device(idx);
-                            }
+                    HorizontalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            y: (parent.height - self.height) / 2;
+                            background: root.selected-mic-index == idx ? Theme.status-ok : Theme.status-idle;
                         }
 
-                        HorizontalLayout {
-                            x: 0px;
-                            y: 0px;
-                            width: parent.width;
-                            height: parent.height;
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 8px;
-
-                            Rectangle {
-                                width: 8px;
-                                height: 8px;
-                                border-radius: 4px;
-                                y: (parent.height - self.height) / 2;
-                                background: root.selected-mic-index == idx ? Theme.status-ok : Theme.status-idle;
-                            }
-
-                            Text {
-                                horizontal-stretch: 1;
-                                text: dev;
-                                color: root.selected-mic-index == idx ? Theme.text-primary : Theme.text-secondary;
-                                font-size: 14px;
-                                font-weight: root.selected-mic-index == idx ? 600 : 400;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: dev;
+                            color: root.selected-mic-index == idx ? Theme.text-primary : Theme.text-secondary;
+                            font-size: 13px;
+                            font-weight: root.selected-mic-index == idx ? 600 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
                 }
+            }
 
-                mic-sb := ScrollbarTrack {
-                    x: parent.width - 12px;
-                    y: 4px;
-                    height: parent.height - 8px;
-                    content-height: mic-flick.content-height;
-                    view-height: mic-flick.height;
-                    viewport-y <=> mic-flick.content-y;
-                }
+            mic-sb := ScrollbarTrack {
+                x: parent.width - 11px;
+                y: 4px;
+                height: parent.height - 8px;
+                content-height: mic-flick.content-height;
+                view-height: mic-flick.height;
+                viewport-y <=> mic-flick.content-y;
             }
         }
     }
 
-    // Translate Loopback Audio Source Card
-    Rectangle {
-        border-radius: 12px;
-        background: Theme.card-bg;
-        border-width: 1px;
-        border-color: Theme.border-color;
+    // Translate Loopback Audio Source GroupBox
+    GroupBox {
+        title: "Translate 音频捕获源";
 
-        VerticalLayout {
-            padding: 14px;
-            spacing: 10px;
+        Rectangle {
+            height: 34px;
+
+            Rectangle {
+                x: 0px;
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: #253044;
+            }
 
             HorizontalLayout {
-                spacing: 10px;
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                spacing: 8px;
                 alignment: space-between;
 
                 HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Translate 音频捕获源";
-                        color: Theme.text-primary;
-                        font-size: 16px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
+                    spacing: 4px;
+                    alignment: start;
+
                     TabButton {
-                        width: 118px;
-                        height: 28px;
+                        width: 132px;
+                        height: 34px;
                         label: "进程环回(推荐)";
                         active: root.translate-capture-mode == 0;
                         clicked => { root.translate-capture-mode = 0; }
                     }
                     TabButton {
-                        width: 118px;
-                        height: 28px;
+                        width: 124px;
+                        height: 34px;
                         label: "播放设备环回";
                         active: root.translate-capture-mode == 1;
                         clicked => { root.translate-capture-mode = 1; }
@@ -166,160 +156,133 @@ export component AudioPage inherits VerticalLayout {
                 }
 
                 if root.translate-capture-mode == 1 : ActionButton {
-                    width: 94px;
+                    width: 96px;
                     height: 28px;
+                    y: (parent.height - self.height) / 2;
                     label: "刷新设备";
                     clicked => { root.refresh-output-devices(); }
                 }
             }
+        }
 
-            if root.translate-capture-mode == 0 : VerticalLayout {
-                spacing: 6px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { width: 84px; text: "目标进程"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
-                    DarkTextField {
-                        horizontal-stretch: 1;
-                        text <=> root.target-process-name;
-                        placeholder: "VRChat.exe（可改为 chrome.exe / msedge.exe 测试）";
-                    }
-                    ActionButton {
-                        width: 96px;
-                        height: 34px;
-                        label: "恢复 VRChat";
-                        clicked => { root.target-process-name = "VRChat.exe"; }
-                    }
+        if root.translate-capture-mode == 0 : VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 10px;
+                Text { width: 76px; text: "目标进程"; color: Theme.text-secondary; font-size: 13px; vertical-alignment: center; }
+                DarkTextField {
+                    horizontal-stretch: 1;
+                    text <=> root.target-process-name;
+                    placeholder: "VRChat.exe（可改为 chrome.exe / msedge.exe 测试）";
                 }
-                Text {
-                    text: "仅捕获目标进程树声音，不混入音乐或 Discord；未启动时自动每 2 秒探测重连。";
-                    color: Theme.text-muted;
-                    font-size: 12px;
+                ActionButton {
+                    width: 102px;
+                    height: 36px;
+                    label: "恢复 VRChat";
+                    clicked => { root.target-process-name = "VRChat.exe"; }
+                }
+            }
+            Text {
+                text: "仅捕获目标进程树声音，不混入音乐或 Discord；未启动时自动每 2 秒探测重连。";
+                color: Theme.text-muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.translate-capture-mode == 1 : Rectangle {
+            height: 120px;
+            border-radius: 6px;
+            background: #0d1320;
+            border-width: 1px;
+            border-color: Theme.border-color;
+            clip: true;
+
+            out-flick := Flickable {
+                x: 0px; y: 0px;
+                width: parent.width - 12px;
+                height: parent.height;
+                content-height: Math.max(parent.height, root.output-devices.length * 36px + 8px);
+
+                for dev[idx] in root.output-devices : Rectangle {
+                    x: 6px;
+                    y: 4px + idx * 36px;
+                    width: parent.width - 12px;
+                    height: 32px;
+                    border-radius: 5px;
+                    background: root.selected-output-index == idx ? #38bdf833
+                        : (out-touch.has-hover ? #253044 : transparent);
+                    border-width: root.selected-output-index == idx ? 1px : 0px;
+                    border-color: Theme.accent-primary;
+
+                    out-touch := TouchArea {
+                        clicked => {
+                            root.selected-output-index = idx;
+                            root.select-output-device(idx);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        padding-left: 10px; padding-right: 10px; spacing: 8px;
+                        Rectangle {
+                            width: 8px; height: 8px; border-radius: 4px;
+                            y: (parent.height - self.height) / 2;
+                            background: root.selected-output-index == idx ? Theme.status-ok : Theme.status-idle;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: dev;
+                            color: root.selected-output-index == idx ? Theme.text-primary : Theme.text-secondary;
+                            font-size: 13px;
+                            font-weight: root.selected-output-index == idx ? 600 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
                 }
             }
 
-            if root.translate-capture-mode == 1 : Rectangle {
-                height: 120px;
-                border-radius: 8px;
-                background: #0d1320;
-                border-width: 1px;
-                border-color: Theme.border-color;
-                clip: true;
-
-                out-flick := Flickable {
-                    x: 0px; y: 0px;
-                    width: parent.width - 12px;
-                    height: parent.height;
-                    content-height: Math.max(parent.height, root.output-devices.length * 36px + 8px);
-
-                    for dev[idx] in root.output-devices : Rectangle {
-                        x: 6px;
-                        y: 4px + idx * 36px;
-                        width: parent.width - 12px;
-                        height: 32px;
-                        border-radius: 6px;
-                        background: root.selected-output-index == idx ? #38bdf833
-                            : (out-touch.has-hover ? #253044 : transparent);
-                        border-width: root.selected-output-index == idx ? 1px : 0px;
-                        border-color: Theme.accent-primary;
-
-                        out-touch := TouchArea {
-                            clicked => {
-                                root.selected-output-index = idx;
-                                root.select-output-device(idx);
-                            }
-                        }
-
-                        HorizontalLayout {
-                            x: 0px; y: 0px; width: parent.width; height: parent.height;
-                            padding-left: 10px; padding-right: 10px; spacing: 8px;
-                            Rectangle {
-                                width: 8px; height: 8px; border-radius: 4px;
-                                y: (parent.height - self.height) / 2;
-                                background: root.selected-output-index == idx ? Theme.status-ok : Theme.status-idle;
-                            }
-                            Text {
-                                horizontal-stretch: 1;
-                                text: dev;
-                                color: root.selected-output-index == idx ? Theme.text-primary : Theme.text-secondary;
-                                font-size: 14px;
-                                font-weight: root.selected-output-index == idx ? 600 : 400;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
-                    }
-                }
-
-                out-sb := ScrollbarTrack {
-                    x: parent.width - 12px; y: 4px;
-                    height: parent.height - 8px;
-                    content-height: out-flick.content-height;
-                    view-height: out-flick.height;
-                    viewport-y <=> out-flick.content-y;
-                }
+            out-sb := ScrollbarTrack {
+                x: parent.width - 11px; y: 4px;
+                height: parent.height - 8px;
+                content-height: out-flick.content-height;
+                view-height: out-flick.height;
+                viewport-y <=> out-flick.content-y;
             }
         }
     }
 
-    Rectangle {
-        border-radius: 12px;
-        background: Theme.card-bg;
-        border-width: 1px;
-        border-color: Theme.border-color;
+    GroupBox {
+        title: "静音检测";
+        subtitle: "仅在检测到人声时上传识别，静音时自动暂停以节省费用";
 
-        VerticalLayout {
-            padding: 14px;
-            spacing: 8px;
-
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: start;
-
-                Text {
-                    text: "静音检测";
-                    color: Theme.text-primary;
-                    font-size: 16px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-
-                Text {
-                    horizontal-stretch: 1;
-                    text: "仅在检测到人声时上传识别，静音时自动暂停以节省费用";
-                    color: Theme.text-muted;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-
-            PoseSliderRow {
-                label: "灵敏度";
-                value: root.vad-sensitivity;
-                value-text: root.vad-sensitivity-text;
-                minimum: 0.15;
-                maximum: 0.85;
-                step: 0.05;
-                value-changed(v) => { root.audio-field-changed("sensitivity", v); }
-            }
-            PoseSliderRow {
-                label: "停顿静音阈值";
-                value: root.vad-hangover-ms;
-                value-text: root.vad-hangover-text;
-                minimum: 300.0;
-                maximum: 1500.0;
-                step: 50.0;
-                value-changed(v) => { root.audio-field-changed("hangover", v); }
-            }
-            PoseSliderRow {
-                label: "句首预缓冲";
-                value: root.vad-preroll-ms;
-                value-text: root.vad-preroll-text;
-                minimum: 100.0;
-                maximum: 500.0;
-                step: 25.0;
-                value-changed(v) => { root.audio-field-changed("preroll", v); }
-            }
+        PoseSliderRow {
+            label: "灵敏度";
+            value: root.vad-sensitivity;
+            value-text: root.vad-sensitivity-text;
+            minimum: 0.15;
+            maximum: 0.85;
+            step: 0.05;
+            value-changed(v) => { root.audio-field-changed("sensitivity", v); }
+        }
+        PoseSliderRow {
+            label: "停顿静音阈值";
+            value: root.vad-hangover-ms;
+            value-text: root.vad-hangover-text;
+            minimum: 300.0;
+            maximum: 1500.0;
+            step: 50.0;
+            value-changed(v) => { root.audio-field-changed("hangover", v); }
+        }
+        PoseSliderRow {
+            label: "句首预缓冲";
+            value: root.vad-preroll-ms;
+            value-text: root.vad-preroll-text;
+            minimum: 100.0;
+            maximum: 500.0;
+            step: 25.0;
+            value-changed(v) => { root.audio-field-changed("preroll", v); }
         }
     }
 }

@@ -220,9 +220,6 @@ pub(crate) fn run(
                         *translate_visible.borrow(),
                     );
                 }
-                SettingsAction::ToggleDesktopClickThrough => {
-                    desktop_settings.set_banner("桌面鼠标穿透仅在独立桌面悬浮窗模式下生效", 0);
-                }
                 SettingsAction::DesktopHotkeyRecordingChanged(_)
                 | SettingsAction::DesktopHotkeysChanged
                 | SettingsAction::DesktopOpacityChanged(_)

@@ -169,8 +169,8 @@ impl GlobalHotkeyHost {
     pub fn apply_config(&mut self, cfg: &DesktopModeConfig) -> Vec<String> {
         let mut warnings = Vec::new();
         let entries = [
-            ("开关语音转文字", &cfg.hotkey_toggle_speak),
-            ("开关翻译窗口", &cfg.hotkey_toggle_translate),
+            ("开关 Speak 窗口", &cfg.hotkey_toggle_speak),
+            ("开关 Translate 窗口", &cfg.hotkey_toggle_translate),
             ("切换鼠标穿透", &cfg.hotkey_toggle_click_through),
         ];
 
@@ -252,8 +252,8 @@ impl GlobalHotkeyHost {
         self.unregister_all();
         let mut warnings = Vec::new();
         let slots = [
-            (HOTKEY_ID_SPEAK, "开关语音转文字", self.last_specs[0]),
-            (HOTKEY_ID_TRANSLATE, "开关翻译窗口", self.last_specs[1]),
+            (HOTKEY_ID_SPEAK, "开关 Speak 窗口", self.last_specs[0]),
+            (HOTKEY_ID_TRANSLATE, "开关 Translate 窗口", self.last_specs[1]),
             (HOTKEY_ID_CLICK_THROUGH, "切换鼠标穿透", self.last_specs[2]),
         ];
         for (id, label, spec_opt) in slots {

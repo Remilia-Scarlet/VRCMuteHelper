@@ -186,20 +186,12 @@ pub(super) fn cursor_for_edges(e: EdgeFlags) -> LayeredCursorKind {
     }
 }
 
-/// Returns `true` when `(lx, ly)` lies on the non-button title/status portion of the HUD header bar,
-/// allowing intuitive left-button drag-move without blocking any header button clicks.
-pub(super) fn is_in_header_drag_zone(hud: HudKind, lx: f32, ly: f32, w: f32) -> bool {
-    match hud {
-        HudKind::Speak => {
-            // SpeakHud header: y in [16..60], right-side controls end ~172px from right edge (`锁定` + `设置`)
-            (14.0..=62.0).contains(&ly) && lx >= 12.0 && lx < (w - 172.0).max(80.0)
-        }
-        HudKind::Translate => {
-            // TranslateHud header: y in [10..46], 5 right-side buttons occupy ~318px
-            (8.0..=48.0).contains(&ly) && lx >= 10.0 && lx < (w - 322.0).max(80.0)
-        }
-        HudKind::Settings => false,
-    }
+/// Returns `true` when `(lx, ly)` lies within a client-area rectangle `(x, y, w, h)`.
+///
+/// Uses a half-open `[x, x + w) x [y, y + h)` check so a header drag zone adjacent to the
+/// rightmost action buttons never overlaps the first button's left edge.
+pub(super) fn point_in_rect((x, y, w, h): (f32, f32, f32, f32), lx: f32, ly: f32) -> bool {
+    w > 0.0 && h > 0.0 && lx >= x && lx < x + w && ly >= y && ly < y + h
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -273,25 +265,20 @@ mod tests {
     }
 
     #[test]
-    fn header_drag_zone_leaves_right_buttons_clickable() {
-        // Speak HUD: left title is draggable, right lock button is clickable
-        assert!(is_in_header_drag_zone(HudKind::Speak, 120.0, 36.0, 700.0));
-        assert!(!is_in_header_drag_zone(HudKind::Speak, 640.0, 36.0, 700.0));
-        assert!(!is_in_header_drag_zone(HudKind::Speak, 120.0, 180.0, 700.0));
+    fn point_in_rect_uses_half_open_bounds_and_rejects_degenerate_rects() {
+        let rect = (10.0, 10.0, 350.0, 46.0);
+        assert!(point_in_rect(rect, 10.0, 10.0));
+        assert!(point_in_rect(rect, 120.0, 32.0));
+        assert!(point_in_rect(rect, 359.9, 55.9));
+        // Right/bottom boundaries belong to adjacent buttons or content, not the drag zone.
+        assert!(!point_in_rect(rect, 360.0, 32.0));
+        assert!(!point_in_rect(rect, 120.0, 56.0));
+        assert!(!point_in_rect(rect, 9.9, 32.0));
 
-        // Translate HUD: left title is draggable, 4 right buttons are clickable
-        assert!(is_in_header_drag_zone(
-            HudKind::Translate,
-            100.0,
-            26.0,
-            760.0
-        ));
-        assert!(!is_in_header_drag_zone(
-            HudKind::Translate,
-            560.0,
-            26.0,
-            760.0
-        ));
+        // Zero or negative dimensions never match.
+        assert!(!point_in_rect((0.0, 0.0, 0.0, 46.0), 0.0, 10.0));
+        assert!(!point_in_rect((10.0, 10.0, -5.0, 46.0), 10.0, 10.0));
+        assert!(!point_in_rect((10.0, 10.0, 100.0, 0.0), 20.0, 10.0));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::settings_desktop::SettingsAction;
 use crate::speak_input::SpeakInput;
 use crate::HudSignals;
 use anyhow::Result;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -13,6 +13,18 @@ use tracing::{debug, info};
 use vrc_core::{
     format_hotkey_button_badge, format_hotkey_display, DesktopWindowRect, HudKind, WindowAnchorMode,
 };
+
+/// Set the initial `(speak_visible, translate_visible)` flags when entering Desktop Mode.
+///
+/// Desktop Mode opens both floating Speak and Translate overlays by default so users can
+/// see and interact with them immediately on startup without pressing global hotkeys first.
+fn apply_desktop_startup_visibility(
+    speak_visible: &RefCell<bool>,
+    translate_visible: &RefCell<bool>,
+) {
+    *speak_visible.borrow_mut() = true;
+    *translate_visible.borrow_mut() = true;
+}
 
 pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
     let crate::UiSession {
@@ -38,6 +50,8 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
         cursor_cell.set(Some((x.round() as i32, y.round() as i32)));
     });
     *is_desktop_mode.borrow_mut() = true;
+    apply_desktop_startup_visibility(&speak_visible, &translate_visible);
+    info!("Desktop mode started; opening Speak and Translate overlays by default");
     desktop_settings.set_desktop_mode_active(true);
 
     let (speak_rect_cfg, translate_rect_cfg, desktop_opacity, desktop_topmost) = {
@@ -91,7 +105,7 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
         let tk = format_hotkey_display(&cfg.desktop.hotkey_toggle_translate);
         desktop_settings.set_banner(
             format!(
-                "桌面模式已就绪：按 {} 开关语音转文字、{} 开关翻译（可在「桌面模式设置」修改）",
+                "桌面模式已就绪：按 {} 开关 Speak 窗口、{} 开关 Translate 窗口（可在「桌面模式设置」修改）",
                 sk, tk
             ),
             1,
@@ -189,23 +203,6 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
                         desktop_settings.bring_to_front();
                     }
                 },
-                SettingsAction::ToggleDesktopClickThrough => {
-                    let next_locked = !(speak_hud.ui.get_locked() || translate_hud.ui.get_locked());
-                    speak_hud.ui.set_locked(next_locked);
-                    translate_hud.ui.set_locked(next_locked);
-                    config_save.edit(|cfg| {
-                        cfg.desktop.speak.locked = next_locked;
-                        cfg.desktop.translate.locked = next_locked;
-                    });
-                    desktop_settings.set_banner(
-                        if next_locked {
-                            "悬浮窗已锁定（鼠标穿透，不影响 VRChat 视角）"
-                        } else {
-                            "悬浮窗已解锁（可拖拽移动、拉边缩放和点击按钮）"
-                        },
-                        1,
-                    );
-                }
                 SettingsAction::DesktopHotkeyRecordingChanged(recording) => {
                     let warnings = hotkeys.set_suspended(recording);
                     if !recording && !warnings.is_empty() {
@@ -402,7 +399,7 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
                     &config_save.config().desktop.hotkey_toggle_click_through,
                 );
                 desktop_settings.set_banner(
-                    format!("Speak 悬浮窗已锁定穿透（按 {} 或在控制台解锁）", hk),
+                    format!("Speak 窗口已锁定穿透（可点击「已锁」按钮或按 {} 解锁）", hk),
                     0,
                 );
             }
@@ -421,7 +418,7 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
                     &config_save.config().desktop.hotkey_toggle_click_through,
                 );
                 desktop_settings.set_banner(
-                    format!("Translate 悬浮窗已锁定穿透（按 {} 或在控制台解锁）", hk),
+                    format!("Translate 窗口已锁定穿透（可点击「已锁」按钮或按 {} 解锁）", hk),
                     0,
                 );
             }
@@ -475,6 +472,21 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
             desktop_settings.update_usage(&snap);
         }
 
+        if cur_speak {
+            speak_overlay.set_lock_btn_rect(
+                speak_hud.ui.get_lock_btn_x(),
+                speak_hud.ui.get_lock_btn_y(),
+                speak_hud.ui.get_lock_btn_width(),
+                speak_hud.ui.get_lock_btn_height(),
+            );
+            speak_overlay.set_header_drag_rect(
+                speak_hud.ui.get_header_drag_x(),
+                speak_hud.ui.get_header_drag_y(),
+                speak_hud.ui.get_header_drag_width(),
+                speak_hud.ui.get_header_drag_height(),
+            );
+        }
+
         // Tick & render floating layered desktop overlays
         let s_res = speak_overlay.tick(&mut speak_hud.surface, &speak_drag_pressed);
         if s_res.resize_highlight != speak_resize_hl {
@@ -506,6 +518,21 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
         }
         speak_overlay.present_if_dirty(&mut speak_hud.surface);
 
+        if cur_translate {
+            translate_overlay.set_lock_btn_rect(
+                translate_hud.ui.get_lock_btn_x(),
+                translate_hud.ui.get_lock_btn_y(),
+                translate_hud.ui.get_lock_btn_width(),
+                translate_hud.ui.get_lock_btn_height(),
+            );
+            translate_overlay.set_header_drag_rect(
+                translate_hud.ui.get_header_drag_x(),
+                translate_hud.ui.get_header_drag_y(),
+                translate_hud.ui.get_header_drag_width(),
+                translate_hud.ui.get_header_drag_height(),
+            );
+        }
+
         let t_res = translate_overlay.tick(&mut translate_hud.surface, &translate_drag_pressed);
         if t_res.resize_highlight != translate_resize_hl {
             translate_resize_hl = t_res.resize_highlight;
@@ -525,4 +552,25 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_startup_opens_speak_and_translate_overlays_by_default() {
+        let speak_visible = RefCell::new(false);
+        let translate_visible = RefCell::new(false);
+
+        apply_desktop_startup_visibility(&speak_visible, &translate_visible);
+
+        assert!(*speak_visible.borrow());
+        assert!(*translate_visible.borrow());
+
+        // Calling again is idempotent and preserves open state.
+        apply_desktop_startup_visibility(&speak_visible, &translate_visible);
+        assert!(*speak_visible.borrow());
+        assert!(*translate_visible.borrow());
+    }
 }

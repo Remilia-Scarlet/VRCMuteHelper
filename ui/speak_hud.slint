@@ -83,15 +83,19 @@ component LangCheckToggle inherits Rectangle {
             border-width: 1.5px;
             border-color: root.checked ? Theme.accent-primary : #64748b;
 
-            if root.checked : Text {
-                width: parent.width;
-                height: parent.height;
-                text: "✓";
-                color: #09101a;
-                font-size: 12px;
-                font-weight: 800;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            if root.checked : Path {
+                x: 2px;
+                y: 2px;
+                width: 12px;
+                height: 12px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                stroke: #09101a;
+                stroke-width: 2.4px;
+                fill: transparent;
+                commands: "M 3 8.5 L 6.5 12 L 13 4.5";
             }
         }
 
@@ -201,6 +205,14 @@ export component SpeakHud inherits Window {
     out property <length> edit-area-y: draft-area.absolute-position.y;
     out property <length> edit-area-width: draft-area.width;
     out property <length> edit-area-height: draft-area.height;
+    out property <length> lock-btn-x: lock-btn.absolute-position.x;
+    out property <length> lock-btn-y: lock-btn.absolute-position.y;
+    out property <length> lock-btn-width: lock-btn.width;
+    out property <length> lock-btn-height: lock-btn.height;
+    out property <length> header-drag-x: header-bar.absolute-position.x;
+    out property <length> header-drag-y: header-bar.absolute-position.y;
+    out property <length> header-drag-width: Math.max(0px, header-actions.absolute-position.x - header-bar.absolute-position.x);
+    out property <length> header-drag-height: header-bar.height;
 
     callback send-clicked;
     callback toggle-auto-send;
@@ -266,8 +278,8 @@ export component SpeakHud inherits Window {
             spacing: 10px;
 
             // Header / Drag bar
-            Rectangle {
-                height: 44px;
+            header-bar := Rectangle {
+                height: 46px;
                 border-radius: 10px;
                 background: Theme.header-bg;
 
@@ -300,7 +312,9 @@ export component SpeakHud inherits Window {
                         Text {
                             horizontal-stretch: 1;
                             min-width: 60px;
-                            text: root.mic-name != "" ? (root.status-text + " · " + root.mic-name) : root.status-text;
+                            text: root.mic-name != ""
+                                ? ("Speak 窗口 · " + root.status-text + " · " + root.mic-name)
+                                : ("Speak 窗口 · " + root.status-text);
                             color: Theme.text-primary;
                             font-size: 18px;
                             font-weight: 600;
@@ -313,7 +327,7 @@ export component SpeakHud inherits Window {
                         spacing: 12px;
                         alignment: end;
 
-                        if root.width >= 540px : Rectangle {
+                        if root.width >= 620px : Rectangle {
                             width: 92px;
                             height: 24px;
                             y: (parent.height - self.height) / 2;
@@ -346,34 +360,56 @@ export component SpeakHud inherits Window {
                             vertical-alignment: center;
                         }
 
-                        HudButton {
-                            width: 72px;
-                            height: 30px;
-                            y: (parent.height - self.height) / 2;
-                            label: root.locked ? "已锁" : "锁定";
-                            clicked => { root.toggle-lock(); }
-                        }
+                        header-actions := HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
 
-                        Rectangle {
-                            width: 44px;
-                            height: 30px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: Theme.radius-button;
-                            background: cfg-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
-                            border-width: 1px;
-                            border-color: cfg-touch.has-hover ? Theme.border-active : Theme.border-color;
+                            lock-btn := Rectangle {
+                                width: 66px;
+                                height: 34px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 9px;
+                                background: root.locked
+                                    ? (lock-touch.has-hover ? #254466 : #1c324a)
+                                    : (lock-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+                                border-width: 1px;
+                                border-color: lock-touch.has-hover || root.locked ? Theme.border-active : Theme.border-color;
 
-                            cfg-touch := TouchArea {
-                                clicked => { root.settings-clicked(); }
+                                lock-touch := TouchArea {
+                                    clicked => { root.toggle-lock(); }
+                                }
+
+                                Text {
+                                    text: root.locked ? "已锁" : "锁定";
+                                    color: root.locked ? #7dd3fc : Theme.text-primary;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
                             }
 
-                            Text {
-                                text: "设置";
-                                color: Theme.text-primary;
-                                font-size: 14px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            Rectangle {
+                                width: 66px;
+                                height: 34px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 9px;
+                                background: cfg-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                                border-width: 1px;
+                                border-color: cfg-touch.has-hover ? Theme.border-active : Theme.border-color;
+
+                                cfg-touch := TouchArea {
+                                    clicked => { root.settings-clicked(); }
+                                }
+
+                                Text {
+                                    text: "设置";
+                                    color: Theme.text-primary;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
                             }
                         }
                     }
@@ -681,15 +717,19 @@ export component SpeakHud inherits Window {
                             border-width: 1.5px;
                             border-color: root.auto-send ? Theme.accent-primary : #64748b;
 
-                            if root.auto-send : Text {
-                                width: parent.width;
-                                height: parent.height;
-                                text: "✓";
-                                color: #09101a;
-                                font-size: 13px;
-                                font-weight: 800;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            if root.auto-send : Path {
+                                x: 2px;
+                                y: 2px;
+                                width: 14px;
+                                height: 14px;
+                                viewbox-x: 0;
+                                viewbox-y: 0;
+                                viewbox-width: 16;
+                                viewbox-height: 16;
+                                stroke: #09101a;
+                                stroke-width: 2.3px;
+                                fill: transparent;
+                                commands: "M 3 8.5 L 6.5 12 L 13 4.5";
                             }
                         }
 
