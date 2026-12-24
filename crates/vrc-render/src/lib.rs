@@ -445,7 +445,7 @@ mod tests {
             "empty space inside non-interactive Flickable body must trigger drag"
         );
 
-        // Click on Tab 1 ("音频与 VAD") button -> switches tab, does NOT trigger drag
+        // Click on Tab 1 ("音频设置") button -> switches tab, does NOT trigger drag
         settings.surface.inject_pointer_moved(520.0, 56.0);
         settings.surface.inject_pointer_pressed(520.0, 56.0);
         settings.surface.inject_pointer_released(520.0, 56.0);

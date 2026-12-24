@@ -79,7 +79,7 @@ impl SettingsChange {
                 let stt = speak_tx.send(SpeakCommand::UpdateAudioConfig(audio.clone()));
                 let tr = translate_tx.send(TranslateCommand::UpdateAudioConfig(audio));
                 effect.delivered = stt.is_ok() && tr.is_ok();
-                effect.save_message = Some("音频与 VAD 设置已保存并下发");
+                effect.save_message = Some("音频设置已保存");
             }
             Self::ResetUsage => {
                 effect.delivered = speak_tx.send(SpeakCommand::ResetUsage).is_ok();

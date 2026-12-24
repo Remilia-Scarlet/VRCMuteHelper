@@ -510,7 +510,8 @@ impl AppConfig {
         Self::load(path)
     }
 
-    /// Load config from an existing JSON file, automatically migrating retired legacy model IDs.
+    /// Load config from an existing JSON file, automatically migrating retired legacy model IDs
+    /// and enforcing `audio.local_vad_enabled = true`.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
@@ -538,6 +539,8 @@ impl AppConfig {
         {
             cfg.translate_provider.model = DEFAULT_LIVE_TRANSLATE_MODEL.to_string();
         }
+        // Local VAD toggle has been removed from Settings; always keep it enabled.
+        cfg.audio.local_vad_enabled = true;
         Ok(cfg)
     }
 
@@ -635,6 +638,22 @@ mod tests {
             Err(ConfigError::Parse { .. })
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn load_forces_local_vad_enabled_for_legacy_disabled_config() {
+        let dir = TestDir::new();
+        let path = dir.join("config.json");
+        let raw = r#"{
+            "audio": {
+                "local_vad_enabled": false,
+                "vad_sensitivity": 0.65
+            }
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let cfg = AppConfig::load(&path).expect("load config with legacy disabled local vad");
+        assert!(cfg.audio.local_vad_enabled);
+        assert!((cfg.audio.vad_sensitivity - 0.65).abs() < 1e-6);
     }
 
     #[test]

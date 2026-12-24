@@ -56,6 +56,8 @@ impl AudioDraft {
 
     fn snapshot(&self, ui: &SettingsWindow) -> AudioConfig {
         let mut audio = self.audio.clone();
+        // Local silence detection (VAD) is always enabled; there is no UI toggle to disable it.
+        audio.local_vad_enabled = true;
         audio.translate_capture_mode = if ui.get_translate_capture_mode() == 1 {
             TranslateCaptureMode::PlaybackDevice
         } else {
@@ -96,7 +98,6 @@ fn device_catalog(
 }
 
 fn sync_vad_sliders_ui(ui: &SettingsWindow, audio: &AudioConfig) {
-    ui.set_local_vad_enabled(audio.local_vad_enabled);
     ui.set_vad_sensitivity(audio.vad_sensitivity);
     ui.set_vad_hangover_ms(audio.vad_silence_threshold_ms as f32);
     ui.set_vad_preroll_ms(audio.pre_roll_ms as f32);
@@ -178,17 +179,6 @@ pub(super) fn bind(
                     ui.set_status_banner_level(0);
                 }
                 draft.audio.fallback_playback_device = name;
-            }
-        });
-    }
-    {
-        let draft = Rc::clone(&draft);
-        let weak = ui.as_weak();
-        ui.on_toggle_local_vad(move || {
-            let audio = &mut draft.borrow_mut().audio;
-            audio.local_vad_enabled = !audio.local_vad_enabled;
-            if let Some(ui) = weak.upgrade() {
-                ui.set_local_vad_enabled(audio.local_vad_enabled);
             }
         });
     }

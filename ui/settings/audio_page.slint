@@ -8,7 +8,6 @@ export component AudioPage inherits VerticalLayout {
     in-out property <string> target-process-name: "VRChat.exe";
     in property <[string]> output-devices: [];
     in-out property <int> selected-output-index: 0;
-    in-out property <bool> local-vad-enabled: true;
     in-out property <float> vad-sensitivity: 0.5;
     in-out property <float> vad-hangover-ms: 800.0;
     in-out property <float> vad-preroll-ms: 300.0;
@@ -20,7 +19,6 @@ export component AudioPage inherits VerticalLayout {
     callback select-mic-device(int);
     callback refresh-output-devices;
     callback select-output-device(int);
-    callback toggle-local-vad;
     callback audio-field-changed(string, float);
 
     spacing: 12px;
@@ -274,26 +272,29 @@ export component AudioPage inherits VerticalLayout {
             spacing: 8px;
 
             HorizontalLayout {
-                alignment: space-between;
+                spacing: 10px;
+                alignment: start;
+
                 Text {
-                    text: "本地前置 VAD（earshot 神经网络）";
+                    text: "静音检测";
                     color: Theme.text-primary;
                     font-size: 16px;
                     font-weight: 700;
                     vertical-alignment: center;
                 }
-                ActionButton {
-                    width: 176px;
-                    height: 30px;
-                    label: root.local-vad-enabled ? "已开启 · 本地省流" : "已关闭 · 纯在线 VAD";
-                    base-color: root.local-vad-enabled ? #1e4635 : Theme.accent-neutral;
-                    hover-color: root.local-vad-enabled ? #275e47 : Theme.accent-neutral-hover;
-                    clicked => { root.toggle-local-vad(); }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "仅在检测到人声时上传识别，静音时自动暂停以节省费用";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
 
             PoseSliderRow {
-                label: "VAD 灵敏度";
+                label: "灵敏度";
                 value: root.vad-sensitivity;
                 value-text: root.vad-sensitivity-text;
                 minimum: 0.15;

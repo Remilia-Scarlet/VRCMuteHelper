@@ -79,7 +79,6 @@ export component SettingsWindow inherits Window {
     in-out property <string> target-process-name <=> audio-page.target-process-name;
     in property <[string]> output-devices <=> audio-page.output-devices;
     in-out property <int> selected-output-index <=> audio-page.selected-output-index;
-    in-out property <bool> local-vad-enabled <=> audio-page.local-vad-enabled;
     in-out property <float> vad-sensitivity <=> audio-page.vad-sensitivity;
     in-out property <float> vad-hangover-ms <=> audio-page.vad-hangover-ms;
     in-out property <float> vad-preroll-ms <=> audio-page.vad-preroll-ms;
@@ -126,7 +125,6 @@ export component SettingsWindow inherits Window {
     callback select-mic-device <=> audio-page.select-mic-device;
     callback refresh-output-devices <=> audio-page.refresh-output-devices;
     callback select-output-device <=> audio-page.select-output-device;
-    callback toggle-local-vad <=> audio-page.toggle-local-vad;
     callback audio-field-changed <=> audio-page.audio-field-changed;
     callback save-audio-clicked;
     callback anchor-mode-changed <=> vr-page.anchor-mode-changed;
@@ -266,9 +264,9 @@ export component SettingsWindow inherits Window {
                     }
 
                     TabButton {
-                        width: 96px;
+                        width: 86px;
                         y: (parent.height - self.height) / 2;
-                        label: "音频与 VAD";
+                        label: "音频设置";
                         active: root.active-tab == 1;
                         clicked => {
                             if (root.desktop-recording-slot != -1) {
