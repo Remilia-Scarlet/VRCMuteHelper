@@ -20,14 +20,14 @@
           "inputs": {
             "click": { "output": "/actions/main/in/UiClick" }
           },
-          "mode": "trigger",
+          "mode": "button",
           "path": "/user/hand/right/input/trigger"
         },
         {
           "inputs": {
             "click": { "output": "/actions/main/in/UiClick" }
           },
-          "mode": "trigger",
+          "mode": "button",
           "path": "/user/hand/left/input/trigger"
         },
         {

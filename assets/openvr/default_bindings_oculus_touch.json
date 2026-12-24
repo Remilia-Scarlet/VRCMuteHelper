@@ -20,15 +20,23 @@
           "inputs": {
             "click": { "output": "/actions/main/in/UiClick" }
           },
-          "mode": "trigger",
+          "mode": "button",
           "path": "/user/hand/right/input/trigger"
         },
         {
           "inputs": {
             "click": { "output": "/actions/main/in/UiClick" }
           },
-          "mode": "trigger",
+          "mode": "button",
           "path": "/user/hand/left/input/trigger"
+        },
+        {
+          "inputs": {
+            "click": { "output": "/actions/main/in/ToggleSpeakWindow" },
+            "double": { "output": "/actions/main/in/ToggleTranslateWindow" }
+          },
+          "mode": "button",
+          "path": "/user/hand/right/input/joystick"
         },
         {
           "inputs": {

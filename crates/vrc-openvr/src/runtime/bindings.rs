@@ -329,4 +329,88 @@ mod tests {
         );
         assert_eq!(format_binding_info("/user/hand/right", "", "click"), None);
     }
+
+    #[test]
+    fn default_bindings_map_ui_click_as_trigger_button() {
+        let openvr_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("openvr");
+        let actions_raw = std::fs::read_to_string(openvr_dir.join("actions.json"))
+            .expect("read assets/openvr/actions.json");
+        let actions_json: serde_json::Value =
+            serde_json::from_str(&actions_raw).expect("parse actions.json");
+
+        let default_bindings = actions_json["default_bindings"]
+            .as_array()
+            .expect("default_bindings array");
+        assert!(!default_bindings.is_empty());
+
+        for entry in default_bindings {
+            let binding_url = entry["binding_url"]
+                .as_str()
+                .expect("binding_url string");
+            let raw = std::fs::read_to_string(openvr_dir.join(binding_url))
+                .unwrap_or_else(|e| panic!("read {binding_url}: {e}"));
+            let json: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {binding_url}: {e}"));
+
+            let sources = json["bindings"]["/actions/main"]["sources"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{binding_url} missing /actions/main sources"));
+
+            for hand_path in [
+                "/user/hand/left/input/trigger",
+                "/user/hand/right/input/trigger",
+            ] {
+                let src = sources
+                    .iter()
+                    .find(|s| s["path"].as_str() == Some(hand_path))
+                    .unwrap_or_else(|| panic!("{binding_url} missing trigger source {hand_path}"));
+
+                assert_eq!(
+                    src["mode"].as_str(),
+                    Some("button"),
+                    "{binding_url} {hand_path} should use button mode instead of trigger physical click"
+                );
+                assert_eq!(
+                    src["inputs"]["click"]["output"].as_str(),
+                    Some(crate::ACTION_UI_CLICK),
+                    "{binding_url} {hand_path} should bind click to UiClick"
+                );
+                assert!(
+                    src.get("parameters").is_none(),
+                    "{binding_url} {hand_path} should defer to SteamVR default button thresholds"
+                );
+            }
+
+            let controller_type = entry["controller_type"]
+                .as_str()
+                .expect("controller_type string");
+            let stick_path = match controller_type {
+                "knuckles" => "/user/hand/right/input/thumbstick",
+                "oculus_touch" => "/user/hand/right/input/joystick",
+                other => panic!("unexpected controller_type {other}"),
+            };
+            let stick_btn = sources
+                .iter()
+                .find(|s| {
+                    s["path"].as_str() == Some(stick_path) && s["mode"].as_str() == Some("button")
+                })
+                .unwrap_or_else(|| {
+                    panic!("{binding_url} missing right stick button source {stick_path}")
+                });
+            assert_eq!(
+                stick_btn["inputs"]["click"]["output"].as_str(),
+                Some(crate::ACTION_TOGGLE_SPEAK),
+                "{binding_url} {stick_path} click should toggle Speak HUD"
+            );
+            assert_eq!(
+                stick_btn["inputs"]["double"]["output"].as_str(),
+                Some(crate::ACTION_TOGGLE_TRANSLATE),
+                "{binding_url} {stick_path} double should toggle Translate HUD"
+            );
+        }
+    }
 }

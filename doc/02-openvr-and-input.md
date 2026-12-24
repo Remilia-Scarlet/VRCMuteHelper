@@ -91,9 +91,13 @@
 - **Valve Index (`default_bindings_knuckles.json`)**：
   - `ToggleSpeakWindow`：右手摇杆单击（`button` → `click`）
   - `ToggleTranslateWindow`：右手摇杆双击（`button` → `double`）
-  - `UiClick`：左手扳机 / 右手扳机（`trigger` → `click`）
+  - `UiClick`：左手扳机 / 右手扳机（`button` → `click`，走 SteamVR 默认行程阈值，无需按响底端微动）
   - `UiScroll`：右手摇杆滚动（`scroll` → `scroll`）
-- **Oculus / Quest Touch (`default_bindings_oculus_touch.json`)**：预设左右手扳机为 `UiClick`、左右手摇杆为 `UiScroll`，双窗口开关可在 SteamVR 绑定页自由自定义。
+- **Oculus / Quest Touch (`default_bindings_oculus_touch.json`)**：
+  - `ToggleSpeakWindow`：右手摇杆单击（`button` → `click`）
+  - `ToggleTranslateWindow`：右手摇杆双击（`button` → `double`）
+  - `UiClick`：左手扳机 / 右手扳机（`button` → `click`，走 SteamVR 默认行程阈值）
+  - `UiScroll`：左手摇杆 / 右手摇杆（`joystick` → `position`）
 
 ## 4. 手柄射线交互与拖边缩放状态机
 
