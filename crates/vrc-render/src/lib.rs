@@ -737,4 +737,49 @@ mod tests {
             "empty space right of MaterialCheckBox must allow VR drag-surface-pressed"
         );
     }
+
+    #[test]
+    fn settings_config_footer_button_shows_tooltip_on_hover_and_fires_open_callback() {
+        use std::cell::Cell;
+        let _ = VrcSlintPlatform::install();
+
+        let mut settings = SettingsWindowHost::new(840, 720).expect("create SettingsWindowHost");
+        settings
+            .ui
+            .set_config_path("C:\\Users\\demo\\AppData\\Roaming\\VRCMuteHelper\\config.json".into());
+        let before = settings
+            .surface
+            .render_if_needed()
+            .expect("initial render")
+            .to_vec();
+
+        let open_hits = Rc::new(Cell::new(0u32));
+        let drag_hits = Rc::new(Cell::new(0u32));
+        {
+            let o = Rc::clone(&open_hits);
+            settings
+                .ui
+                .on_open_config_dir_clicked(move || o.set(o.get() + 1));
+        }
+        {
+            let d = Rc::clone(&drag_hits);
+            settings
+                .ui
+                .on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+
+        // Hover bottom-left "打开配置目录" button (x=94, y=688 in 840x720 window).
+        settings.surface.inject_pointer_moved(94.0, 688.0);
+        let hovered = settings
+            .surface
+            .render_if_needed()
+            .expect("hovering config button should render full-path tooltip");
+        assert_ne!(before.as_slice(), hovered);
+
+        // Clicking triggers `open-config-dir-clicked` and does NOT trigger `drag-surface-pressed`.
+        settings.surface.inject_pointer_pressed(94.0, 688.0);
+        settings.surface.inject_pointer_released(94.0, 688.0);
+        assert_eq!(open_hits.get(), 1);
+        assert_eq!(drag_hits.get(), 0);
+    }
 }

@@ -117,6 +117,7 @@ export component SettingsWindow inherits Window {
 
     callback save-models-clicked;
     callback open-bailian-console;
+    callback open-config-dir-clicked;
     callback reset-usage-clicked <=> models-page.reset-usage-clicked;
     callback usage-details-scope-changed(int);
     callback refresh-mic-devices <=> audio-page.refresh-mic-devices;
@@ -296,10 +297,10 @@ export component SettingsWindow inherits Window {
                     background: transparent;
                 }
 
-                // Config path footer (fixed compact height so spacer takes all excess height)
+                // Config folder quick action footer (fixed compact height so spacer takes all excess height)
                 Rectangle {
                     vertical-stretch: 0;
-                    height: 54px;
+                    height: 52px;
                     background: transparent;
 
                     VerticalLayout {
@@ -307,9 +308,9 @@ export component SettingsWindow inherits Window {
                         y: 0px;
                         width: parent.width;
                         height: parent.height;
-                        padding-left: 16px;
+                        padding-left: 14px;
                         padding-right: 14px;
-                        spacing: 5px;
+                        spacing: 10px;
                         alignment: end;
 
                         Rectangle {
@@ -317,18 +318,51 @@ export component SettingsWindow inherits Window {
                             background: #25334a;
                         }
 
-                        Text {
-                            text: "配置文件";
-                            color: Theme.text-muted;
-                            font-size: 11px;
-                            font-weight: 600;
-                        }
+                        config-footer-btn := Rectangle {
+                            height: 36px;
+                            border-radius: 6px;
+                            background: config-touch.has-hover ? #233049 : #1c2638;
+                            border-width: 1px;
+                            border-color: config-touch.has-hover ? Theme.border-active : #25334a;
 
-                        Text {
-                            text: root.config-path;
-                            color: Theme.text-muted;
-                            font-size: 11px;
-                            overflow: elide;
+                            config-touch := TouchArea {
+                                clicked => { root.open-config-dir-clicked(); }
+                            }
+
+                            HorizontalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                padding-left: 12px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                alignment: start;
+
+                                Path {
+                                    width: 15px;
+                                    height: 15px;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-x: 0;
+                                    viewbox-y: 0;
+                                    viewbox-width: 16;
+                                    viewbox-height: 16;
+                                    stroke: config-touch.has-hover ? Theme.accent-primary : Theme.text-secondary;
+                                    stroke-width: 1.5px;
+                                    fill: transparent;
+                                    commands: "M 1.5 4.2 C 1.5 3.4 2.2 2.7 3 2.7 L 6.3 2.7 L 7.8 4.4 L 13 4.4 C 13.8 4.4 14.5 5.1 14.5 5.9 L 14.5 11.8 C 14.5 12.6 13.8 13.3 13 13.3 L 3 13.3 C 2.2 13.3 1.5 12.6 1.5 11.8 Z";
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "打开配置目录";
+                                    color: config-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
                         }
                     }
                 }
@@ -511,6 +545,43 @@ export component SettingsWindow inherits Window {
                     label-color: #09101a;
                     clicked => { root.save-models-clicked(); }
                 }
+            }
+        }
+    }
+
+    // Floating full-path tooltip above the sidebar config button on hover
+    if config-touch.has-hover && root.config-path != ""
+        && !root.show-apikey-tutorial && !root.show-translate-mode-dialog
+        && !root.show-binding-help-dialog && !root.show-update-dialog
+        && !root.show-usage-details-dialog : Rectangle {
+        x: 14px;
+        y: Math.max(12px, config-footer-btn.absolute-position.y - self.height - 8px);
+        width: Math.min(root.width - 28px, config-tip-col.preferred-width);
+        height: config-tip-col.preferred-height;
+        border-radius: 7px;
+        background: #0d1422;
+        border-width: 1px;
+        border-color: Theme.border-active;
+
+        config-tip-col := VerticalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 7px;
+            padding-bottom: 7px;
+            spacing: 3px;
+
+            Text {
+                text: "配置文件路径（点击打开所在目录）";
+                color: Theme.accent-primary;
+                font-size: 11px;
+                font-weight: 600;
+            }
+
+            Text {
+                text: root.config-path;
+                color: Theme.text-primary;
+                font-size: 12px;
+                wrap: char-wrap;
             }
         }
     }

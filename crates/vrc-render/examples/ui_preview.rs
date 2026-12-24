@@ -112,6 +112,13 @@ const SCENES: &[SceneSpec] = &[
         description: "控制台 - 阿里云百炼 API Key 教程弹窗",
     },
     SceneSpec {
+        name: "settings_config_tooltip",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 侧栏「打开配置目录」悬停完整路径 Tooltip",
+    },
+    SceneSpec {
         name: "speak_desktop",
         group: "speak",
         default_w: 840,
@@ -421,6 +428,17 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.surface
                 .render_if_needed()
                 .expect("render settings_apikey_dialog")
+                .to_vec()
+        }
+        "settings_config_tooltip" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(0);
+            let _ = host.surface.render_if_needed();
+            host.surface
+                .inject_pointer_moved(94.0, (h as f32 - 32.0).max(10.0));
+            host.surface
+                .render_if_needed()
+                .expect("render settings_config_tooltip")
                 .to_vec()
         }
         "speak_desktop" | "speak_narrow" => {

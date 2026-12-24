@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -9,7 +10,7 @@ use vrc_core::{
     UsageSnapshot, WindowAnchorMode,
 };
 use vrc_openvr::SteamVrBindingSnapshot;
-use vrc_render::{Key, OffscreenSurface, SettingsWindowHost, SharedString};
+use vrc_render::{ComponentHandle, Key, OffscreenSurface, SettingsWindowHost, SharedString};
 
 use crate::config_save::ConfigSave;
 use crate::settings_actions::SettingsChange;
@@ -93,6 +94,29 @@ impl DesktopSettingsHost {
 
         host.ui
             .set_config_path(save.path().display().to_string().into());
+        // Callback: Open config.json parent directory (and highlight the file) in File Explorer
+        {
+            let config_path = save.path().to_path_buf();
+            let ui_weak = host.ui.as_weak();
+            host.ui.on_open_config_dir_clicked(move || {
+                match open_config_dir(&config_path) {
+                    Ok(()) => {
+                        info!(path = %config_path.display(), "Opened config directory in Explorer");
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_status_banner("已在资源管理器中打开配置文件所在目录".into());
+                            ui.set_status_banner_level(1);
+                        }
+                    }
+                    Err(msg) => {
+                        warn!(path = %config_path.display(), error = %msg, "Failed to open config directory");
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_status_banner(format!("打开配置目录失败：{msg}").into());
+                            ui.set_status_banner_level(3);
+                        }
+                    }
+                }
+            });
+        }
         let last_usage = usage::bind(&host.ui, save.path(), &actions);
         models::bind(&host.ui, &save, &actions);
         audio::bind(
@@ -479,5 +503,106 @@ impl DesktopSettingsHost {
                 false
             }
         }
+    }
+}
+
+/// Build the raw Windows `explorer.exe` argument string for revealing `config_path`.
+///
+/// Resolves relative paths and normalizes path separators via `std::path::absolute` (without
+/// introducing a `\\?\` verbatim prefix that `explorer.exe` rejects), then uses `/select,"<path>"`
+/// when the config file already exists or falls back to opening the existing parent directory.
+#[cfg(windows)]
+fn build_explorer_open_arg(config_path: &Path) -> Result<String, String> {
+    let raw_in = config_path.to_string_lossy();
+    if raw_in.is_empty() || raw_in.contains(['"', '\0', '\r', '\n']) {
+        return Err("配置文件路径包含无效字符".to_string());
+    }
+
+    let abs = std::path::absolute(config_path)
+        .map_err(|err| format!("无法解析配置文件路径：{err}"))?;
+    let (select_file, target) = if abs.exists() {
+        (true, abs.as_path())
+    } else if let Some(parent) = abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.exists())
+    {
+        (false, parent)
+    } else {
+        return Err("配置文件目录尚未创建，请先保存一次配置".to_string());
+    };
+
+    let raw = target.to_string_lossy();
+    if raw.is_empty() || raw.contains(['"', '\0', '\r', '\n']) {
+        return Err("配置文件路径包含无效字符".to_string());
+    }
+
+    if select_file {
+        Ok(format!("/select,\"{raw}\""))
+    } else {
+        Ok(format!("\"{raw}\""))
+    }
+}
+
+/// Open Windows File Explorer pointing at `config_path` (selecting `config.json` when present).
+#[cfg(windows)]
+fn open_config_dir(config_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let raw_arg = build_explorer_open_arg(config_path)?;
+    std::process::Command::new("explorer.exe")
+        .raw_arg(raw_arg)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(all(test, windows))]
+mod config_dir_tests {
+    use super::build_explorer_open_arg;
+    use std::path::PathBuf;
+
+    #[test]
+    fn explorer_arg_selects_existing_file_and_handles_spaces_commas_and_forward_slashes() {
+        let dir = std::env::temp_dir().join(format!(
+            "vrc_mute_helper_cfg, test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("config.json");
+        std::fs::write(&file, "{}").expect("write temp config");
+
+        let arg = build_explorer_open_arg(&file).expect("existing file should build /select arg");
+        assert_eq!(arg, format!("/select,\"{}\"", file.display()));
+
+        // Forward slashes must be normalized to backslashes for Windows Explorer.
+        let slash_path = PathBuf::from(file.to_string_lossy().replace('\\', "/"));
+        let arg_slash =
+            build_explorer_open_arg(&slash_path).expect("forward-slash path should normalize");
+        assert_eq!(arg_slash, format!("/select,\"{}\"", file.display()));
+        assert!(!arg_slash.contains('/' ) || arg_slash.starts_with("/select,\""));
+
+        let _ = std::fs::remove_file(&file);
+        let arg_dir = build_explorer_open_arg(&file)
+            .expect("missing file with existing parent should fall back to parent dir");
+        assert_eq!(arg_dir, format!("\"{}\"", dir.display()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(build_explorer_open_arg(&file).is_err());
+    }
+
+    #[test]
+    fn explorer_arg_resolves_relative_path_and_rejects_missing_or_invalid_paths() {
+        // Relative nonexistent file in CWD resolves parent to absolute CWD instead of failing.
+        let rel = PathBuf::from("__nonexistent_vrc_rel_cfg__.json");
+        let cwd = std::env::current_dir().expect("cwd");
+        let arg = build_explorer_open_arg(&rel).expect("relative path parent should resolve to cwd");
+        assert_eq!(arg, format!("\"{}\"", cwd.display()));
+
+        let nonexistent = PathBuf::from("Z:\\__nonexistent_vrc_dir_9999__\\config.json");
+        let err_missing = build_explorer_open_arg(&nonexistent).unwrap_err();
+        assert!(err_missing.contains("尚未创建"), "got: {err_missing}");
+
+        let bad = PathBuf::from("C:\\bad\"path\\config.json");
+        let err_bad = build_explorer_open_arg(&bad).unwrap_err();
+        assert!(err_bad.contains("无效字符"), "got: {err_bad}");
     }
 }
