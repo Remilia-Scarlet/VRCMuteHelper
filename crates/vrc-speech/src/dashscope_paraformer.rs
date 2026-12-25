@@ -1157,7 +1157,7 @@ mod tests {
         println!("[live_paraformer_smoke] testing model={}", cfg.model);
         assert!(
             cfg.resolve_api_key().is_some(),
-            "Please configure speak_provider.api_key in config.json or set DASHSCOPE_API_KEY"
+            "Please configure Bailian API key in config.json"
         );
         let provider = DashScopeParaformerProvider::new(cfg);
         let (audio_tx, audio_rx) = mpsc::channel(32);

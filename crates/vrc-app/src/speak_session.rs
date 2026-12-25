@@ -25,11 +25,14 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use vrc_audio::{start_tagged_mic_capture, AudioEvent, MicCaptureHandle};
 use vrc_core::{
-    AudioConfig, DesktopEditTranslateMode, SharedUsageStore, SpeakProviderConfig, UsageSnapshot,
+    AudioConfig, DesktopEditTranslateMode, ResolvedModel, SharedUsageStore, SpeakProviderConfig,
+    UsageSnapshot,
 };
+#[cfg(test)]
+use vrc_speech::DashScopeParaformerProvider;
 use vrc_speech::{
-    pcm16_to_le_bytes, AudioUsageTracker, DashScopeParaformerProvider, DashScopeTextTranslator,
-    SpeechToTextProvider, SttAudioInput, SttProviderEvent, SttTokenUsage,
+    build_stt_provider, build_text_translator, pcm16_to_le_bytes, AudioUsageTracker,
+    DashScopeTextTranslator, SpeechToTextProvider, SttAudioInput, SttProviderEvent, SttTokenUsage,
 };
 
 /// Aggregate 4 x 16ms frames (64ms = 2048 bytes @ 16kHz PCM16) per WebSocket binary frame.
@@ -59,7 +62,11 @@ pub enum SpeakCommand {
     },
     SetManualLimitReached(bool),
     SendManualDraft(String),
-    UpdateProviderConfig(SpeakProviderConfig),
+    UpdateModels {
+        speak: SpeakProviderConfig,
+        asr: Option<ResolvedModel>,
+        translate: Option<ResolvedModel>,
+    },
     UpdateAudioConfig(AudioConfig),
     ResetUsage,
     Shutdown,
@@ -146,6 +153,8 @@ pub struct SpeakSessionManager {
     translator: Option<DashScopeTextTranslator>,
     translation_failed: bool,
     provider: Arc<dyn SpeechToTextProvider>,
+    asr_billing_model: Option<String>,
+    translate_model_fingerprint: String,
     usage: Arc<AudioUsageTracker>,
     usage_store: Option<SharedUsageStore>,
     last_usage_emit: Instant,
@@ -208,6 +217,8 @@ impl SpeakSessionManager {
         let translate_targets = SpeakTranslateTargets::from_config(&speak_cfg);
         let send_translation_only = speak_cfg.send_translation_only;
         let translator = DashScopeTextTranslator::from_speak_config(&speak_cfg).ok();
+        let translate_model_fingerprint =
+            format!("{}|{}", speak_cfg.translate_base_url, speak_cfg.translate_model);
         Self {
             audio_cfg,
             speak_cfg,
@@ -218,6 +229,8 @@ impl SpeakSessionManager {
             translator,
             translation_failed: false,
             provider,
+            asr_billing_model: None,
+            translate_model_fingerprint,
             usage: Arc::new(AudioUsageTracker::default()),
             usage_store,
             last_usage_emit: Instant::now() - Duration::from_secs(1),
@@ -258,6 +271,33 @@ impl SpeakSessionManager {
             reconnect_attempts: 0,
             fatal_error_latched: false,
         }
+    }
+
+    fn resolved_translate_fingerprint(translate: Option<&ResolvedModel>) -> String {
+        translate
+            .map(|m| {
+                format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    m.ref_id,
+                    m.endpoint_url,
+                    m.model_name,
+                    m.protocol.as_id(),
+                    m.disable_thinking,
+                    m.is_ready
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_initial_resolved_models(
+        &mut self,
+        asr_billing_model: String,
+        translate: Option<&ResolvedModel>,
+        translator: Option<DashScopeTextTranslator>,
+    ) {
+        self.asr_billing_model = Some(asr_billing_model);
+        self.translate_model_fingerprint = Self::resolved_translate_fingerprint(translate);
+        self.translator = translator;
     }
 
     pub async fn run(mut self) {
@@ -369,8 +409,12 @@ impl SpeakSessionManager {
                                 self.handle_send_manual_draft(text);
                             }
                         }
-                        Some(SpeakCommand::UpdateProviderConfig(new_cfg)) => {
-                            self.handle_update_provider_config(new_cfg);
+                        Some(SpeakCommand::UpdateModels {
+                            speak,
+                            asr,
+                            translate,
+                        }) => {
+                            self.handle_update_models(speak, asr, translate);
                         }
                         Some(SpeakCommand::UpdateAudioConfig(new_audio)) => {
                             self.handle_update_audio_config(new_audio);
@@ -634,13 +678,40 @@ impl SpeakSessionManager {
         }
     }
 
+    #[cfg(test)]
     fn handle_update_provider_config(&mut self, new_cfg: SpeakProviderConfig) {
         let translate_model_changed = self.speak_cfg.translate_model != new_cfg.translate_model
             || self.speak_cfg.base_url != new_cfg.base_url;
         self.speak_cfg = new_cfg.clone();
+        self.asr_billing_model = None;
+        self.translate_model_fingerprint = format!(
+            "{}|{}",
+            self.speak_cfg.translate_base_url, self.speak_cfg.translate_model
+        );
         self.update_translation_policy();
         self.translator = DashScopeTextTranslator::from_speak_config(&self.speak_cfg).ok();
         self.provider = Arc::new(DashScopeParaformerProvider::new(new_cfg));
+        self.finish_provider_reload(translate_model_changed);
+    }
+
+    fn handle_update_models(
+        &mut self,
+        new_cfg: SpeakProviderConfig,
+        asr: Option<ResolvedModel>,
+        translate: Option<ResolvedModel>,
+    ) {
+        let next_mt_fp = Self::resolved_translate_fingerprint(translate.as_ref());
+        let translate_model_changed = self.translate_model_fingerprint != next_mt_fp;
+        self.speak_cfg = new_cfg;
+        self.translate_model_fingerprint = next_mt_fp;
+        self.asr_billing_model = asr.as_ref().map(ResolvedModel::billing_key);
+        self.update_translation_policy();
+        self.translator = build_text_translator(translate.as_ref(), "en").map(|a| (*a).clone());
+        self.provider = build_stt_provider(asr.as_ref(), &self.speak_cfg);
+        self.finish_provider_reload(translate_model_changed);
+    }
+
+    fn finish_provider_reload(&mut self, translate_model_changed: bool) {
         self.translation_failed = false;
         self.advance_generation_and_hard_cancel(false);
         if translate_model_changed {
@@ -672,7 +743,7 @@ impl SpeakSessionManager {
         }
         info!(
             base_url = %self.speak_cfg.base_url,
-            model = %self.speak_cfg.model,
+            model = %self.asr_billing_model.as_deref().unwrap_or(self.speak_cfg.model.as_str()),
             translate_model = %self.speak_cfg.translate_model,
             "Hot-reloaded Speak provider configuration"
         );
@@ -834,7 +905,11 @@ impl SpeakSessionManager {
         let (cancel_tx, cancel_rx) = watch::channel(false);
 
         let provider = Arc::clone(&self.provider);
-        let model: Arc<str> = Arc::from(self.speak_cfg.model.as_str());
+        let model: Arc<str> = Arc::from(
+            self.asr_billing_model
+                .as_deref()
+                .unwrap_or(self.speak_cfg.model.as_str()),
+        );
         let fwd_tx = self.stt_event_tx.clone();
 
         tokio::spawn(async move {

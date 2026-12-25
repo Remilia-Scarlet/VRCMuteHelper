@@ -1364,7 +1364,7 @@ mod tests {
         let key = app_cfg
             .translate_provider
             .resolve_api_key(&app_cfg.speak_provider.api_key)
-            .expect("set API key in config.json or DASHSCOPE_API_KEY");
+            .expect("configure Bailian API key in config.json");
 
         let mut tr_cfg = app_cfg.translate_provider.clone();
         tr_cfg.api_key = key;

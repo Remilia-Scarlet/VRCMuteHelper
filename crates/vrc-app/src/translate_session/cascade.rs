@@ -41,7 +41,11 @@ impl TranslateSessionManager {
             return;
         }
         let provider = Arc::clone(&self.cascade_asr_provider);
-        let model = asr_model(&self.translate_cfg).into();
+        let model: Arc<str> = if self.cascade_asr_billing_model.trim().is_empty() {
+            asr_model(&self.translate_cfg).into()
+        } else {
+            self.cascade_asr_billing_model.clone().into()
+        };
         self.active_cascade_asr = Some(Stream::spawn(
             self,
             model,
@@ -82,6 +86,10 @@ impl TranslateSessionManager {
     pub(super) fn on_transcript(&mut self, session_id: u64, stt: SttEvent) {
         let text = stt.text.trim().to_owned();
         if text.is_empty() {
+            if stt.is_final {
+                // Clear any retracted partial so `Finished` does not promote it into a subtitle.
+                self.remove_partial(session_id, &stt.sentence_id);
+            }
             return;
         }
         let utterance_id = format!("cas_{session_id}_{}", stt.sentence_id);

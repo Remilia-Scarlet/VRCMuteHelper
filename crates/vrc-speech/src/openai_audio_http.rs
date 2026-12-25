@@ -1,0 +1,456 @@
+//! OpenAI-compatible HTTP `/audio/transcriptions` speech-to-text provider.
+//!
+//! Works with OpenAI, Groq, OneAPI/NewAPI third-party relays, and local OpenAI-compatible
+//! Whisper servers (`faster-whisper-server`, `whisper.cpp --server`). Relies on local VAD
+//! utterance segmentation (`PcmBytes` -> `Finish`) to upload one WAV utterance per turn.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::{
+    SpeechError, SpeechToTextProvider, SttAudioInput, SttEvent, SttProviderEvent, SttTokenUsage,
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// 16 kHz / 16-bit / Mono PCM = 32,000 bytes/sec. Cap at 60 seconds per utterance (~1.92 MB).
+const MAX_UTTERANCE_PCM_BYTES: usize = 32_000 * 60;
+/// Ignore ultra-short clicks/pops under 80ms (2,560 bytes @ 16 kHz PCM16).
+const MIN_UTTERANCE_PCM_BYTES: usize = 2_560;
+
+/// Configuration for [`OpenAiAudioHttpProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiAudioHttpConfig {
+    /// Concrete `/audio/transcriptions` endpoint URL.
+    pub endpoint_url: String,
+    /// Bearer API key (required for cloud/relay endpoints).
+    pub api_key: String,
+    /// Wire model ID (e.g. `"whisper-1"`, `"whisper-large-v3-turbo"`).
+    pub model_name: String,
+    /// Optional ISO-639-1 language hint (only sent when a single hint is configured).
+    pub language_hint: Option<String>,
+}
+
+/// Utterance-based HTTP ASR adapter implementing [`SpeechToTextProvider`].
+pub struct OpenAiAudioHttpProvider {
+    cfg: OpenAiAudioHttpConfig,
+    client: Result<reqwest::Client, String>,
+}
+
+impl OpenAiAudioHttpProvider {
+    /// Create a new OpenAI-compatible HTTP transcription provider.
+    pub fn new(cfg: OpenAiAudioHttpConfig) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| format!("HTTP client build failed: {e}"));
+        Self { cfg, client }
+    }
+}
+
+/// Wrap raw 16-bit signed Little-Endian PCM bytes into a standard 44-byte RIFF/WAVE file.
+pub fn pcm16_to_wav(pcm_bytes: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate
+        .saturating_mul(u32::from(channels))
+        .saturating_mul(u32::from(bits_per_sample / 8));
+    let block_align = channels.saturating_mul(bits_per_sample / 8);
+    let data_len = u32::try_from(pcm_bytes.len()).unwrap_or(u32::MAX);
+    let riff_size = data_len.saturating_add(36);
+
+    let mut out = Vec::with_capacity(44 + pcm_bytes.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // AudioFormat = 1 (PCM)
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm_bytes);
+    out
+}
+
+/// Build an RFC 7578 `multipart/form-data` payload for `POST /audio/transcriptions`.
+pub fn build_multipart_transcription_body(
+    boundary: &str,
+    wav_bytes: &[u8],
+    model: &str,
+    language_hint: Option<&str>,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav_bytes.len() + 512);
+
+    // Part 1: model
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+    body.extend_from_slice(model.as_bytes());
+    body.extend_from_slice(b"\r\n");
+
+    // Part 2: response_format = json
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"response_format\"\r\n\r\n");
+    body.extend_from_slice(b"json\r\n");
+
+    // Optional Part 3: language
+    if let Some(lang) = language_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\r\n\r\n");
+        body.extend_from_slice(lang.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+
+    // Final Part: audio WAV file
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
+    body.extend_from_slice(wav_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Parse transcript text and optional token usage from `/audio/transcriptions` response body.
+pub fn parse_transcription_response(body: &str) -> Result<(String, Option<SttTokenUsage>), SpeechError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok((String::new(), None));
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        // Some third-party relays wrap API errors in HTTP 200 `{"error": {...}}` payloads.
+        if let Some(err_obj) = val.get("error") {
+            if !err_obj.is_null() {
+                let code = err_obj
+                    .get("code")
+                    .or_else(|| err_obj.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("API_ERROR")
+                    .to_string();
+                let message = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err_obj.to_string());
+                return Err(SpeechError::TaskFailed { code, message });
+            }
+        }
+        let text = val
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let usage = val.get("usage").and_then(Value::as_object).and_then(|u| {
+            let input_tokens = u
+                .get("input_tokens")
+                .or_else(|| u.get("prompt_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output_tokens = u
+                .get("output_tokens")
+                .or_else(|| u.get("completion_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if input_tokens > 0 || output_tokens > 0 {
+                return Some(SttTokenUsage {
+                    input_tokens,
+                    output_tokens,
+                });
+            }
+            let total = u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0);
+            (total > 0).then_some(SttTokenUsage {
+                input_tokens: total,
+                output_tokens: 0,
+            })
+        });
+        return Ok((text, usage));
+    }
+    // Some lightweight relays return plain text directly.
+    Ok((trimmed.to_string(), None))
+}
+
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+#[async_trait]
+impl SpeechToTextProvider for OpenAiAudioHttpProvider {
+    async fn run_session(
+        &self,
+        mut audio_rx: mpsc::Receiver<SttAudioInput>,
+        event_tx: mpsc::Sender<SttProviderEvent>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<(), SpeechError> {
+        if self.cfg.api_key.trim().is_empty() {
+            let err = SpeechError::MissingApiKey;
+            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+            return Err(err);
+        }
+        if self.cfg.endpoint_url.trim().is_empty() || self.cfg.model_name.trim().is_empty() {
+            let err = SpeechError::InvalidConfig(
+                "OpenAI Audio HTTP endpoint or model name is empty".to_string(),
+            );
+            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+            return Err(err);
+        }
+        let client = match &self.client {
+            Ok(c) => c,
+            Err(msg) => {
+                let err = SpeechError::InvalidConfig(msg.clone());
+                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+                return Err(err);
+            }
+        };
+
+        let _ = event_tx.send(SttProviderEvent::Connected).await;
+
+        let mut pcm = Vec::<u8>::with_capacity(64_000);
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel) => {
+                    return Err(SpeechError::Cancelled);
+                }
+                maybe_input = audio_rx.recv() => {
+                    match maybe_input {
+                        Some(SttAudioInput::PcmBytes(chunk)) => {
+                            let remaining = MAX_UTTERANCE_PCM_BYTES.saturating_sub(pcm.len());
+                            if remaining > 0 {
+                                let take = chunk.len().min(remaining);
+                                pcm.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                        Some(SttAudioInput::Finish) | None => break,
+                    }
+                }
+            }
+        }
+
+        if *cancel.borrow() {
+            return Err(SpeechError::Cancelled);
+        }
+        if pcm.len() < MIN_UTTERANCE_PCM_BYTES {
+            let _ = event_tx.send(SttProviderEvent::Finished).await;
+            return Ok(());
+        }
+
+        let wav = pcm16_to_wav(&pcm, 16_000, 1);
+        let boundary = format!("----VrcMuteHelper{}", Uuid::new_v4().simple());
+        let body = build_multipart_transcription_body(
+            &boundary,
+            &wav,
+            self.cfg.model_name.trim(),
+            self.cfg.language_hint.as_deref(),
+        );
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+
+        debug!(
+            endpoint = %self.cfg.endpoint_url,
+            model = %self.cfg.model_name,
+            pcm_bytes = pcm.len(),
+            "Uploading utterance WAV to OpenAI-compatible Audio HTTP endpoint"
+        );
+
+        let send_fut = client
+            .post(self.cfg.endpoint_url.trim())
+            .bearer_auth(self.cfg.api_key.trim())
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send();
+
+        let resp = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel) => {
+                return Err(SpeechError::Cancelled);
+            }
+            res = send_fut => {
+                match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let err = SpeechError::Connection(format!("ASR HTTP request failed: {e}"));
+                        let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+                        return Err(err);
+                    }
+                }
+            }
+        };
+
+        let status = resp.status();
+        let text_body = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel) => {
+                return Err(SpeechError::Cancelled);
+            }
+            res = resp.text() => {
+                res.unwrap_or_default()
+            }
+        };
+
+        if !status.is_success() {
+            let err = if status.as_u16() == 401 || status.as_u16() == 403 {
+                SpeechError::AuthFailed {
+                    code: status.as_u16().to_string(),
+                    message: text_body,
+                }
+            } else if status.as_u16() == 400 || status.as_u16() == 404 || status.as_u16() == 422 {
+                SpeechError::TaskFailed {
+                    code: format!("InvalidParameter_{}", status.as_u16()),
+                    message: text_body,
+                }
+            } else {
+                SpeechError::Connection(format!("HTTP {}: {}", status.as_u16(), text_body))
+            };
+            warn!(%err, "OpenAI Audio HTTP transcription failed");
+            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+            return Err(err);
+        }
+
+        let (transcript, usage) = match parse_transcription_response(&text_body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(%err, "OpenAI Audio HTTP returned error payload");
+                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+                return Err(err);
+            }
+        };
+        if let Some(u) = usage {
+            if !u.is_empty() {
+                let _ = event_tx.send(SttProviderEvent::TokenUsageDelta(u)).await;
+            }
+        }
+        if !transcript.is_empty() {
+            let _ = event_tx
+                .send(SttProviderEvent::Transcript(SttEvent {
+                    sentence_id: Uuid::new_v4().simple().to_string(),
+                    text: transcript,
+                    is_final: true,
+                }))
+                .await;
+        }
+        let _ = event_tx.send(SttProviderEvent::Finished).await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm16_to_wav_writes_valid_riff_header_and_payload() {
+        let pcm = vec![1u8, 2, 3, 4, 5, 6];
+        let wav = pcm16_to_wav(&pcm, 16_000, 1);
+        assert_eq!(wav.len(), 44 + 6);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 42);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 32_000);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 6);
+        assert_eq!(&wav[44..], &pcm[..]);
+    }
+
+    #[test]
+    fn multipart_body_contains_model_format_optional_language_and_wav() {
+        let body = build_multipart_transcription_body("BOUND", b"WAVDATA", "whisper-1", Some("zh"));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--BOUND\r\n"));
+        assert!(text.contains("name=\"model\"\r\n\r\nwhisper-1\r\n"));
+        assert!(text.contains("name=\"response_format\"\r\n\r\njson\r\n"));
+        assert!(text.contains("name=\"language\"\r\n\r\nzh\r\n"));
+        assert!(text.contains("filename=\"utterance.wav\""));
+        assert!(text.contains("WAVDATA\r\n--BOUND--\r\n"));
+    }
+
+    #[test]
+    fn parse_transcription_response_handles_json_usage_and_plain_text() {
+        let (text, usage) = parse_transcription_response(
+            r#"{"text":" 你好世界 ","usage":{"input_tokens":120,"output_tokens":15}}"#,
+        )
+        .unwrap();
+        assert_eq!(text, "你好世界");
+        assert_eq!(
+            usage,
+            Some(SttTokenUsage {
+                input_tokens: 120,
+                output_tokens: 15
+            })
+        );
+
+        let (plain, usage2) = parse_transcription_response("hello world").unwrap();
+        assert_eq!(plain, "hello world");
+        assert_eq!(usage2, None);
+
+        let (empty, usage3) = parse_transcription_response("   ").unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(usage3, None);
+
+        let err = parse_transcription_response(
+            r#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SpeechError::TaskFailed { .. }));
+        assert!(err.is_fatal());
+    }
+
+    #[tokio::test]
+    async fn missing_api_key_emits_error_and_returns_err() {
+        let provider = OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
+            endpoint_url: "https://api.example.com/v1/audio/transcriptions".into(),
+            api_key: String::new(),
+            model_name: "whisper-1".into(),
+            language_hint: None,
+        });
+        let (_audio_tx, audio_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let res = provider.run_session(audio_rx, event_tx, cancel_rx).await;
+        assert!(matches!(res, Err(SpeechError::MissingApiKey)));
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(SttProviderEvent::Error(SpeechError::MissingApiKey))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ultra_short_audio_finishes_cleanly_without_network_call() {
+        let provider = OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
+            endpoint_url: "http://127.0.0.1:9/audio/transcriptions".into(),
+            api_key: "sk-test".into(),
+            model_name: "whisper-1".into(),
+            language_hint: None,
+        });
+        let (audio_tx, audio_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        audio_tx.send(SttAudioInput::PcmBytes(vec![0u8; 320])).await.unwrap();
+        audio_tx.send(SttAudioInput::Finish).await.unwrap();
+        drop(audio_tx);
+
+        let res = provider.run_session(audio_rx, event_tx, cancel_rx).await;
+        assert!(res.is_ok());
+        assert!(matches!(event_rx.recv().await, Some(SttProviderEvent::Connected)));
+        assert!(matches!(event_rx.recv().await, Some(SttProviderEvent::Finished)));
+    }
+}

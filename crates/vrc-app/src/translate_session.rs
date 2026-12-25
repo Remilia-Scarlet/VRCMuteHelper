@@ -15,7 +15,8 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 use vrc_audio::{start_tagged_loopback_capture, AudioEvent, LoopbackCaptureHandle, LoopbackStatus};
 use vrc_core::{
-    AudioConfig, SharedUsageStore, TranslateMode, TranslateProviderConfig, UsageSnapshot,
+    AudioConfig, ResolvedModel, SharedUsageStore, TranslateMode, TranslateProviderConfig,
+    UsageSnapshot,
 };
 use vrc_speech::{
     pcm16_to_le_bytes, DashScopeTextTranslator, LiveTranslateProvider, SpeechError,
@@ -39,9 +40,16 @@ pub enum TranslateCommand {
     StartListening,
     StopListening,
     Clear,
+    #[cfg(test)]
     UpdateProviderConfig {
         translate: TranslateProviderConfig,
         fallback_speak_api_key: String,
+    },
+    UpdateModels {
+        translate: TranslateProviderConfig,
+        live: Option<ResolvedModel>,
+        cascade_asr: Option<ResolvedModel>,
+        cascade_translate: Option<ResolvedModel>,
     },
     UpdateAudioConfig(AudioConfig),
     Shutdown,
@@ -76,6 +84,18 @@ pub struct TranslateSessionManager {
     live_provider: Arc<dyn LiveTranslateProvider>,
     cascade_asr_provider: Arc<dyn SpeechToTextProvider>,
     cascade_translator: Option<Arc<dyn TextTranslationProvider>>,
+    use_registry_readiness: bool,
+    live_model_configured: bool,
+    live_provider_enabled: bool,
+    live_model_ready: bool,
+    cascade_asr_configured: bool,
+    cascade_asr_provider_enabled: bool,
+    cascade_asr_ready: bool,
+    cascade_mt_configured: bool,
+    cascade_mt_provider_enabled: bool,
+    cascade_mt_ready: bool,
+    live_billing_model: String,
+    cascade_asr_billing_model: String,
 
     cmd_rx: mpsc::UnboundedReceiver<TranslateCommand>,
     ui_tx: mpsc::UnboundedSender<TranslateUiUpdate>,
@@ -128,6 +148,8 @@ impl TranslateSessionManager {
         let (event_tx, event_rx) = mpsc::channel(128);
         let (mt_event_tx, mt_event_rx) = mpsc::unbounded_channel();
 
+        let live_billing_model = translate_cfg.model.trim().to_string();
+        let cascade_asr_billing_model = provider::asr_model(&translate_cfg);
         Self {
             audio_cfg,
             translate_cfg,
@@ -136,6 +158,18 @@ impl TranslateSessionManager {
             live_provider,
             cascade_asr_provider,
             cascade_translator: cascade_translator.map(|mt| mt as Arc<dyn TextTranslationProvider>),
+            use_registry_readiness: false,
+            live_model_configured: true,
+            live_provider_enabled: true,
+            live_model_ready: true,
+            cascade_asr_configured: true,
+            cascade_asr_provider_enabled: true,
+            cascade_asr_ready: true,
+            cascade_mt_configured: false,
+            cascade_mt_provider_enabled: true,
+            cascade_mt_ready: true,
+            live_billing_model,
+            cascade_asr_billing_model,
             cmd_rx,
             ui_tx,
             generation: 0,
@@ -305,6 +339,72 @@ impl TranslateSessionManager {
         });
     }
 
+    pub(super) fn set_resolved_model_state(
+        &mut self,
+        live: Option<&ResolvedModel>,
+        cascade_asr: Option<&ResolvedModel>,
+        cascade_translate: Option<&ResolvedModel>,
+    ) {
+        self.use_registry_readiness = true;
+        self.live_model_configured = live.is_some();
+        self.live_provider_enabled = live.is_some_and(|m| m.provider_enabled);
+        self.live_model_ready = live.is_some_and(|m| m.is_ready);
+        self.cascade_asr_configured = cascade_asr.is_some();
+        self.cascade_asr_provider_enabled = cascade_asr.is_some_and(|m| m.provider_enabled);
+        self.cascade_asr_ready = cascade_asr.is_some_and(|m| m.is_ready);
+        self.cascade_mt_configured = cascade_translate.is_some();
+        self.cascade_mt_provider_enabled = cascade_translate.is_some_and(|m| m.provider_enabled);
+        self.cascade_mt_ready = cascade_translate.is_some_and(|m| m.is_ready);
+        self.live_billing_model = live
+            .map(ResolvedModel::billing_key)
+            .unwrap_or_else(|| self.translate_cfg.model.trim().to_string());
+        self.cascade_asr_billing_model = cascade_asr
+            .map(ResolvedModel::billing_key)
+            .unwrap_or_else(|| provider::asr_model(&self.translate_cfg));
+    }
+
+    fn active_mode_unavailable_status(&self) -> Option<&'static str> {
+        if self.use_registry_readiness {
+            match self.translate_cfg.mode {
+                TranslateMode::LiveTranslate => {
+                    if !self.live_model_configured {
+                        Some("未配同传模型")
+                    } else if !self.live_provider_enabled {
+                        Some("服务商已禁用")
+                    } else if !self.live_model_ready {
+                        Some("未配置 Key")
+                    } else {
+                        None
+                    }
+                }
+                TranslateMode::CascadeAsrMt => {
+                    if !self.cascade_asr_configured {
+                        Some("未配识别模型")
+                    } else if !self.cascade_asr_provider_enabled {
+                        Some("服务商已禁用")
+                    } else if !self.cascade_asr_ready {
+                        Some("未配置 Key")
+                    } else if self.cascade_mt_configured && !self.cascade_mt_provider_enabled {
+                        Some("翻译服务商已禁用")
+                    } else if self.cascade_mt_configured && !self.cascade_mt_ready {
+                        Some("未配翻译 Key")
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else if self
+            .translate_cfg
+            .resolve_api_key(&self.fallback_speak_api_key)
+            .is_none()
+        {
+            Some("未配置 Key")
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
     fn rebuild_providers(&mut self) {
         let providers = Providers::build(&self.translate_cfg, &self.fallback_speak_api_key);
         self.live_provider = providers.live;
@@ -312,6 +412,9 @@ impl TranslateSessionManager {
         self.cascade_translator = providers
             .translator
             .map(|mt| mt as Arc<dyn TextTranslationProvider>);
+        self.use_registry_readiness = false;
+        self.live_billing_model = self.translate_cfg.model.trim().to_string();
+        self.cascade_asr_billing_model = provider::asr_model(&self.translate_cfg);
     }
 
     fn handle_command(&mut self, cmd: TranslateCommand) {
@@ -326,6 +429,7 @@ impl TranslateSessionManager {
                     self.emit_idle_status();
                 }
             }
+            #[cfg(test)]
             TranslateCommand::UpdateProviderConfig {
                 translate,
                 fallback_speak_api_key,
@@ -343,13 +447,51 @@ impl TranslateSessionManager {
                 self.fatal_error_latched = false;
                 self.reset_capture_gate();
                 if self.listening {
-                    if self
-                        .translate_cfg
-                        .resolve_api_key(&self.fallback_speak_api_key)
-                        .is_none()
-                    {
+                    if let Some(err_status) = self.active_mode_unavailable_status() {
                         self.fatal_error_latched = true;
-                        self.emit_status("未配置 Key", 3);
+                        self.emit_status(err_status, 3);
+                    } else {
+                        self.emit_idle_status();
+                    }
+                }
+            }
+            TranslateCommand::UpdateModels {
+                translate,
+                live,
+                cascade_asr,
+                cascade_translate,
+            } => {
+                info!(
+                    mode = ?translate.mode,
+                    live_model = ?live.as_ref().map(|m| &m.ref_id),
+                    cascade_asr = ?cascade_asr.as_ref().map(|m| &m.ref_id),
+                    cascade_mt = ?cascade_translate.as_ref().map(|m| &m.ref_id),
+                    target = %translate.target_language,
+                    "Hot-reloading Translate multi-provider model configuration"
+                );
+                self.translate_cfg = translate;
+                let providers = Providers::build_from_models(
+                    &self.translate_cfg,
+                    live.as_ref(),
+                    cascade_asr.as_ref(),
+                    cascade_translate.as_ref(),
+                );
+                self.live_provider = providers.live;
+                self.cascade_asr_provider = providers.asr;
+                self.cascade_translator = providers
+                    .translator
+                    .map(|mt| mt as Arc<dyn TextTranslationProvider>);
+                self.set_resolved_model_state(
+                    live.as_ref(),
+                    cascade_asr.as_ref(),
+                    cascade_translate.as_ref(),
+                );
+                self.fatal_error_latched = false;
+                self.reset_capture_gate();
+                if self.listening {
+                    if let Some(err_status) = self.active_mode_unavailable_status() {
+                        self.fatal_error_latched = true;
+                        self.emit_status(err_status, 3);
                     } else {
                         self.emit_idle_status();
                     }
@@ -379,13 +521,9 @@ impl TranslateSessionManager {
         self.fatal_error_latched = false;
         self.restart_loopback();
 
-        if self
-            .translate_cfg
-            .resolve_api_key(&self.fallback_speak_api_key)
-            .is_none()
-        {
+        if let Some(err_status) = self.active_mode_unavailable_status() {
             self.fatal_error_latched = true;
-            self.emit_status("未配置 Key", 3);
+            self.emit_status(err_status, 3);
         }
     }
 

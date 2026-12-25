@@ -33,23 +33,34 @@ impl TranslateController {
         let speak_key = cfg.speak_provider.api_key.clone();
         let max_lines = cfg.windows.translate.max_visible_lines;
 
-        let providers = Providers::build(&tr_cfg, &speak_key);
-
-        let session = runtime_handle.spawn(
-            TranslateSessionManager::new(
-                audio_cfg,
-                tr_cfg,
-                speak_key,
-                max_lines,
-                usage_store,
-                providers.live,
-                providers.asr,
-                providers.translator,
-                cmd_rx,
-                ui_tx,
-            )
-            .run(),
+        let live_model = cfg.models.active_translate_live();
+        let cascade_asr_model = cfg.models.active_translate_cascade_asr();
+        let cascade_mt_model = cfg.models.active_translate_cascade_translate();
+        let providers = Providers::build_from_models(
+            &tr_cfg,
+            live_model.as_ref(),
+            cascade_asr_model.as_ref(),
+            cascade_mt_model.as_ref(),
         );
+
+        let mut manager = TranslateSessionManager::new(
+            audio_cfg,
+            tr_cfg,
+            speak_key,
+            max_lines,
+            usage_store,
+            providers.live,
+            providers.asr,
+            providers.translator,
+            cmd_rx,
+            ui_tx,
+        );
+        manager.set_resolved_model_state(
+            live_model.as_ref(),
+            cascade_asr_model.as_ref(),
+            cascade_mt_model.as_ref(),
+        );
+        let session = runtime_handle.spawn(manager.run());
 
         Self {
             session,

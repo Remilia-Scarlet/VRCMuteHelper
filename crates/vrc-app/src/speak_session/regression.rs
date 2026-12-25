@@ -41,7 +41,7 @@ fn manager() -> (
         osc_tx,
     );
     manager.listening = true;
-    manager.translator = None; // Independent of DASHSCOPE_API_KEY.
+    manager.translator = None; // Keep regression tests focused on STT/outbox behavior.
     (manager, ui_rx, osc_rx)
 }
 

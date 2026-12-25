@@ -442,10 +442,10 @@ mod tests {
         settings.surface.inject_pointer_released(80.0, 36.0);
         assert_eq!(settings_drag_hits.get(), 1, "empty settings sidebar header must trigger drag");
 
-        // Click on empty area inside Flickable body (right content pane, e.g. GroupBox padding)
-        settings.surface.inject_pointer_moved(240.0, 180.0);
-        settings.surface.inject_pointer_pressed(240.0, 180.0);
-        settings.surface.inject_pointer_released(240.0, 180.0);
+        // Click on empty gap between GroupBoxes inside Flickable body (right content pane)
+        settings.surface.inject_pointer_moved(240.0, 146.0);
+        settings.surface.inject_pointer_pressed(240.0, 146.0);
+        settings.surface.inject_pointer_released(240.0, 146.0);
         assert_eq!(
             settings_drag_hits.get(),
             2,

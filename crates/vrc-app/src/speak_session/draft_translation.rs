@@ -252,7 +252,7 @@ impl SpeakSessionManager {
             return;
         }
         if self.translator.is_none() {
-            self.emit_manual_translation_preview("未配置翻译 API Key".to_string());
+            self.emit_manual_translation_preview("未配置可用翻译模型或 API Key".to_string());
             return;
         }
         self.cancel_in_flight_preview_translations();

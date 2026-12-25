@@ -18,6 +18,11 @@ impl SpeakTranscriptBuffer {
     pub fn apply_session_event(&mut self, session_id: u64, ev: SttEvent) {
         let trimmed = ev.text.trim();
         if trimmed.is_empty() {
+            if ev.is_final {
+                // An explicit empty final retracts any earlier interim partial for this session
+                // so stream completion cannot later promote retracted noise.
+                self.active_by_session.retain(|(sid, _)| *sid != session_id);
+            }
             return;
         }
         if ev.is_final {
@@ -120,4 +125,35 @@ fn append_segment(out: &mut String, seg: &str) {
         }
     }
     out.push_str(seg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_final_retracts_pending_partial_without_committing_noise() {
+        let mut buf = SpeakTranscriptBuffer::default();
+        buf.apply_session_event(
+            1,
+            SttEvent {
+                sentence_id: "dg_1".into(),
+                text: "噪音误识别".into(),
+                is_final: false,
+            },
+        );
+        assert_eq!(buf.full_text(), "噪音误识别");
+
+        buf.apply_session_event(
+            1,
+            SttEvent {
+                sentence_id: "dg_1".into(),
+                text: String::new(),
+                is_final: true,
+            },
+        );
+        assert_eq!(buf.full_text(), "");
+        assert!(!buf.commit_session_active(1));
+        assert_eq!(buf.take_committed_text(), "");
+    }
 }

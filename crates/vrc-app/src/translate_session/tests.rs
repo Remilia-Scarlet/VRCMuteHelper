@@ -776,3 +776,35 @@ async fn cascade_finishing_session_keeps_second_short_final_after_prior_final() 
         "trailing short 2nd sentence from finishing session must not be dropped"
     );
 }
+
+#[tokio::test]
+async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
+    let mut m = manager(TranslateMode::CascadeAsrMt);
+
+    let mut reg = vrc_core::ModelRegistry::default();
+    reg.bailian_mut().unwrap().api_key = "sk-bailian".into();
+    let ready_asr = reg.active_translate_cascade_asr().unwrap();
+
+    // Explicitly opting out of cascade translation (`None`) is allowed (ASR-only subtitles).
+    m.set_resolved_model_state(None, Some(&ready_asr), None);
+    assert_eq!(m.active_mode_unavailable_status(), None);
+
+    // Selecting a translation model whose provider lacks an API key surfaces an explicit status.
+    let mut relay = vrc_core::ProviderConfig::new_from_preset(
+        "relay-1".into(),
+        vrc_core::ProviderPreset::OpenAiCompatible,
+        Some("中转".into()),
+    );
+    reg.providers.push(relay.clone());
+    let missing_key_mt = reg.resolve("relay-1::gpt-4o-mini").unwrap();
+    m.set_resolved_model_state(None, Some(&ready_asr), Some(&missing_key_mt));
+    assert_eq!(m.active_mode_unavailable_status(), Some("未配翻译 Key"));
+
+    // Selecting a translation model whose provider is disabled surfaces a disabled-provider status.
+    relay.api_key = "sk-relay".into();
+    relay.enabled = false;
+    *reg.provider_mut("relay-1").unwrap() = relay;
+    let disabled_mt = reg.resolve("relay-1::gpt-4o-mini").unwrap();
+    m.set_resolved_model_state(None, Some(&ready_asr), Some(&disabled_mt));
+    assert_eq!(m.active_mode_unavailable_status(), Some("翻译服务商已禁用"));
+}

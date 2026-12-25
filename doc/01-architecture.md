@@ -117,8 +117,7 @@ VRCMuteHelper/
 
 ```powershell
 # 桌面 3D 预览模式（无需 SteamVR / 头显，同时打开桌面设置窗；Speak 窗默认开启本机首选麦克风 + 波形 + 百炼识别；快捷键 1/2/Space/O/R/Esc）
-# 也可直接在桌面设置窗的「模型设置」页粘贴保存 API Key（写入 %AppData%\VRCMuteHelper\config.json）
-$env:DASHSCOPE_API_KEY="sk-你的百炼Key"
+# 在桌面设置窗的「模型设置」页粘贴保存 API Key（统一持久化至 %AppData%\VRCMuteHelper\config.json）
 cargo run --bin VRCMuteHelper -- --preview
 
 # 正常启动（自动识别：SteamVR 已运行时进入 VR 模式；未运行 SteamVR 时不拉起 SteamVR，直接进入 VRChat 桌面模式）

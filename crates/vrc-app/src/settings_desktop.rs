@@ -100,6 +100,7 @@ pub struct DesktopSettingsHost {
     drag_surface_pressed: Rc<Cell<bool>>,
     vr_frame_dirty: bool,
     last_usage: Rc<RefCell<UsageSnapshot>>,
+    model_probe: models::ProbeSlot,
     updater: Rc<UpdateController>,
     last_update_ui: (UpdateStage, u64, Option<u64>),
 }
@@ -148,7 +149,7 @@ impl DesktopSettingsHost {
             });
         }
         let last_usage = usage::bind(&host.ui, save.path(), &actions);
-        models::bind(&host.ui, &save, &actions);
+        let model_probe = models::bind(&host.ui, &save, &actions);
         audio::bind(
             &host.ui,
             &save,
@@ -190,6 +191,7 @@ impl DesktopSettingsHost {
             drag_surface_pressed,
             vr_frame_dirty: true,
             last_usage,
+            model_probe,
             updater,
             last_update_ui: (UpdateStage::Idle, 0, None),
         };
@@ -334,6 +336,7 @@ impl DesktopSettingsHost {
             return Vec::new();
         }
         self.sync_update_ui();
+        models::poll_probe(&self.host.ui, &self.model_probe);
         self.window
             .set_recording_hotkey(self.recording_slot.borrow().is_some());
         if pump_os_messages {
@@ -522,15 +525,28 @@ impl DesktopSettingsHost {
 
     /// Persist config immediately and reflect status in the bottom banner.
     pub fn persist_and_report(&self, ok_msg: &str) -> bool {
+        self.persist_and_maybe_report(Some(ok_msg))
+    }
+
+    /// Persist config immediately, optionally updating the main-window bottom status banner on
+    /// success while always surfacing write errors (including inside an open model-manager modal).
+    pub fn persist_and_maybe_report(&self, ok_msg: Option<&str>) -> bool {
         match self.save.save_now() {
             Ok(()) => {
                 info!(path = %self.save.path().display(), "Saved config from desktop settings window");
-                self.set_banner(ok_msg, 1);
+                if let Some(msg) = ok_msg {
+                    self.set_banner(msg, 1);
+                }
                 true
             }
             Err(err) => {
                 warn!(%err, "Failed to save config.json from desktop settings window");
-                self.set_banner(format!("保存失败，将自动重试: {err}"), 3);
+                let err_msg = format!("保存失败，将自动重试: {err}");
+                if self.host.ui.get_show_model_manager_dialog() {
+                    self.host.ui.set_mgr_probe_status(err_msg.clone().into());
+                    self.host.ui.set_mgr_probe_status_level(3);
+                }
+                self.set_banner(err_msg, 3);
                 false
             }
         }

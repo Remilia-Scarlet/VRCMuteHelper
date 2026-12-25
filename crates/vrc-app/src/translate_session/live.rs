@@ -19,7 +19,11 @@ impl TranslateSessionManager {
             return;
         }
         let provider = Arc::clone(&self.live_provider);
-        let model = Arc::from(self.translate_cfg.model.trim());
+        let model: Arc<str> = if self.live_billing_model.trim().is_empty() {
+            Arc::from(self.translate_cfg.model.trim())
+        } else {
+            self.live_billing_model.clone().into()
+        };
         self.active_live = Some(Stream::spawn(
             self,
             model,

@@ -6,7 +6,7 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 use vrc_core::{AppConfig, SharedUsageStore, UsageSnapshot};
 use vrc_render::{Model, ModelRc, SpeakHudHost, VecModel};
-use vrc_speech::{DashScopeParaformerProvider, SpeechToTextProvider};
+use vrc_speech::{build_stt_provider, build_text_translator, SpeechToTextProvider};
 
 use super::{
     osc_sender::run_osc_sender, SpeakCommand, SpeakSessionManager, SpeakUiUpdate, WaveformRing,
@@ -44,24 +44,30 @@ impl SpeakController {
         let auto_send = osc_cfg.auto_send;
         let audio_cfg = cfg.audio.clone();
         let speak_cfg = cfg.speak_provider.clone();
+        let resolved_asr = cfg.models.active_speak_asr();
+        let resolved_mt = cfg.models.active_speak_translate();
         let provider: Arc<dyn SpeechToTextProvider> =
-            Arc::new(DashScopeParaformerProvider::new(speak_cfg.clone()));
+            build_stt_provider(resolved_asr.as_ref(), &speak_cfg);
+        let translator = build_text_translator(resolved_mt.as_ref(), "en").map(|a| (*a).clone());
+        let asr_billing_model = resolved_asr
+            .as_ref()
+            .map(|m| m.billing_key())
+            .unwrap_or_else(|| speak_cfg.model.clone());
 
         let osc = runtime.spawn(run_osc_sender(osc_cfg, osc_rx, ui_tx.clone()));
-        let session = runtime.spawn(
-            SpeakSessionManager::new(
-                audio_cfg,
-                speak_cfg,
-                max_chars,
-                auto_send,
-                provider,
-                Some(usage_store),
-                cmd_rx,
-                ui_tx,
-                osc_tx,
-            )
-            .run(),
+        let mut manager = SpeakSessionManager::new(
+            audio_cfg,
+            speak_cfg,
+            max_chars,
+            auto_send,
+            provider,
+            Some(usage_store),
+            cmd_rx,
+            ui_tx,
+            osc_tx,
         );
+        manager.set_initial_resolved_models(asr_billing_model, resolved_mt.as_ref(), translator);
+        let session = runtime.spawn(manager.run());
 
         let wave_model = Rc::new(VecModel::from(vec![0.0f32; WAVEFORM_BAR_COUNT]));
         Self {

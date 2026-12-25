@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use vrc_render::{
-    ChatboxPreviewHost, Color, ModelUsageRow, SettingsWindowHost, SharedString, SpeakHudHost,
-    SubtitleItem, TranslateHudHost, VecModel, VrcSlintPlatform,
+    ChatboxPreviewHost, Color, ManagedModelRow, ModelOptionRow, ModelUsageRow, ProviderListItem,
+    SettingsWindowHost, SharedString, SpeakHudHost, SubtitleItem, TranslateHudHost, VecModel,
+    VrcSlintPlatform,
 };
 
 /// Default output directory (already ignored by `.gitignore` under `/target/`).
@@ -60,14 +61,35 @@ const SCENES: &[SceneSpec] = &[
         group: "settings",
         default_w: 840,
         default_h: 720,
-        description: "控制台 - 模型设置（用量统计、百炼 API Key、识别/翻译模型）",
+        description: "控制台 - 模型设置（已配置多服务商概览与场景选择）",
+    },
+    SceneSpec {
+        name: "settings_models_quickstart",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 模型设置（首次使用阿里百炼 5 分钟快速引导）",
     },
     SceneSpec {
         name: "settings_models_cascade",
         group: "settings",
         default_w: 840,
         default_h: 720,
-        description: "控制台 - 模型设置（展开模型下拉框与先转文字后翻译模式）",
+        description: "控制台 - 模型设置（展开多服务商模型下拉框与级联模式）",
+    },
+    SceneSpec {
+        name: "settings_model_manager_bailian",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 服务商与模型管理弹窗（阿里百炼置顶未配 Key 引导）",
+    },
+    SceneSpec {
+        name: "settings_model_manager_thirdparty",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 服务商与模型管理弹窗（第三方中转站与添加模型表单）",
     },
     SceneSpec {
         name: "settings_audio",
@@ -321,18 +343,111 @@ fn build_populated_settings(w: u32, h: u32) -> SettingsWindowHost {
     let host = SettingsWindowHost::new(w, h).expect("create SettingsWindowHost");
     host.ui
         .set_config_path("C:\\Users\\demo\\AppData\\Roaming\\VRCMuteHelper\\config.json".into());
-    host.ui
-        .set_bailian_api_key("sk-1234567890abcdef1234567890abcdef".into());
     host.ui.set_usage_session_text("0 tok (¥0.000)".into());
     host.ui.set_usage_today_text("15.2K tok (¥0.499)".into());
     host.ui.set_usage_month_text("121.0K tok (¥3.71)".into());
+
+    host.ui.set_has_ready_asr(true);
+    host.ui.set_asr_ready_text("3 可用".into());
+    host.ui.set_translate_has_ready(true);
+    host.ui.set_translate_ready_text("5 可用".into());
+    host.ui.set_live_has_ready(true);
+    host.ui.set_live_ready_text("1 可用".into());
+
+    let asr_opts = Rc::new(VecModel::from(vec![
+        ModelOptionRow {
+            ref_id: "bailian::qwen-audio-3.1-asr-flash-streaming".into(),
+            label: "qwen-audio-3.1-asr-flash-streaming".into(),
+            provider_name: "阿里百炼".into(),
+            badge: "流式".into(),
+            description: "推荐 · ¥6/¥4.5 百万tok · 边说边出字".into(),
+            ready: true,
+        },
+        ModelOptionRow {
+            ref_id: "bailian::qwen-audio-3.1-asr-flash-message".into(),
+            label: "qwen-audio-3.1-asr-flash-message".into(),
+            provider_name: "阿里百炼".into(),
+            badge: "流式".into(),
+            description: "¥6/¥4.5 百万tok · 去口癖整文".into(),
+            ready: true,
+        },
+        ModelOptionRow {
+            ref_id: "groq-1::whisper-large-v3-turbo".into(),
+            label: "whisper-large-v3-turbo".into(),
+            provider_name: "Groq".into(),
+            badge: "分句".into(),
+            description: "Groq 极速 Whisper 多语种识别".into(),
+            ready: true,
+        },
+    ]));
+    host.ui.set_asr_model_options(asr_opts.into());
+
+    let mt_opts = Rc::new(VecModel::from(vec![
+        ModelOptionRow {
+            ref_id: "bailian::deepseek-v4.1-flash".into(),
+            label: "deepseek-v4.1-flash".into(),
+            provider_name: "阿里百炼".into(),
+            badge: "Chat".into(),
+            description: "推荐 · 口语/二次元梗意译强 · ¥2/¥8(闲半价)".into(),
+            ready: true,
+        },
+        ModelOptionRow {
+            ref_id: "openai-1::gpt-4o-mini".into(),
+            label: "gpt-4o-mini".into(),
+            provider_name: "我的中转站".into(),
+            badge: "Chat".into(),
+            description: "OpenAI 兼容高速翻译模型".into(),
+            ready: true,
+        },
+    ]));
+    host.ui.set_translate_model_options(mt_opts.into());
+
+    let live_opts = Rc::new(VecModel::from(vec![ModelOptionRow {
+        ref_id: "bailian::qwen3.8-livetranslate-flash-realtime".into(),
+        label: "qwen3.8-livetranslate-flash-realtime".into(),
+        provider_name: "阿里百炼".into(),
+        badge: "同传".into(),
+        description: "端到端同传 · 支持说话人区分 · ¥40/¥100".into(),
+        ready: true,
+    }]));
+    host.ui.set_live_model_options(live_opts.into());
+
     host.ui
-        .set_speak_model("qwen-audio-3.1-asr-flash-streaming".into());
+        .set_speak_asr_ref("bailian::qwen-audio-3.1-asr-flash-streaming".into());
     host.ui
-        .set_speak_translate_model("deepseek-v4.1-flash".into());
+        .set_speak_asr_label("qwen-audio-3.1-asr-flash-streaming".into());
+    host.ui.set_speak_asr_provider("阿里百炼".into());
+    host.ui.set_speak_asr_ready(true);
+
+    host.ui
+        .set_speak_translate_ref("bailian::deepseek-v4.1-flash".into());
+    host.ui
+        .set_speak_translate_label("deepseek-v4.1-flash".into());
+    host.ui.set_speak_translate_provider("阿里百炼".into());
+    host.ui.set_speak_translate_ready(true);
+
     host.ui.set_translate_mode(0);
     host.ui
-        .set_translate_cascade_mt_model("deepseek-v4.1-flash".into());
+        .set_translate_live_ref("bailian::qwen3.8-livetranslate-flash-realtime".into());
+    host.ui
+        .set_translate_live_label("qwen3.8-livetranslate-flash-realtime".into());
+    host.ui.set_translate_live_provider("阿里百炼".into());
+    host.ui.set_translate_live_ready(true);
+
+    host.ui
+        .set_translate_cascade_asr_ref("groq-1::whisper-large-v3-turbo".into());
+    host.ui
+        .set_translate_cascade_asr_label("whisper-large-v3-turbo".into());
+    host.ui.set_translate_cascade_asr_provider("Groq".into());
+    host.ui.set_translate_cascade_asr_ready(true);
+
+    host.ui
+        .set_translate_cascade_mt_ref("openai-1::gpt-4o-mini".into());
+    host.ui
+        .set_translate_cascade_mt_label("gpt-4o-mini".into());
+    host.ui
+        .set_translate_cascade_mt_provider("我的中转站".into());
+    host.ui.set_translate_cascade_mt_ready(true);
     host.ui.set_status_banner(
         "桌面模式已就绪：按 Alt + 1 开关 Speak 窗口、Alt + 2 开关 Translate 窗口（可在「桌面模式设置」修改）"
             .into(),
@@ -368,14 +483,197 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.ui.set_active_tab(0);
             host.surface.render_if_needed().expect("render settings_models").to_vec()
         }
+        "settings_models_quickstart" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(0);
+            host.ui.set_has_ready_asr(false);
+            host.ui.set_asr_ready_text("待配置".into());
+            host.ui.set_translate_has_ready(false);
+            host.ui.set_translate_ready_text("未配置".into());
+            host.ui.set_live_has_ready(false);
+            host.ui.set_live_ready_text("未配置".into());
+            host.ui.set_speak_asr_provider("阿里百炼 · 待配Key".into());
+            host.ui.set_speak_asr_ready(false);
+            host.ui.set_speak_translate_provider("阿里百炼 · 待配Key".into());
+            host.ui.set_speak_translate_ready(false);
+            host.ui.set_translate_live_provider("阿里百炼 · 待配Key".into());
+            host.ui.set_translate_live_ready(false);
+            host.surface
+                .render_if_needed()
+                .expect("render settings_models_quickstart")
+                .to_vec()
+        }
         "settings_models_cascade" => {
             let mut host = build_populated_settings(w, h);
             host.ui.set_active_tab(0);
-            host.ui.set_speak_model_dropdown_open(true);
+            host.ui.set_speak_asr_dropdown_open(true);
             host.ui.set_translate_mode(1);
             host.surface
                 .render_if_needed()
                 .expect("render settings_models_cascade")
+                .to_vec()
+        }
+        "settings_model_manager_bailian" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(0);
+            host.ui.set_show_model_manager_dialog(true);
+            let providers = Rc::new(VecModel::from(vec![
+                ProviderListItem {
+                    id: "bailian".into(),
+                    name: "阿里百炼".into(),
+                    is_bailian: true,
+                    ready: false,
+                    enabled: true,
+                    model_count: 7,
+                    status_hint: "待填 Key".into(),
+                },
+                ProviderListItem {
+                    id: "openai-1".into(),
+                    name: "我的中转站".into(),
+                    is_bailian: false,
+                    ready: true,
+                    enabled: true,
+                    model_count: 2,
+                    status_hint: "已就绪".into(),
+                },
+            ]));
+            host.ui.set_mgr_providers(providers.into());
+            host.ui.set_mgr_selected_provider_id("bailian".into());
+            host.ui.set_mgr_provider_name("阿里百炼".into());
+            host.ui.set_mgr_provider_is_bailian(true);
+            host.ui.set_mgr_provider_ready(false);
+            host.ui.set_mgr_provider_enabled(true);
+            host.ui
+                .set_mgr_provider_base_url("https://dashscope.aliyuncs.com/compatible-mode/v1".into());
+            let models = Rc::new(VecModel::from(vec![
+                ManagedModelRow {
+                    model_id: "qwen-audio-3.1-asr-flash-streaming".into(),
+                    model_name: "qwen-audio-3.1-asr-flash-streaming".into(),
+                    display_name: "qwen-audio-3.1-asr-flash-streaming".into(),
+                    capability: 0,
+                    capability_label: "语音识别".into(),
+                    protocol_id: "dashscope_asr_ws".into(),
+                    protocol_label: "百炼流式 WS".into(),
+                    description: "推荐 · ¥6/¥4.5 百万tok · 边说边出字".into(),
+                    builtin: true,
+                    endpoint_override: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into(),
+                    disable_thinking: false,
+                },
+                ManagedModelRow {
+                    model_id: "deepseek-v4.1-flash".into(),
+                    model_name: "deepseek-v4.1-flash".into(),
+                    display_name: "deepseek-v4.1-flash".into(),
+                    capability: 1,
+                    capability_label: "翻译".into(),
+                    protocol_id: "openai_chat".into(),
+                    protocol_label: "OpenAI Chat 兼容".into(),
+                    description: "推荐 · 口语/二次元梗意译强 · ¥2/¥8(闲半价)".into(),
+                    builtin: true,
+                    endpoint_override: "".into(),
+                    disable_thinking: true,
+                },
+                ManagedModelRow {
+                    model_id: "qwen3.8-livetranslate-flash-realtime".into(),
+                    model_name: "qwen3.8-livetranslate-flash-realtime".into(),
+                    display_name: "qwen3.8-livetranslate-flash-realtime".into(),
+                    capability: 2,
+                    capability_label: "同传".into(),
+                    protocol_id: "dashscope_live_translate".into(),
+                    protocol_label: "百炼同传 WS".into(),
+                    description: "端到端同传 · 支持说话人区分 · ¥40/¥100".into(),
+                    builtin: true,
+                    endpoint_override: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".into(),
+                    disable_thinking: false,
+                },
+            ]));
+            host.ui.set_mgr_models(models.into());
+            host.surface
+                .render_if_needed()
+                .expect("render settings_model_manager_bailian")
+                .to_vec()
+        }
+        "settings_model_manager_thirdparty" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(0);
+            host.ui.set_show_model_manager_dialog(true);
+            let providers = Rc::new(VecModel::from(vec![
+                ProviderListItem {
+                    id: "bailian".into(),
+                    name: "阿里百炼".into(),
+                    is_bailian: true,
+                    ready: true,
+                    enabled: true,
+                    model_count: 7,
+                    status_hint: "已就绪".into(),
+                },
+                ProviderListItem {
+                    id: "openai-1".into(),
+                    name: "我的中转站".into(),
+                    is_bailian: false,
+                    ready: true,
+                    enabled: true,
+                    model_count: 2,
+                    status_hint: "已就绪".into(),
+                },
+                ProviderListItem {
+                    id: "groq-1".into(),
+                    name: "Groq".into(),
+                    is_bailian: false,
+                    ready: false,
+                    enabled: true,
+                    model_count: 2,
+                    status_hint: "待填 Key".into(),
+                },
+            ]));
+            host.ui.set_mgr_providers(providers.into());
+            host.ui.set_mgr_selected_provider_id("openai-1".into());
+            host.ui.set_mgr_provider_name("我的中转站".into());
+            host.ui.set_mgr_provider_is_bailian(false);
+            host.ui.set_mgr_provider_ready(true);
+            host.ui.set_mgr_provider_enabled(true);
+            host.ui
+                .set_mgr_provider_base_url("https://relay.example.com/v1".into());
+            host.ui.set_mgr_provider_api_key("sk-relay-demo-key".into());
+            host.ui
+                .set_mgr_probe_status("连接成功，获取到 8 个可用模型（可搜索过滤并点击选用）".into());
+            host.ui.set_mgr_probe_status_level(1);
+            host.ui.set_mgr_fetched_total_count(8);
+            let fetched = Rc::new(VecModel::from(vec![
+                SharedString::from("deepseek-chat"),
+                SharedString::from("deepseek-reasoner"),
+                SharedString::from("gemini-2.5-flash"),
+                SharedString::from("gpt-4.1-mini"),
+                SharedString::from("gpt-4o-mini"),
+                SharedString::from("qwen3-32b"),
+                SharedString::from("whisper-1"),
+                SharedString::from("whisper-large-v3-turbo"),
+            ]));
+            host.ui.set_mgr_fetched_models(fetched.into());
+            host.ui.set_mgr_editor_open(true);
+            host.ui.set_mgr_editor_is_new(true);
+            host.ui.set_mgr_editor_capability(0);
+            host.ui.set_mgr_editor_protocol_id("openai_audio_http".into());
+            host.ui.set_mgr_editor_protocol_hint(
+                "兼容 /audio/transcriptions（OpenAI / Groq / 中转站），说完停顿后整句转写".into(),
+            );
+            host.ui.set_mgr_editor_model_name("whisper-1".into());
+            let models = Rc::new(VecModel::from(vec![ManagedModelRow {
+                model_id: "gpt-4o-mini".into(),
+                model_name: "gpt-4o-mini".into(),
+                display_name: "gpt-4o-mini".into(),
+                capability: 1,
+                capability_label: "翻译".into(),
+                protocol_id: "openai_chat".into(),
+                protocol_label: "OpenAI Chat 兼容".into(),
+                description: "OpenAI 兼容高速翻译模型".into(),
+                builtin: false,
+                endpoint_override: "".into(),
+                disable_thinking: false,
+            }]));
+            host.ui.set_mgr_models(models.into());
+            host.surface
+                .render_if_needed()
+                .expect("render settings_model_manager_thirdparty")
                 .to_vec()
         }
         "settings_audio" => {

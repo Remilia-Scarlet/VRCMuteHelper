@@ -3,8 +3,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use vrc_core::{
-    format_cny, format_model_price_rate, format_tokens_compact, model_price_tooltip, UsageSnapshot,
-    UsageStats,
+    format_cny, format_model_price_rate, format_tokens_compact,
+    known_model_token_prices_per_million_cny, model_price_tooltip, UsageSnapshot, UsageStats,
 };
 use vrc_render::{ComponentHandle, ModelRc, ModelUsageRow, SettingsWindow, VecModel};
 
@@ -26,6 +26,13 @@ fn populate_usage_details_ui(ui: &SettingsWindow, snap: &UsageSnapshot, scope: i
             let total = entry.total_tokens();
             sum_tokens = sum_tokens.saturating_add(total);
             sum_cost += entry.cost_cny;
+            let cost_text = if entry.cost_cny == 0.0
+                && known_model_token_prices_per_million_cny(&model).is_none()
+            {
+                "--".to_string()
+            } else {
+                format_cny(entry.cost_cny)
+            };
             ModelUsageRow {
                 price_text: format_model_price_rate(&model).into(),
                 price_tip: model_price_tooltip(&model).into(),
@@ -33,7 +40,7 @@ fn populate_usage_details_ui(ui: &SettingsWindow, snap: &UsageSnapshot, scope: i
                 input_text: format_tokens_compact(entry.input_tokens).into(),
                 output_text: format_tokens_compact(entry.output_tokens).into(),
                 total_text: format_tokens_compact(total).into(),
-                cost_text: format_cny(entry.cost_cny).into(),
+                cost_text: cost_text.into(),
             }
         })
         .collect();

@@ -1,6 +1,7 @@
 use tokio::sync::mpsc::UnboundedSender;
 use vrc_core::{
-    AudioConfig, DesktopEditTranslateMode, SpeakProviderConfig, TranslateProviderConfig,
+    AudioConfig, DesktopEditTranslateMode, ModelRegistry, SpeakProviderConfig,
+    TranslateProviderConfig,
 };
 use vrc_render::TranslateHudHost;
 
@@ -36,8 +37,13 @@ pub(crate) fn apply_edit_mode(
 #[derive(Debug, Clone)]
 pub(crate) enum SettingsChange {
     ModelsSaved {
+        models: ModelRegistry,
         speak: SpeakProviderConfig,
         translate: TranslateProviderConfig,
+        /// Optional main-window bottom status banner text shown after persistence succeeds.
+        /// Modal edits pass `None` so they persist & hot-reload without overwriting unsaved
+        /// main-page draft reminders.
+        banner_message: Option<&'static str>,
     },
     AudioSaved {
         audio: AudioConfig,
@@ -47,7 +53,8 @@ pub(crate) enum SettingsChange {
 }
 
 struct Effect {
-    save_message: Option<&'static str>,
+    persist: bool,
+    banner_message: Option<&'static str>,
     show_original: Option<bool>,
     delivered: bool,
 }
@@ -59,32 +66,49 @@ impl SettingsChange {
         translate_tx: &UnboundedSender<TranslateCommand>,
     ) -> Effect {
         let mut effect = Effect {
-            save_message: None,
+            persist: false,
+            banner_message: None,
             show_original: None,
             delivered: true,
         };
         match self {
-            Self::ModelsSaved { speak, translate } => {
+            Self::ModelsSaved {
+                models,
+                speak,
+                translate,
+                banner_message,
+            } => {
                 effect.show_original = Some(translate.show_original_text);
-                let fallback_speak_api_key = speak.api_key.clone();
-                let stt = speak_tx.send(SpeakCommand::UpdateProviderConfig(speak));
-                let tr = translate_tx.send(TranslateCommand::UpdateProviderConfig {
+                let stt = speak_tx.send(SpeakCommand::UpdateModels {
+                    speak,
+                    asr: models.active_speak_asr(),
+                    translate: models.active_speak_translate(),
+                });
+                let tr = translate_tx.send(TranslateCommand::UpdateModels {
                     translate,
-                    fallback_speak_api_key,
+                    live: models.active_translate_live(),
+                    cascade_asr: models.active_translate_cascade_asr(),
+                    cascade_translate: models.active_translate_cascade_translate(),
                 });
                 effect.delivered = stt.is_ok() && tr.is_ok();
-                effect.save_message = Some("模型与翻译配置已保存并下发");
+                effect.persist = true;
+                effect.banner_message = banner_message;
             }
             Self::AudioSaved { audio } => {
                 let stt = speak_tx.send(SpeakCommand::UpdateAudioConfig(audio.clone()));
                 let tr = translate_tx.send(TranslateCommand::UpdateAudioConfig(audio));
                 effect.delivered = stt.is_ok() && tr.is_ok();
-                effect.save_message = Some("音频设置已保存");
+                effect.persist = true;
+                effect.banner_message = Some("音频设置已保存");
             }
             Self::ResetUsage => {
                 effect.delivered = speak_tx.send(SpeakCommand::ResetUsage).is_ok();
+                effect.banner_message = Some("已发送本地语音消耗统计清零请求");
             }
-            Self::SaveConfigNow => effect.save_message = Some("配置已保存到 config.json"),
+            Self::SaveConfigNow => {
+                effect.persist = true;
+                effect.banner_message = Some("配置已保存到 config.json");
+            }
         }
         effect
     }
@@ -100,12 +124,14 @@ impl SettingsChange {
         if let Some(show) = effect.show_original {
             hud.ui.set_show_original(show);
         }
-        if let Some(message) = effect.save_message {
-            if !settings.persist_and_report(message) {
+        if effect.persist {
+            if !settings.persist_and_maybe_report(effect.banner_message) {
                 return;
             }
         } else if effect.delivered {
-            settings.set_banner("已发送本地语音消耗统计清零请求", 1);
+            if let Some(message) = effect.banner_message {
+                settings.set_banner(message, 1);
+            }
         }
         if !effect.delivered {
             settings.set_banner("后台语音任务不可用，操作未完全生效，请重启应用", 3);
@@ -122,7 +148,12 @@ mod tests {
     fn model_change_preserves_hud_preference_and_sends_one_command_per_session() {
         let (s, mut sr) = unbounded_channel();
         let (t, mut tr) = unbounded_channel();
+        let mut models = ModelRegistry::default();
+        if let Some(b) = models.bailian_mut() {
+            b.api_key = "test".into();
+        }
         let effect = SettingsChange::ModelsSaved {
+            models,
             speak: SpeakProviderConfig {
                 api_key: "test".into(),
                 ..Default::default()
@@ -131,20 +162,31 @@ mod tests {
                 show_original_text: false,
                 ..Default::default()
             },
+            banner_message: Some("模型与翻译配置已保存并下发"),
         }
         .dispatch(&s, &t);
-        assert!(effect.delivered && effect.save_message.is_some());
+        assert!(effect.delivered && effect.persist && effect.banner_message.is_some());
         assert_eq!(effect.show_original, Some(false));
         assert!(matches!(
             sr.try_recv(),
-            Ok(SpeakCommand::UpdateProviderConfig(_))
+            Ok(SpeakCommand::UpdateModels { asr: Some(asr), .. }) if asr.api_key == "test"
         ));
-        assert!(
-            matches!(tr.try_recv(), Ok(TranslateCommand::UpdateProviderConfig {
-            fallback_speak_api_key, ..
-        }) if fallback_speak_api_key == "test")
-        );
+        assert!(matches!(
+            tr.try_recv(),
+            Ok(TranslateCommand::UpdateModels { cascade_asr: Some(asr), .. }) if asr.api_key == "test"
+        ));
         assert!(sr.is_empty() && tr.is_empty());
+
+        // Modal edits persist and hot-reload without overwriting the main-page bottom banner.
+        let modal_effect = SettingsChange::ModelsSaved {
+            models: ModelRegistry::default(),
+            speak: SpeakProviderConfig::default(),
+            translate: TranslateProviderConfig::default(),
+            banner_message: None,
+        }
+        .dispatch(&s, &t);
+        assert!(modal_effect.delivered && modal_effect.persist);
+        assert!(modal_effect.banner_message.is_none());
     }
 
     #[test]
@@ -168,10 +210,10 @@ mod tests {
         let (s, mut sr) = unbounded_channel();
         let (t, tr) = unbounded_channel();
         let save = SettingsChange::SaveConfigNow.dispatch(&s, &t);
-        assert!(save.delivered && save.save_message.is_some());
+        assert!(save.delivered && save.persist && save.banner_message.is_some());
         assert!(sr.is_empty() && tr.is_empty());
         let reset = SettingsChange::ResetUsage.dispatch(&s, &t);
-        assert!(reset.delivered && reset.save_message.is_none());
+        assert!(reset.delivered && !reset.persist && reset.banner_message.is_some());
         assert!(matches!(sr.try_recv(), Ok(SpeakCommand::ResetUsage)));
         assert!(sr.is_empty() && tr.is_empty());
     }

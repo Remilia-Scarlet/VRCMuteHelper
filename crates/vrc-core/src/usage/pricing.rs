@@ -13,10 +13,20 @@ fn is_off_peak_model_key(model: &str) -> bool {
     model.trim().ends_with(OFF_PEAK_SUFFIX)
 }
 
+fn is_third_party_model_key(model: &str) -> bool {
+    model.trim().starts_with('[')
+}
+
 fn billing_model_key(model: &str, now_utc: DateTime<Utc>) -> String {
     let key = normalize_model_key(model);
     let lower = key.to_lowercase();
-    if lower.contains("deepseek") && !is_off_peak_model_key(key) && is_beijing_off_peak(now_utc) {
+    // Apply Bailian Beijing off-peak half-price only to official Bailian DeepSeek models,
+    // never to third-party `[Provider] deepseek-*` relays.
+    if !is_third_party_model_key(key)
+        && lower.contains("deepseek")
+        && !is_off_peak_model_key(key)
+        && is_beijing_off_peak(now_utc)
+    {
         format!("{key}{OFF_PEAK_SUFFIX}")
     } else {
         key.to_string()
@@ -25,39 +35,45 @@ fn billing_model_key(model: &str, now_utc: DateTime<Utc>) -> String {
 
 /// Official DashScope China (Beijing) token rates `(input_cny_per_million, output_cny_per_million)`.
 ///
-/// - `qwen-audio-3.1-asr-flash-streaming / message`: ¥6.0 / ¥4.5 per 1M tokens
-/// - `qwen3.8 / 3.5-livetranslate-flash-realtime` (text-only output): ¥40.0 audio in / ¥100.0 text out
-/// - `qwen-mt-flash`: ¥0.70 / ¥1.95 per 1M tokens
-/// - `qwen-mt-lite`: ¥0.60 / ¥1.60 per 1M tokens
-/// - `qwen-mt-plus`: ¥1.80 / ¥5.40 per 1M tokens
-/// - `qwen3.8-flash` / `qwen-flash`: ¥0.80 / ¥2.70 per 1M tokens
-/// - `deepseek-v4.1-flash` / `deepseek-flash` / `deepseek-v3*`: ¥2.00 / ¥8.00 per 1M tokens (peak), ¥1.00 / ¥4.00 (off-peak)
-pub fn model_token_prices_per_million_cny(model: &str) -> (f64, f64) {
-    let lower = model.trim().to_lowercase();
+/// Returns `None` for third-party or unrecognized models so usage tracking records exact tokens
+/// without fabricating Bailian CNY charges.
+pub fn known_model_token_prices_per_million_cny(model: &str) -> Option<(f64, f64)> {
+    let trimmed = model.trim();
+    if is_third_party_model_key(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
     if lower.starts_with("qwen-audio-3.1") {
-        (6.0, 4.5)
+        Some((6.0, 4.5))
     } else if lower.contains("livetranslate") {
-        (40.0, 100.0)
+        Some((40.0, 100.0))
     } else if lower.starts_with("qwen-mt-lite") {
-        (0.60, 1.60)
+        Some((0.60, 1.60))
     } else if lower.starts_with("qwen-mt-flash") {
-        (0.70, 1.95)
+        Some((0.70, 1.95))
     } else if lower.starts_with("qwen-mt-plus") {
-        (1.80, 5.40)
+        Some((1.80, 5.40))
     } else if lower.starts_with("qwen3.8-flash")
         || lower.starts_with("qwen3.5-flash")
         || lower.starts_with("qwen-flash")
     {
-        (0.80, 2.70)
+        Some((0.80, 2.70))
     } else if lower.contains("deepseek") {
         if is_off_peak_model_key(&lower) {
-            (1.0, 4.0)
+            Some((1.0, 4.0))
         } else {
-            (2.0, 8.0)
+            Some((2.0, 8.0))
         }
     } else {
-        (6.0, 4.5)
+        None
     }
+}
+
+/// Official DashScope China (Beijing) token rates `(input_cny_per_million, output_cny_per_million)`.
+///
+/// Returns `(0.0, 0.0)` for third-party or unknown models without built-in official pricing.
+pub fn model_token_prices_per_million_cny(model: &str) -> (f64, f64) {
+    known_model_token_prices_per_million_cny(model).unwrap_or((0.0, 0.0))
 }
 
 /// Compute exact CNY cost from server-reported input and output token counts at a specific UTC timestamp.
@@ -86,7 +102,11 @@ pub fn detailed_token_cost_cny(
     audio_output_tokens: u64,
     model: &str,
 ) -> f64 {
-    let lower = model.trim().to_lowercase();
+    let trimmed = model.trim();
+    if is_third_party_model_key(trimmed) {
+        return 0.0;
+    }
+    let lower = trimmed.to_lowercase();
     if lower.contains("livetranslate") {
         // DashScope China (Beijing) official LiveTranslate billing rates:
         // Audio input: ¥0.04 / 1K (¥40/M), Text output: ¥0.10 / 1K (¥100/M), Audio output: ¥160/M.
@@ -167,25 +187,36 @@ fn format_rate_num(v: f64) -> String {
     s.to_string()
 }
 
-/// Format a model's input/output unit price per 1M tokens in CNY (e.g. `¥0.7 / ¥1.95`).
+/// Format a model's input/output unit price per 1M tokens in CNY (e.g. `¥0.7 / ¥1.95`),
+/// or `"第三方"` for non-Bailian models without built-in pricing.
 pub fn format_model_price_rate(model: &str) -> String {
-    let lower = model.trim().to_lowercase();
+    let trimmed = model.trim();
+    if is_third_party_model_key(trimmed) {
+        return "第三方".to_string();
+    }
+    let lower = trimmed.to_lowercase();
     if lower.contains("livetranslate") {
         // Audio input ¥40/M, text output ¥100/M (text-only output mode).
         "¥40 / ¥100".to_string()
-    } else {
-        let (in_per_m, out_per_m) = model_token_prices_per_million_cny(model);
+    } else if let Some((in_per_m, out_per_m)) = known_model_token_prices_per_million_cny(trimmed) {
         format!(
             "¥{} / ¥{}",
             format_rate_num(in_per_m),
             format_rate_num(out_per_m)
         )
+    } else {
+        "第三方".to_string()
     }
 }
 
-/// Optional hover tooltip explaining time-of-use pricing (e.g. DeepSeek off-peak half-price).
+/// Optional hover tooltip explaining time-of-use pricing (e.g. DeepSeek off-peak half-price)
+/// or third-party billing note.
 pub fn model_price_tooltip(model: &str) -> &'static str {
-    let lower = model.trim().to_lowercase();
+    let trimmed = model.trim();
+    if is_third_party_model_key(trimmed) {
+        return "第三方 / 中转站模型不套用阿里百炼官方单价，此处仅统计 Token 用量，实际费用请以对应服务商账单为准。";
+    }
+    let lower = trimmed.to_lowercase();
     if lower.contains("deepseek") {
         "忙时：输入 ¥2 / 输出 ¥8（每百万 tok）\n闲时：输入 ¥1 / 输出 ¥4（每百万 tok）\n什么是闲时：每日 22:00 - 次日 08:00（北京时间），单价按忙时半价计费。系统已按北京时间自动区分忙时与闲时分别统计。"
     } else {
@@ -234,6 +265,13 @@ mod tests {
         assert!((mt_cost - 2.65).abs() < 1e-9);
         let ds_cost = token_cost_cny(1_000_000, 1_000_000, "deepseek-v4.1-flash");
         assert!((ds_cost - 10.0).abs() < 1e-9);
+        assert_eq!(token_cost_cny(1_000_000, 1_000_000, "[中转站] deepseek-chat"), 0.0);
+        assert_eq!(
+            detailed_token_cost_cny(420, 0, 200, 0, "[中转站] qwen3.8-livetranslate-flash-realtime"),
+            0.0
+        );
+        assert_eq!(format_model_price_rate("[中转站] gpt-4o-mini"), "第三方");
+        assert!(model_price_tooltip("[中转站] gpt-4o-mini").contains("第三方"));
         assert_eq!(format_tokens_compact(420), "420 tok");
         assert_eq!(format_tokens_compact(12_540), "12.5K tok");
         assert_eq!(format_tokens_compact(1_240_000), "1.24M tok");

@@ -3,6 +3,10 @@
 pub mod dashscope_live_translate;
 pub mod dashscope_paraformer;
 pub mod dashscope_text_translate;
+pub mod deepgram_asr;
+pub mod factory;
+pub mod openai_audio_http;
+pub mod probe;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,9 +18,20 @@ use tokio::sync::{mpsc, watch};
 pub use dashscope_live_translate::DashScopeLiveTranslateProvider;
 pub use dashscope_paraformer::DashScopeParaformerProvider;
 pub use dashscope_text_translate::{
-    detect_rough_source_lang, looks_like_mandarin_chinese, DashScopeTextTranslator,
-    TextTranslateResult,
+    build_translate_request_body_with_options, detect_rough_source_lang,
+    looks_like_mandarin_chinese, DashScopeTextTranslator, TextTranslateResult,
+    ThinkingDisableStyle,
 };
+pub use deepgram_asr::{
+    build_deepgram_ws_url, parse_deepgram_event, DeepgramAsrConfig, DeepgramAsrProvider,
+    DeepgramServerEvent,
+};
+pub use factory::{build_live_translate_provider, build_stt_provider, build_text_translator};
+pub use openai_audio_http::{
+    build_multipart_transcription_body, parse_transcription_response, pcm16_to_wav,
+    OpenAiAudioHttpConfig, OpenAiAudioHttpProvider,
+};
+pub use probe::{parse_models_list_json, probe_provider, ProviderProbeResult};
 
 /// Streaming STT event emitted for the Speak HUD.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,8 +95,12 @@ pub enum SttProviderEvent {
 
 #[derive(Debug, Clone, Error)]
 pub enum SpeechError {
-    #[error("missing Bailian API key (set speak_provider.api_key or DASHSCOPE_API_KEY)")]
+    #[error("missing API key for the selected model provider")]
     MissingApiKey,
+    #[error("selected provider `{0}` is disabled")]
+    ProviderDisabled(String),
+    #[error("no {0} model configured")]
+    ModelNotConfigured(String),
     #[error("authentication/authorization failed ({code}): {message}")]
     AuthFailed { code: String, message: String },
     #[error("invalid speech provider configuration: {0}")]
@@ -101,6 +120,8 @@ impl SpeechError {
     pub fn is_fatal(&self) -> bool {
         match self {
             SpeechError::MissingApiKey
+            | SpeechError::ProviderDisabled(_)
+            | SpeechError::ModelNotConfigured(_)
             | SpeechError::AuthFailed { .. }
             | SpeechError::InvalidConfig(_) => true,
             SpeechError::TaskFailed { code, .. } => is_fatal_dashscope_error_code(code),
@@ -108,10 +129,12 @@ impl SpeechError {
         }
     }
 
-    /// Concise Chinese status text suitable for the Speak HUD header.
+    /// Concise Chinese status text suitable for the Speak / Translate HUD header.
     pub fn hud_status_text(&self) -> &'static str {
         match self {
             SpeechError::MissingApiKey => "未配置 Key",
+            SpeechError::ProviderDisabled(_) => "服务商已禁用",
+            SpeechError::ModelNotConfigured(_) => "未配模型",
             SpeechError::AuthFailed { .. } => "鉴权失败",
             SpeechError::InvalidConfig(_) => "配置错误",
             SpeechError::Connection(_) => "连接异常",
@@ -125,16 +148,29 @@ impl SpeechError {
     }
 }
 
+/// Classify server-returned error codes across DashScope, Deepgram, and OpenAI-compatible relays
+/// that represent permanent auth/quota/config failures and must not trigger reconnect loops.
 pub(crate) fn is_fatal_dashscope_error_code(code: &str) -> bool {
     let lower = code.to_lowercase();
     lower.contains("apikey")
         || lower.contains("api_key")
         || lower.contains("unauthorized")
+        || lower.contains("invalid_auth")
+        || lower.contains("authentication_error")
         || lower.contains("accessdenied")
         || lower.contains("access_denied")
+        || lower.contains("insufficient_permissions")
+        || lower.contains("permission_error")
         || lower.contains("arrearage")
+        || lower.contains("insufficient_quota")
+        || lower.contains("billing_hard_limit")
         || lower.contains("forbidden")
         || lower.contains("invalidparameter")
+        || lower.contains("invalid_request")
+        || lower.contains("bad_request")
+        || lower.contains("model_not_found")
+        || lower.contains("invalid_model")
+        || lower.contains("unsupported_language")
 }
 
 /// Async streaming Speech-to-Text provider abstraction (Speak channel).

@@ -4,7 +4,10 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tracing::{debug, warn};
-use vrc_core::{SpeakProviderConfig, TranslateProviderConfig};
+use vrc_core::{
+    resolve_endpoint_url, ModelProtocol, ProviderPreset, ResolvedModel, SpeakProviderConfig,
+    TranslateProviderConfig,
+};
 
 use crate::{is_fatal_dashscope_error_code, SpeechError, SttTokenUsage, TextTranslationProvider};
 
@@ -91,19 +94,112 @@ pub fn looks_like_mandarin_chinese(text: &str) -> bool {
 
 /// Build the OpenAI-compatible `/chat/completions` JSON request body for either:
 /// - `qwen-mt-*` specialized translation models (uses `translation_options`, no system role), or
-/// - fast general LLMs (`deepseek-v4.1-flash`, `qwen3.8-flash`, etc., with concise VRChat spoken
-///   translation system prompt + `enable_thinking: false` + optional recent 2-line context).
+/// - fast general LLMs (`deepseek-v4.1-flash`, `qwen3.8-flash`, `gpt-4o-mini`, etc., with concise
+///   VRChat spoken translation system prompt + optional `enable_thinking: false` + recent context).
 pub fn build_translate_request_body(
     model: &str,
     target_language: &str,
     source_text: &str,
     recent_context: &[String],
 ) -> Value {
+    let lower = model.trim().to_lowercase();
+    let protocol = if lower.starts_with("qwen-mt") {
+        ModelProtocol::DashScopeMt
+    } else {
+        ModelProtocol::OpenAiChat
+    };
+    build_translate_request_body_with_options(
+        model,
+        protocol,
+        true,
+        target_language,
+        source_text,
+        recent_context,
+    )
+}
+
+/// Wire format used to disable chain-of-thought reasoning for low-latency spoken translation.
+///
+/// Different providers use distinct extension fields on OpenAI-compatible `/chat/completions`:
+/// - Aliyun DashScope (and DashScope-compatible relays) accept `"enable_thinking": false`.
+/// - DeepSeek official API (`https://api.deepseek.com/v1`) uses `"thinking": { "type": "disabled" }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingDisableStyle {
+    /// Do not attach any provider-specific thinking control field.
+    None,
+    /// Attach `"enable_thinking": false` (Aliyun Bailian / DashScope convention).
+    DashScopeEnableThinking,
+    /// Attach `"thinking": { "type": "disabled" }` (DeepSeek official API convention).
+    DeepSeekThinkingObject,
+}
+
+impl ThinkingDisableStyle {
+    /// Resolve the appropriate thinking-disable wire format for a [`ResolvedModel`].
+    ///
+    /// Strict official endpoints that reject unknown top-level request fields (OpenAI, Groq,
+    /// Anthropic, Gemini) never receive DashScope's proprietary `enable_thinking` flag even if
+    /// `disable_thinking` was toggled on by the user.
+    pub fn from_resolved(resolved: &ResolvedModel) -> Self {
+        if !resolved.disable_thinking || resolved.protocol != ModelProtocol::OpenAiChat {
+            return Self::None;
+        }
+        let endpoint_lower = resolved.endpoint_url.to_lowercase();
+        if resolved.provider_preset == ProviderPreset::DeepSeek
+            || endpoint_lower.contains("api.deepseek.com")
+        {
+            Self::DeepSeekThinkingObject
+        } else if resolved.provider_preset == ProviderPreset::Groq
+            || endpoint_lower.contains("api.openai.com")
+            || endpoint_lower.contains("api.groq.com")
+            || endpoint_lower.contains("api.anthropic.com")
+            || endpoint_lower.contains("generativelanguage.googleapis.com")
+        {
+            Self::None
+        } else {
+            Self::DashScopeEnableThinking
+        }
+    }
+}
+
+/// Protocol-aware variant of [`build_translate_request_body`] allowing explicit control over
+/// `DashScopeMt` vs standard `OpenAiChat` and whether to attach `enable_thinking: false`.
+pub fn build_translate_request_body_with_options(
+    model: &str,
+    protocol: ModelProtocol,
+    disable_thinking: bool,
+    target_language: &str,
+    source_text: &str,
+    recent_context: &[String],
+) -> Value {
+    let style = if disable_thinking && protocol == ModelProtocol::OpenAiChat {
+        ThinkingDisableStyle::DashScopeEnableThinking
+    } else {
+        ThinkingDisableStyle::None
+    };
+    build_translate_request_body_with_thinking(
+        model,
+        protocol,
+        style,
+        target_language,
+        source_text,
+        recent_context,
+    )
+}
+
+/// Full protocol- and provider-aware request body builder supporting both DashScope's
+/// `enable_thinking: false` and DeepSeek official API's `thinking: { "type": "disabled" }`.
+pub fn build_translate_request_body_with_thinking(
+    model: &str,
+    protocol: ModelProtocol,
+    thinking_disable: ThinkingDisableStyle,
+    target_language: &str,
+    source_text: &str,
+    recent_context: &[String],
+) -> Value {
     let model = model.trim();
-    let lower = model.to_lowercase();
     let target_name = target_language_english_name(target_language);
 
-    if lower.starts_with("qwen-mt") {
+    if protocol == ModelProtocol::DashScopeMt {
         json!({
             "model": model,
             "messages": [
@@ -135,27 +231,44 @@ pub fn build_translate_request_body(
             format!("Recent context (for reference only, do NOT translate):\n{ctx}\n\nTranslate this line:\n{source_text}")
         };
 
-        json!({
-            "model": model,
-            "messages": [
+        let mut payload = serde_json::Map::new();
+        payload.insert("model".to_string(), json!(model));
+        payload.insert(
+            "messages".to_string(),
+            json!([
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_content }
-            ],
-            "temperature": 0.2,
-            "enable_thinking": false,
-            "stream": true,
-            "stream_options": { "include_usage": true }
-        })
+            ]),
+        );
+        payload.insert("temperature".to_string(), json!(0.2));
+        match thinking_disable {
+            ThinkingDisableStyle::None => {}
+            ThinkingDisableStyle::DashScopeEnableThinking => {
+                payload.insert("enable_thinking".to_string(), json!(false));
+            }
+            ThinkingDisableStyle::DeepSeekThinkingObject => {
+                payload.insert("thinking".to_string(), json!({ "type": "disabled" }));
+            }
+        }
+        payload.insert("stream".to_string(), json!(true));
+        payload.insert(
+            "stream_options".to_string(),
+            json!({ "include_usage": true }),
+        );
+        Value::Object(payload)
     }
 }
 
-/// Fast streaming SSE translator against DashScope OpenAI-compatible `/chat/completions` (Plan B).
+/// Fast streaming SSE translator against DashScope / OpenAI-compatible `/chat/completions`.
 #[derive(Debug, Clone)]
 pub struct DashScopeTextTranslator {
     client: reqwest::Client,
     endpoint: String,
     api_key: String,
-    model: String,
+    wire_model: String,
+    billing_model: String,
+    protocol: ModelProtocol,
+    thinking_disable: ThinkingDisableStyle,
     target_language: String,
 }
 
@@ -203,27 +316,92 @@ impl DashScopeTextTranslator {
         )
     }
 
+    /// Build a translator from a resolved multi-provider [`ResolvedModel`].
+    ///
+    /// Uses `resolved.endpoint_url` verbatim so `?query` parameters, non-standard custom full
+    /// endpoint overrides, and `#`-escaped endpoints resolved by [`vrc_core::resolve_endpoint_url`]
+    /// are never re-suffixed.
+    pub fn from_resolved(
+        resolved: &ResolvedModel,
+        target_language: &str,
+    ) -> Result<Self, SpeechError> {
+        if resolved.api_key.trim().is_empty() {
+            return Err(SpeechError::MissingApiKey);
+        }
+        Self::from_exact_endpoint(
+            &resolved.endpoint_url,
+            resolved.api_key.clone(),
+            &resolved.model_name,
+            resolved.billing_key(),
+            resolved.protocol,
+            ThinkingDisableStyle::from_resolved(resolved),
+            target_language,
+        )
+    }
+
     pub fn new(
         base_url: &str,
         api_key: String,
         model: &str,
         target_language: &str,
     ) -> Result<Self, SpeechError> {
-        let base = base_url.trim().trim_end_matches('/');
+        let base = base_url.trim();
         if base.is_empty() {
             return Err(SpeechError::InvalidConfig(
                 "translate base_url is empty".to_string(),
             ));
         }
-        let endpoint = if base.ends_with("/chat/completions") {
-            base.to_string()
-        } else {
-            format!("{base}/chat/completions")
-        };
-        let model = if model.trim().is_empty() {
+        let wire_model = if model.trim().is_empty() {
             "deepseek-v4.1-flash".to_string()
         } else {
             model.trim().to_string()
+        };
+        let protocol = if wire_model.to_lowercase().starts_with("qwen-mt") {
+            ModelProtocol::DashScopeMt
+        } else {
+            ModelProtocol::OpenAiChat
+        };
+        let endpoint = resolve_endpoint_url(base, "", protocol);
+        let thinking_disable = if protocol == ModelProtocol::OpenAiChat {
+            ThinkingDisableStyle::DashScopeEnableThinking
+        } else {
+            ThinkingDisableStyle::None
+        };
+        Self::from_exact_endpoint(
+            &endpoint,
+            api_key,
+            &wire_model,
+            wire_model.clone(),
+            protocol,
+            thinking_disable,
+            target_language,
+        )
+    }
+
+    fn from_exact_endpoint(
+        endpoint: &str,
+        api_key: String,
+        model: &str,
+        billing_model: String,
+        protocol: ModelProtocol,
+        thinking_disable: ThinkingDisableStyle,
+        target_language: &str,
+    ) -> Result<Self, SpeechError> {
+        let endpoint = endpoint.trim();
+        if endpoint.is_empty() {
+            return Err(SpeechError::InvalidConfig(
+                "translate endpoint is empty".to_string(),
+            ));
+        }
+        let wire_model = if model.trim().is_empty() {
+            "deepseek-v4.1-flash".to_string()
+        } else {
+            model.trim().to_string()
+        };
+        let billing_model = if billing_model.trim().is_empty() {
+            wire_model.clone()
+        } else {
+            billing_model
         };
         let target_language = if target_language.trim().is_empty() {
             "zh".to_string()
@@ -237,15 +415,25 @@ impl DashScopeTextTranslator {
 
         Ok(Self {
             client,
-            endpoint,
+            endpoint: endpoint.to_string(),
             api_key,
-            model,
+            billing_model,
+            wire_model,
+            protocol,
+            thinking_disable,
             target_language,
         })
     }
 
+    /// Concrete HTTP endpoint URL used for translation requests.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Model billing key recorded in usage statistics (`[Provider] model` for third-party relays,
+    /// bare model ID for official Bailian models).
     pub fn model(&self) -> &str {
-        &self.model
+        &self.billing_model
     }
 
     /// Translate `source_text` into `self.target_language` via SSE streaming, invoking `on_delta`
@@ -287,8 +475,10 @@ impl DashScopeTextTranslator {
             return Err(SpeechError::Cancelled);
         }
 
-        let body = build_translate_request_body(
-            &self.model,
+        let body = build_translate_request_body_with_thinking(
+            &self.wire_model,
+            self.protocol,
+            self.thinking_disable,
             target_language,
             source_text,
             recent_context,
@@ -313,34 +503,7 @@ impl DashScopeTextTranslator {
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Err(SpeechError::AuthFailed {
-                    code: status.as_u16().to_string(),
-                    message: err_body,
-                });
-            }
-            let code = serde_json::from_str::<Value>(&err_body)
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/error/code")
-                        .or_else(|| v.get("code"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| format!("HTTP_{}", status.as_u16()));
-            let message = serde_json::from_str::<Value>(&err_body)
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/error/message")
-                        .or_else(|| v.get("message"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or(err_body);
-            if is_fatal_dashscope_error_code(&code) {
-                return Err(SpeechError::TaskFailed { code, message });
-            }
-            return Err(SpeechError::Connection(format!("{code}: {message}")));
+            return Err(classify_translate_http_error(status.as_u16(), &err_body));
         }
 
         // Buffer raw bytes until `\n` (0x0A, never part of a UTF-8 continuation byte) so
@@ -369,7 +532,7 @@ impl DashScopeTextTranslator {
                 let raw_line = String::from_utf8_lossy(&line_buf[..nl_idx]).trim().to_string();
                 line_buf.drain(..=nl_idx);
 
-                if process_sse_line(&self.model, &raw_line, &mut accumulated, &mut usage, &mut on_delta) {
+                if process_sse_line(&self.wire_model, &raw_line, &mut accumulated, &mut usage, &mut on_delta) {
                     return Ok(TextTranslateResult {
                         translated_text: accumulated.trim().to_string(),
                         usage,
@@ -381,7 +544,7 @@ impl DashScopeTextTranslator {
         // Flush any final SSE line delivered right before EOF without a trailing newline.
         if !line_buf.is_empty() {
             let raw_line = String::from_utf8_lossy(&line_buf).trim().to_string();
-            let _ = process_sse_line(&self.model, &raw_line, &mut accumulated, &mut usage, &mut on_delta);
+            let _ = process_sse_line(&self.wire_model, &raw_line, &mut accumulated, &mut usage, &mut on_delta);
         }
 
         Ok(TextTranslateResult {
@@ -389,6 +552,58 @@ impl DashScopeTextTranslator {
             usage,
         })
     }
+}
+
+/// Classify a non-2xx HTTP response from DashScope or an OpenAI-compatible `/chat/completions`
+/// endpoint into a fatal auth/config error or a retryable connection/rate-limit error.
+fn classify_translate_http_error(status_code: u16, err_body: &str) -> SpeechError {
+    if status_code == 401 || status_code == 403 {
+        return SpeechError::AuthFailed {
+            code: status_code.to_string(),
+            message: err_body.to_string(),
+        };
+    }
+    let parsed = serde_json::from_str::<Value>(err_body).ok();
+    let raw_code = parsed.as_ref().and_then(|v| {
+        v.pointer("/error/code")
+            .or_else(|| v.pointer("/error/type"))
+            .or_else(|| v.get("code"))
+            .or_else(|| v.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let message = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| err_body.to_string());
+
+    if let Some(code) = raw_code {
+        if is_fatal_dashscope_error_code(&code) {
+            return SpeechError::TaskFailed { code, message };
+        }
+        if matches!(status_code, 400 | 404 | 422) {
+            return SpeechError::TaskFailed {
+                code: format!("InvalidParameter_{status_code}"),
+                message: format!("{code}: {message}"),
+            };
+        }
+        return SpeechError::Connection(format!("{code}: {message}"));
+    }
+
+    if matches!(status_code, 400 | 404 | 422) {
+        return SpeechError::TaskFailed {
+            code: format!("InvalidParameter_{status_code}"),
+            message,
+        };
+    }
+    SpeechError::Connection(format!("HTTP_{status_code}: {message}"))
 }
 
 /// Wait until the cancellation watch channel explicitly transitions to `true`.
@@ -517,6 +732,227 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Hey guys"));
+
+        // DeepSeek official API uses `thinking: { "type": "disabled" }` instead of `enable_thinking`.
+        let mut reg = vrc_core::ModelRegistry::default();
+        let mut ds_official = vrc_core::ProviderConfig::new_from_preset(
+            "deepseek-1".into(),
+            ProviderPreset::DeepSeek,
+            None,
+        );
+        ds_official.api_key = "sk-ds".into();
+        reg.providers.push(ds_official);
+        let resolved_ds = reg.resolve("deepseek-1::deepseek-chat").unwrap();
+        assert_eq!(
+            ThinkingDisableStyle::from_resolved(&resolved_ds),
+            ThinkingDisableStyle::DeepSeekThinkingObject
+        );
+        let ds_official_body = build_translate_request_body_with_thinking(
+            &resolved_ds.model_name,
+            resolved_ds.protocol,
+            ThinkingDisableStyle::from_resolved(&resolved_ds),
+            "zh",
+            "Hello",
+            &[],
+        );
+        assert_eq!(ds_official_body["thinking"]["type"], "disabled");
+        assert!(ds_official_body.get("enable_thinking").is_none());
+
+        // Bailian official thinking models continue using `enable_thinking: false`.
+        let resolved_bailian = reg.resolve("bailian::deepseek-v4.1-flash").unwrap();
+        assert_eq!(
+            ThinkingDisableStyle::from_resolved(&resolved_bailian),
+            ThinkingDisableStyle::DashScopeEnableThinking
+        );
+
+        // Third-party OpenAI models with `disable_thinking: false` emit neither extension field.
+        let mut openai_p = vrc_core::ProviderConfig::new_from_preset(
+            "openai-1".into(),
+            ProviderPreset::OpenAiCompatible,
+            None,
+        );
+        openai_p.api_key = "sk-oa".into();
+        reg.providers.push(openai_p);
+        let resolved_oa = reg.resolve("openai-1::gpt-4o-mini").unwrap();
+        assert_eq!(
+            ThinkingDisableStyle::from_resolved(&resolved_oa),
+            ThinkingDisableStyle::None
+        );
+        let oa_body = build_translate_request_body_with_thinking(
+            &resolved_oa.model_name,
+            resolved_oa.protocol,
+            ThinkingDisableStyle::from_resolved(&resolved_oa),
+            "zh",
+            "Hello",
+            &[],
+        );
+        assert!(oa_body.get("enable_thinking").is_none());
+        assert!(oa_body.get("thinking").is_none());
+
+        // Strict official OpenAI / Groq endpoints must NOT receive DashScope's `enable_thinking`
+        // even if `disable_thinking` is manually toggled on.
+        let mut resolved_oa_toggled = resolved_oa.clone();
+        resolved_oa_toggled.disable_thinking = true;
+        assert_eq!(
+            ThinkingDisableStyle::from_resolved(&resolved_oa_toggled),
+            ThinkingDisableStyle::None
+        );
+
+        let mut groq_p = vrc_core::ProviderConfig::new_from_preset(
+            "groq-1".into(),
+            ProviderPreset::Groq,
+            None,
+        );
+        groq_p.api_key = "gsk-test".into();
+        groq_p.models[1].disable_thinking = true;
+        reg.providers.push(groq_p);
+        let resolved_groq = reg.resolve("groq-1::llama-3.3-70b-versatile").unwrap();
+        assert_eq!(
+            ThinkingDisableStyle::from_resolved(&resolved_groq),
+            ThinkingDisableStyle::None
+        );
+    }
+
+    #[test]
+    fn http_error_classifier_handles_openai_error_types_and_4xx_fatality() {
+        let auth = classify_translate_http_error(401, r#"{"error":{"message":"invalid key"}}"#);
+        assert!(matches!(auth, SpeechError::AuthFailed { .. }));
+        assert!(auth.is_fatal());
+
+        // OpenAI/Anthropic-style payload with `error.type` (no `error.code`) must be fatal.
+        let bad_req = classify_translate_http_error(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"unknown param"}}"#,
+        );
+        assert!(matches!(bad_req, SpeechError::TaskFailed { .. }));
+        assert!(bad_req.is_fatal());
+
+        // Plain-text 404 or unrecognized 422 code must also classify as fatal config error.
+        let not_found = classify_translate_http_error(404, "Not Found");
+        assert!(matches!(not_found, SpeechError::TaskFailed { .. }));
+        assert!(not_found.is_fatal());
+
+        // 429 and 502 remain transient/retryable.
+        let rate_limit = classify_translate_http_error(
+            429,
+            r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+        );
+        assert!(matches!(rate_limit, SpeechError::Connection(_)));
+        assert!(!rate_limit.is_fatal());
+    }
+
+    #[tokio::test]
+    async fn from_resolved_preserves_query_and_custom_endpoint_without_resuffixing() {
+        let mut reg = vrc_core::ModelRegistry::default();
+        let mut p = vrc_core::ProviderConfig::new_from_preset(
+            "relay-1".into(),
+            ProviderPreset::OpenAiCompatible,
+            Some("自定义网关".into()),
+        );
+        p.api_key = "sk-custom".into();
+        p.base_url = "https://relay.example.com/v1?group=fast".into();
+        p.models.push(vrc_core::ModelConfig {
+            id: "azure-mt".into(),
+            capability: vrc_core::ModelCapability::Translate,
+            model_name: "gpt-4o-mini".into(),
+            display_name: String::new(),
+            protocol: ModelProtocol::OpenAiChat,
+            endpoint_override:
+                "https://xxx.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-10-21"
+                    .into(),
+            disable_thinking: false,
+            description: String::new(),
+            builtin: false,
+        });
+        p.models.push(vrc_core::ModelConfig {
+            id: "proxy-mt".into(),
+            capability: vrc_core::ModelCapability::Translate,
+            model_name: "proxy-model".into(),
+            display_name: String::new(),
+            protocol: ModelProtocol::OpenAiChat,
+            endpoint_override: "https://my.proxy.com/api/translate".into(),
+            disable_thinking: false,
+            description: String::new(),
+            builtin: false,
+        });
+        reg.providers.push(p);
+
+        let tr_query = DashScopeTextTranslator::from_resolved(
+            &reg.resolve("relay-1::gpt-4o-mini").unwrap(),
+            "zh",
+        )
+        .unwrap();
+        assert_eq!(
+            tr_query.endpoint(),
+            "https://relay.example.com/v1/chat/completions?group=fast"
+        );
+
+        let tr_azure = DashScopeTextTranslator::from_resolved(
+            &reg.resolve("relay-1::azure-mt").unwrap(),
+            "zh",
+        )
+        .unwrap();
+        assert_eq!(
+            tr_azure.endpoint(),
+            "https://xxx.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-10-21"
+        );
+
+        let tr_custom = DashScopeTextTranslator::from_resolved(
+            &reg.resolve("relay-1::proxy-mt").unwrap(),
+            "zh",
+        )
+        .unwrap();
+        assert_eq!(tr_custom.endpoint(), "https://my.proxy.com/api/translate");
+
+        // Legacy `Self::new` also preserves `?query` and `#` verbatim escapes.
+        let tr_legacy_q = DashScopeTextTranslator::new(
+            "https://relay.example.com/v1?group=fast",
+            "sk-k".into(),
+            "deepseek-v4.1-flash",
+            "zh",
+        )
+        .unwrap();
+        assert_eq!(
+            tr_legacy_q.endpoint(),
+            "https://relay.example.com/v1/chat/completions?group=fast"
+        );
+        let tr_legacy_hash = DashScopeTextTranslator::new(
+            "https://my.proxy.com/api/translate#",
+            "sk-k".into(),
+            "deepseek-v4.1-flash",
+            "zh",
+        )
+        .unwrap();
+        assert_eq!(tr_legacy_hash.endpoint(), "https://my.proxy.com/api/translate");
+
+        // End-to-end check against a local mock server verifying exact custom path + query on wire.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req_str.starts_with("POST /api/translate?api-version=2024-10-21 HTTP/1.1"),
+                "unexpected request line: {req_str}"
+            );
+            let sse_body = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut live_resolved = reg.resolve("relay-1::proxy-mt").unwrap();
+        live_resolved.endpoint_url = format!("http://{addr}/api/translate?api-version=2024-10-21");
+        let live_tr = DashScopeTextTranslator::from_resolved(&live_resolved, "zh").unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let res = live_tr.translate_streaming("hello", &[], rx, |_| {}).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(res.translated_text, "你好");
     }
 
     #[tokio::test]

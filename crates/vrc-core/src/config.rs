@@ -5,6 +5,8 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::models::ModelRegistry;
+
 const DEFAULT_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
 const DEFAULT_LIVE_TRANSLATE_MODEL: &str = "qwen3.8-livetranslate-flash-realtime";
 
@@ -39,6 +41,7 @@ pub enum ConfigError {
 pub struct AppConfig {
     pub osc: OscConfig,
     pub audio: AudioConfig,
+    pub models: ModelRegistry,
     pub speak_provider: SpeakProviderConfig,
     pub translate_provider: TranslateProviderConfig,
     pub windows: WindowsConfig,
@@ -50,6 +53,7 @@ impl Default for AppConfig {
         Self {
             osc: OscConfig::default(),
             audio: AudioConfig::default(),
+            models: ModelRegistry::default(),
             speak_provider: SpeakProviderConfig::default(),
             translate_provider: TranslateProviderConfig::default(),
             windows: WindowsConfig::default(),
@@ -156,16 +160,10 @@ impl Default for SpeakProviderConfig {
 }
 
 impl SpeakProviderConfig {
-    /// Resolve API key from `config.json` first, falling back to `DASHSCOPE_API_KEY` env var.
+    /// Resolve API key strictly from `config.json`.
     pub fn resolve_api_key(&self) -> Option<String> {
         let trimmed = self.api_key.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-        std::env::var("DASHSCOPE_API_KEY")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 }
 
@@ -228,23 +226,16 @@ impl Default for TranslateProviderConfig {
 }
 
 impl TranslateProviderConfig {
-    /// Resolve Bailian API key:
+    /// Resolve Bailian API key strictly from `config.json`:
     /// 1. `translate_provider.api_key` if non-empty;
-    /// 2. `fallback_speak_key` (typically `speak_provider.api_key`) if non-empty;
-    /// 3. `DASHSCOPE_API_KEY` environment variable.
+    /// 2. `fallback_speak_key` (typically `speak_provider.api_key`) if non-empty.
     pub fn resolve_api_key(&self, fallback_speak_key: &str) -> Option<String> {
         let trimmed = self.api_key.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
         let speak_trimmed = fallback_speak_key.trim();
-        if !speak_trimmed.is_empty() {
-            return Some(speak_trimmed.to_string());
-        }
-        std::env::var("DASHSCOPE_API_KEY")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        (!speak_trimmed.is_empty()).then(|| speak_trimmed.to_string())
     }
 }
 
@@ -516,14 +507,22 @@ impl AppConfig {
         Self::load(path)
     }
 
-    /// Load config from an existing JSON file, automatically migrating retired legacy model IDs
-    /// and enforcing `audio.local_vad_enabled = true`.
+    /// Load config from an existing JSON file, automatically migrating retired legacy model IDs,
+    /// legacy single-provider credentials into `models`, and enforcing `audio.local_vad_enabled = true`.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut cfg: Self = serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
+        let raw_val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let has_models_section = raw_val
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("models"));
+        let mut cfg: Self = serde_json::from_value(raw_val).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
         })?;
@@ -544,6 +543,12 @@ impl AppConfig {
             .eq_ignore_ascii_case("qwen3.5-livetranslate-flash-realtime")
         {
             cfg.translate_provider.model = DEFAULT_LIVE_TRANSLATE_MODEL.to_string();
+        }
+        if has_models_section {
+            cfg.models.ensure_invariants();
+        } else {
+            cfg.models =
+                ModelRegistry::migrate_from_legacy(&cfg.speak_provider, &cfg.translate_provider);
         }
         // Local VAD toggle has been removed from Settings; always keep it enabled.
         cfg.audio.local_vad_enabled = true;
@@ -636,7 +641,22 @@ mod tests {
         }"#;
         fs::write(&path, raw).unwrap();
         let cfg = AppConfig::load_or_create(&path).unwrap();
-        assert_eq!(cfg, serde_json::from_str::<AppConfig>(raw).unwrap());
+        let mut expected = serde_json::from_str::<AppConfig>(raw).unwrap();
+        expected.models =
+            ModelRegistry::migrate_from_legacy(&expected.speak_provider, &expected.translate_provider);
+        assert_eq!(cfg, expected);
+        assert_eq!(
+            cfg.models.speak_asr_ref.as_deref(),
+            Some("bailian::paraformer-realtime-v2-custom")
+        );
+        assert_eq!(
+            cfg.models.translate_live_ref.as_deref(),
+            Some("bailian::qwen3.5-livetranslate-flash-realtime-custom")
+        );
+        assert_eq!(
+            cfg.models.translate_cascade_asr_ref.as_deref(),
+            Some("bailian::custom-asr")
+        );
 
         fs::write(&path, "{").unwrap();
         assert!(matches!(

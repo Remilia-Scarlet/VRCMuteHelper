@@ -1,6 +1,8 @@
 import { Theme } from "theme.slint";
 import { SidebarNavItem, ActionButton, ScrollbarTrack } from "components/settings_controls.slint";
 import { ModelsPage } from "settings/models_page.slint";
+import { ModelOptionRow, ProviderListItem, ManagedModelRow } from "settings/model_types.slint";
+import { ModelManagerDialog } from "settings/model_manager_dialog.slint";
 import { AudioPage } from "settings/audio_page.slint";
 import { VrPage } from "settings/vr_page.slint";
 import { DesktopPage } from "settings/desktop_page.slint";
@@ -11,7 +13,7 @@ import { BindingHelpDialog } from "settings/binding_help_dialog.slint";
 import { UpdateDialog } from "settings/update_dialog.slint";
 import { UsageDetailsDialog, ModelUsageRow } from "settings/usage_details_dialog.slint";
 
-export { ModelUsageRow }
+export { ModelUsageRow, ModelOptionRow, ProviderListItem, ManagedModelRow }
 
 export component SettingsWindow inherits Window {
     title: "VRCMuteHelper 控制台";
@@ -53,25 +55,86 @@ export component SettingsWindow inherits Window {
     in-out property <int> hovered-price-tip-row: -1;
     in-out property <length> hovered-price-tip-y: 120px;
 
-    // Model configuration fields
-    in-out property <string> bailian-api-key <=> models-page.bailian-api-key;
-    in-out property <bool> show-bailian-key <=> models-page.show-bailian-key;
+    // Model configuration fields (Plan A overview + unified dynamic scenario selectors)
+    in property <bool> has-ready-asr <=> models-page.has-ready-asr;
+    in property <string> asr-ready-text <=> models-page.asr-ready-text;
+    in property <string> translate-ready-text <=> models-page.translate-ready-text;
+    in property <string> live-ready-text <=> models-page.live-ready-text;
+    in property <bool> translate-has-ready <=> models-page.translate-has-ready;
+    in property <bool> live-has-ready <=> models-page.live-has-ready;
+    in-out property <string> quickstart-bailian-key <=> models-page.quickstart-bailian-key;
+    in-out property <bool> show-quickstart-key <=> models-page.show-quickstart-key;
     in-out property <bool> show-apikey-tutorial: false;
 
-    in-out property <int> speak-backend <=> models-page.speak-backend;
-    in-out property <string> speak-model <=> models-page.speak-model;
-    in-out property <bool> speak-model-dropdown-open <=> models-page.speak-model-dropdown-open;
-    in-out property <bool> show-speak-model-help <=> models-page.show-speak-model-help;
-    in-out property <string> speak-translate-model <=> models-page.speak-translate-model;
-    in-out property <bool> speak-translate-model-dropdown-open <=> models-page.speak-translate-model-dropdown-open;
-    in-out property <bool> show-speak-translate-model-help <=> models-page.show-speak-translate-model-help;
+    in property <[ModelOptionRow]> asr-model-options <=> models-page.asr-model-options;
+    in property <[ModelOptionRow]> translate-model-options <=> models-page.translate-model-options;
+    in property <[ModelOptionRow]> live-model-options <=> models-page.live-model-options;
+
+    in-out property <string> speak-asr-ref <=> models-page.speak-asr-ref;
+    in property <string> speak-asr-label <=> models-page.speak-asr-label;
+    in property <string> speak-asr-provider <=> models-page.speak-asr-provider;
+    in property <bool> speak-asr-ready <=> models-page.speak-asr-ready;
+    in-out property <bool> speak-asr-dropdown-open <=> models-page.speak-asr-dropdown-open;
+
+    in-out property <string> speak-translate-ref <=> models-page.speak-translate-ref;
+    in property <string> speak-translate-label <=> models-page.speak-translate-label;
+    in property <string> speak-translate-provider <=> models-page.speak-translate-provider;
+    in property <bool> speak-translate-ready <=> models-page.speak-translate-ready;
+    in-out property <bool> speak-translate-dropdown-open <=> models-page.speak-translate-dropdown-open;
 
     in-out property <int> translate-mode <=> models-page.translate-mode;
-    in-out property <string> translate-model: "qwen3.8-livetranslate-flash-realtime";
-    in-out property <string> translate-cascade-mt-model <=> models-page.translate-cascade-mt-model;
-    in-out property <bool> translate-mt-dropdown-open <=> models-page.translate-mt-dropdown-open;
-    in-out property <bool> show-translate-mt-help <=> models-page.show-translate-mt-help;
+    in-out property <string> translate-live-ref <=> models-page.translate-live-ref;
+    in property <string> translate-live-label <=> models-page.translate-live-label;
+    in property <string> translate-live-provider <=> models-page.translate-live-provider;
+    in property <bool> translate-live-ready <=> models-page.translate-live-ready;
+    in-out property <bool> translate-live-dropdown-open <=> models-page.translate-live-dropdown-open;
+
+    in-out property <string> translate-cascade-asr-ref <=> models-page.translate-cascade-asr-ref;
+    in property <string> translate-cascade-asr-label <=> models-page.translate-cascade-asr-label;
+    in property <string> translate-cascade-asr-provider <=> models-page.translate-cascade-asr-provider;
+    in property <bool> translate-cascade-asr-ready <=> models-page.translate-cascade-asr-ready;
+    in-out property <bool> translate-cascade-asr-dropdown-open <=> models-page.translate-cascade-asr-dropdown-open;
+
+    in-out property <string> translate-cascade-mt-ref <=> models-page.translate-cascade-mt-ref;
+    in property <string> translate-cascade-mt-label <=> models-page.translate-cascade-mt-label;
+    in property <string> translate-cascade-mt-provider <=> models-page.translate-cascade-mt-provider;
+    in property <bool> translate-cascade-mt-ready <=> models-page.translate-cascade-mt-ready;
+    in-out property <bool> translate-cascade-mt-dropdown-open <=> models-page.translate-cascade-mt-dropdown-open;
     in-out property <bool> show-translate-mode-dialog: false;
+
+    // Provider & Model Manager modal dialog state
+    in-out property <bool> show-model-manager-dialog: false;
+    in property <[ProviderListItem]> mgr-providers: [];
+    in-out property <string> mgr-selected-provider-id: "bailian";
+    in-out property <bool> mgr-show-add-provider-menu: false;
+    in-out property <string> mgr-provider-name: "";
+    in property <bool> mgr-provider-is-bailian: true;
+    in property <bool> mgr-provider-ready: false;
+    in-out property <bool> mgr-provider-enabled: true;
+    in-out property <string> mgr-provider-base-url: "";
+    in-out property <string> mgr-provider-api-key: "";
+    in-out property <bool> mgr-show-provider-key: false;
+    in property <bool> mgr-probe-busy: false;
+    in property <string> mgr-probe-status: "";
+    in property <int> mgr-probe-status-level: 0;
+    in property <int> mgr-fetched-total-count: 0;
+    in-out property <string> mgr-fetched-filter: "";
+    in property <[string]> mgr-fetched-models: [];
+    in-out property <length> mgr-fetched-viewport-y: 0px;
+    in-out property <length> mgr-detail-viewport-y: 0px;
+    in property <[ManagedModelRow]> mgr-models: [];
+    in-out property <int> mgr-cap-filter: -1;
+    in-out property <bool> mgr-editor-open: false;
+    in property <bool> mgr-editor-is-new: true;
+    in-out property <string> mgr-editor-model-id: "";
+    in-out property <int> mgr-editor-capability: 0;
+    in-out property <string> mgr-editor-protocol-id: "openai_audio_http";
+    in property <string> mgr-editor-protocol-hint: "";
+    in-out property <string> mgr-editor-model-name: "";
+    in-out property <string> mgr-editor-display-name: "";
+    in-out property <string> mgr-editor-endpoint-override: "";
+    in-out property <bool> mgr-editor-disable-thinking: true;
+    in-out property <bool> mgr-editor-show-advanced: false;
 
     // Audio & local VAD configuration fields
     in property <[string]> mic-devices <=> audio-page.mic-devices;
@@ -120,6 +183,28 @@ export component SettingsWindow inherits Window {
 
     callback save-models-clicked;
     callback open-bailian-console;
+    callback open-model-manager(int);
+    callback apply-quickstart-bailian-key;
+    callback select-speak-asr(string);
+    callback select-speak-translate(string);
+    callback select-translate-live(string);
+    callback select-translate-cascade-asr(string);
+    callback select-translate-cascade-mt(string);
+    callback mgr-select-provider(string);
+    callback mgr-add-provider-preset(string);
+    callback mgr-save-provider-clicked;
+    callback mgr-delete-provider-clicked;
+    callback mgr-probe-provider-clicked;
+    callback mgr-cap-filter-changed(int);
+    callback mgr-start-add-model(int);
+    callback mgr-fetched-filter-changed(string);
+    callback mgr-pick-fetched-model(string);
+    callback mgr-start-edit-model(string);
+    callback mgr-delete-model(string);
+    callback mgr-editor-capability-changed(int);
+    callback mgr-editor-protocol-changed(string);
+    callback mgr-save-model-clicked;
+    callback mgr-cancel-model-edit;
     callback open-config-dir-clicked;
     callback reset-usage-clicked <=> models-page.reset-usage-clicked;
     callback usage-details-scope-changed(int);
@@ -474,6 +559,13 @@ export component SettingsWindow inherits Window {
                         show-apikey-tutorial <=> root.show-apikey-tutorial;
                         show-translate-mode-dialog <=> root.show-translate-mode-dialog;
                         open-bailian-console => { root.open-bailian-console(); }
+                        open-model-manager(cap) => { root.open-model-manager(cap); }
+                        apply-quickstart-bailian-key => { root.apply-quickstart-bailian-key(); }
+                        select-speak-asr(id) => { root.select-speak-asr(id); }
+                        select-speak-translate(id) => { root.select-speak-translate(id); }
+                        select-translate-live(id) => { root.select-translate-live(id); }
+                        select-translate-cascade-asr(id) => { root.select-translate-cascade-asr(id); }
+                        select-translate-cascade-mt(id) => { root.select-translate-cascade-mt(id); }
                         open-usage-details => {
                             root.show-usage-details-dialog = true;
                             root.usage-details-scope-changed(root.usage-details-scope);
@@ -579,7 +671,7 @@ export component SettingsWindow inherits Window {
     if config-touch.has-hover && root.config-path != ""
         && !root.show-apikey-tutorial && !root.show-translate-mode-dialog
         && !root.show-binding-help-dialog && !root.show-update-dialog
-        && !root.show-usage-details-dialog : Rectangle {
+        && !root.show-usage-details-dialog && !root.show-model-manager-dialog : Rectangle {
         x: 14px;
         y: Math.max(12px, config-footer-btn.absolute-position.y - self.height - 8px);
         width: Math.min(root.width - 28px, config-tip-col.preferred-width);
@@ -609,6 +701,63 @@ export component SettingsWindow inherits Window {
                 font-size: 12px;
                 wrap: char-wrap;
             }
+        }
+    }
+
+    if root.show-model-manager-dialog : ModelManagerDialog {
+        providers: root.mgr-providers;
+        selected-provider-id <=> root.mgr-selected-provider-id;
+        show-add-provider-menu <=> root.mgr-show-add-provider-menu;
+        provider-name <=> root.mgr-provider-name;
+        provider-is-bailian: root.mgr-provider-is-bailian;
+        provider-ready: root.mgr-provider-ready;
+        provider-enabled <=> root.mgr-provider-enabled;
+        provider-base-url <=> root.mgr-provider-base-url;
+        provider-api-key <=> root.mgr-provider-api-key;
+        show-provider-key <=> root.mgr-show-provider-key;
+        probe-busy: root.mgr-probe-busy;
+        probe-status: root.mgr-probe-status;
+        probe-status-level: root.mgr-probe-status-level;
+        fetched-total-count: root.mgr-fetched-total-count;
+        fetched-filter <=> root.mgr-fetched-filter;
+        fetched-models: root.mgr-fetched-models;
+        fetched-viewport-y <=> root.mgr-fetched-viewport-y;
+        detail-viewport-y <=> root.mgr-detail-viewport-y;
+        models: root.mgr-models;
+        cap-filter <=> root.mgr-cap-filter;
+        editor-open <=> root.mgr-editor-open;
+        editor-is-new: root.mgr-editor-is-new;
+        editor-model-id <=> root.mgr-editor-model-id;
+        editor-capability <=> root.mgr-editor-capability;
+        editor-protocol-id <=> root.mgr-editor-protocol-id;
+        editor-protocol-hint: root.mgr-editor-protocol-hint;
+        editor-model-name <=> root.mgr-editor-model-name;
+        editor-display-name <=> root.mgr-editor-display-name;
+        editor-endpoint-override <=> root.mgr-editor-endpoint-override;
+        editor-disable-thinking <=> root.mgr-editor-disable-thinking;
+        editor-show-advanced <=> root.mgr-editor-show-advanced;
+
+        select-provider(id) => { root.mgr-select-provider(id); }
+        add-provider-preset(preset) => { root.mgr-add-provider-preset(preset); }
+        save-provider-clicked => { root.mgr-save-provider-clicked(); }
+        delete-provider-clicked => { root.mgr-delete-provider-clicked(); }
+        probe-provider-clicked => { root.mgr-probe-provider-clicked(); }
+        open-bailian-console => { root.open-bailian-console(); }
+        open-apikey-tutorial => { root.show-apikey-tutorial = true; }
+        cap-filter-changed(cap) => { root.mgr-cap-filter-changed(cap); }
+        start-add-model(cap) => { root.mgr-start-add-model(cap); }
+        fetched-filter-changed(q) => { root.mgr-fetched-filter-changed(q); }
+        pick-fetched-model(name) => { root.mgr-pick-fetched-model(name); }
+        start-edit-model(id) => { root.mgr-start-edit-model(id); }
+        delete-model(id) => { root.mgr-delete-model(id); }
+        editor-capability-changed(cap) => { root.mgr-editor-capability-changed(cap); }
+        editor-protocol-changed(pid) => { root.mgr-editor-protocol-changed(pid); }
+        save-model-clicked => { root.mgr-save-model-clicked(); }
+        cancel-model-edit => { root.mgr-cancel-model-edit(); }
+        close-requested => {
+            root.mgr-show-add-provider-menu = false;
+            root.mgr-editor-open = false;
+            root.show-model-manager-dialog = false;
         }
     }
 

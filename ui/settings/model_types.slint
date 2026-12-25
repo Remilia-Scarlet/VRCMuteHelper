@@ -1,0 +1,34 @@
+// Shared Slint data models for multi-provider model selection and management.
+
+export struct ModelOptionRow {
+    ref-id: string,
+    label: string,
+    provider-name: string,
+    badge: string,
+    description: string,
+    ready: bool,
+}
+
+export struct ProviderListItem {
+    id: string,
+    name: string,
+    is-bailian: bool,
+    ready: bool,
+    enabled: bool,
+    model-count: int,
+    status-hint: string,
+}
+
+export struct ManagedModelRow {
+    model-id: string,
+    model-name: string,
+    display-name: string,
+    capability: int,          // 0=Asr, 1=Translate, 2=LiveTranslate
+    capability-label: string,
+    protocol-id: string,
+    protocol-label: string,
+    description: string,
+    builtin: bool,
+    endpoint-override: string,
+    disable-thinking: bool,
+}

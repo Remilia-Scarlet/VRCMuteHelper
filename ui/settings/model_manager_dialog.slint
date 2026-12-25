@@ -1,0 +1,1118 @@
+import { Theme } from "../theme.slint";
+import { ActionButton, DarkTextField, MaterialCheckBox, ModalOverlay, ScrollbarTrack } from "../components/settings_controls.slint";
+import { ProviderListItem, ManagedModelRow } from "model_types.slint";
+
+component SmallPillButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> active-bg: Theme.accent-primary;
+    in property <color> active-fg: #09101a;
+    callback clicked;
+
+    height: 26px;
+    border-radius: 13px;
+    background: root.active ? root.active-bg : (touch.has-hover ? #25334d : #182235);
+    border-width: 1px;
+    border-color: root.active ? root.active-bg : (touch.has-hover ? Theme.border-active : #2b3a54);
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? root.active-fg : Theme.text-secondary;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ModelManagerDialog inherits ModalOverlay {
+    // Left column: providers
+    in property <[ProviderListItem]> providers: [];
+    in-out property <string> selected-provider-id: "bailian";
+    in-out property <bool> show-add-provider-menu: false;
+
+    // Right column: selected provider fields
+    in-out property <string> provider-name: "";
+    in property <bool> provider-is-bailian: true;
+    in property <bool> provider-ready: false;
+    in-out property <bool> provider-enabled: true;
+    in-out property <string> provider-base-url: "";
+    in-out property <string> provider-api-key: "";
+    in-out property <bool> show-provider-key: false;
+
+    // Connectivity test & /v1/models discovery
+    in property <bool> probe-busy: false;
+    in property <string> probe-status: "";
+    in property <int> probe-status-level: 0; // 0=neutral, 1=ok, 3=err
+    in property <int> fetched-total-count: 0;
+    in-out property <string> fetched-filter: "";
+    in property <[string]> fetched-models: [];
+    in-out property <length> fetched-viewport-y: 0px;
+    in-out property <length> detail-viewport-y: 0px;
+
+    // Models list & filter for selected provider
+    in property <[ManagedModelRow]> models: [];
+    in-out property <int> cap-filter: -1; // -1=全部, 0=语音识别, 1=翻译, 2=同传
+
+    // Inline model add/edit form state
+    in-out property <bool> editor-open: false;
+    in property <bool> editor-is-new: true;
+    in-out property <string> editor-model-id: "";
+    in-out property <int> editor-capability: 0; // 0=asr, 1=translate, 2=live
+    in-out property <string> editor-protocol-id: "openai_audio_http";
+    in property <string> editor-protocol-hint: "";
+    in-out property <string> editor-model-name: "";
+    in-out property <string> editor-display-name: "";
+    in-out property <string> editor-endpoint-override: "";
+    in-out property <bool> editor-disable-thinking: true;
+    in-out property <bool> editor-show-advanced: false;
+
+    callback select-provider(string);
+    callback add-provider-preset(string); // "openai_compatible" | "deepseek" | "groq" | "custom"
+    callback save-provider-clicked;
+    callback delete-provider-clicked;
+    callback probe-provider-clicked;
+    callback open-bailian-console;
+    callback open-apikey-tutorial;
+    callback cap-filter-changed(int);
+    callback start-add-model(int); // default capability (-1 uses current filter or 0)
+    callback fetched-filter-changed(string);
+    callback pick-fetched-model(string);
+    callback start-edit-model(string); // model_id
+    callback delete-model(string);     // model_id
+    callback editor-capability-changed(int);
+    callback editor-protocol-changed(string);
+    callback save-model-clicked;
+    callback cancel-model-edit;
+
+    // Scroll the right detail pane so the inline model editor is immediately visible when opened.
+    function scroll-to-editor() {
+        let max-scroll = Math.max(0px, detail-col.preferred-height + 24px - detail-flick.height);
+        root.detail-viewport-y = -Math.min(max-scroll, Math.max(0px, models-toolbar.y - 10px));
+    }
+
+    // Full-area centered dialog card (works seamlessly at 840x720, 720x520, and VR Overlay)
+    Rectangle {
+        width: Math.min(816px, parent.width - 24px);
+        height: Math.min(676px, parent.height - 24px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 10px;
+        background: #131b2b;
+        border-width: 1px;
+        border-color: Theme.border-active;
+        clip: true;
+
+        // Absorb clicks inside the dialog card so they don't dismiss the modal.
+        TouchArea {}
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            spacing: 0px;
+
+            // Dialog Header
+            Rectangle {
+                height: 56px;
+                background: #172133;
+
+                HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 18px;
+                    padding-right: 16px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+
+                        Text {
+                            text: "服务商与模型管理";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "按服务商统一配置 Base URL、API Key 与模型协议（阿里百炼置顶推荐）";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+
+                    ActionButton {
+                        width: 96px;
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        label: "完成并返回";
+                        base-color: Theme.accent-primary;
+                        hover-color: Theme.accent-primary-hover;
+                        label-color: #09101a;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border-color;
+                }
+            }
+
+            // Master-Detail Body
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                // Left Sidebar: Provider List
+                Rectangle {
+                    width: 204px;
+                    background: #101725;
+
+                    Rectangle {
+                        x: parent.width - 1px;
+                        y: 0px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.border-color;
+                    }
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width - 1px;
+                        height: parent.height;
+                        padding: 10px;
+                        spacing: 8px;
+
+                        ActionButton {
+                            height: 32px;
+                            label: root.show-add-provider-menu ? "收起预设列表" : "+ 添加第三方服务商";
+                            base-color: #1c324a;
+                            hover-color: #254466;
+                            label-color: #7dd3fc;
+                            clicked => { root.show-add-provider-menu = !root.show-add-provider-menu; }
+                        }
+
+                        if root.show-add-provider-menu : Rectangle {
+                            border-radius: 6px;
+                            background: #0b111d;
+                            border-width: 1px;
+                            border-color: Theme.border-active;
+
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 4px;
+
+                                for preset in [
+                                    { id: "openai_compatible", label: "OpenAI / 通用中转站" },
+                                    { id: "deepgram", label: "Deepgram（流式识别）" },
+                                    { id: "deepseek", label: "DeepSeek 官方" },
+                                    { id: "groq", label: "Groq（高速 Whisper）" },
+                                    { id: "custom", label: "自定义服务商" },
+                                ] : Rectangle {
+                                    height: 30px;
+                                    border-radius: 4px;
+                                    background: p-touch.has-hover ? #1f2e47 : transparent;
+
+                                    p-touch := TouchArea {
+                                        clicked => {
+                                            root.show-add-provider-menu = false;
+                                            root.add-provider-preset(preset.id);
+                                        }
+                                    }
+
+                                    Text {
+                                        x: 8px;
+                                        y: 0px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text: "+ " + preset.label;
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: #1f2b40; }
+
+                                Text {
+                                    text: "本地模型（即将支持）";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Scrollable provider list
+                        prov-box := Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+
+                            prov-flick := Flickable {
+                                x: 0px;
+                                y: 0px;
+                                width: prov-col.preferred-height > parent.height ? parent.width - 12px : parent.width;
+                                height: parent.height;
+                                interactive: false;
+                                content-width: self.width;
+                                content-height: prov-col.preferred-height;
+
+                                prov-col := VerticalLayout {
+                                    width: prov-flick.width;
+                                    spacing: 5px;
+
+                                    for p in root.providers : Rectangle {
+                                        height: 52px;
+                                        border-radius: 6px;
+                                        background: root.selected-provider-id == p.id ? #1c2a42
+                                            : (item-touch.has-hover ? #172236 : #121a2a);
+                                        border-width: 1px;
+                                        border-color: root.selected-provider-id == p.id ? Theme.border-active : #202d44;
+
+                                        item-touch := TouchArea {
+                                            clicked => { root.select-provider(p.id); }
+                                        }
+
+                                        if root.selected-provider-id == p.id : Rectangle {
+                                            x: 0px;
+                                            y: 8px;
+                                            width: 3px;
+                                            height: parent.height - 16px;
+                                            border-radius: 2px;
+                                            background: Theme.accent-primary;
+                                        }
+
+                                        VerticalLayout {
+                                            x: 10px;
+                                            y: 0px;
+                                            width: parent.width - 18px;
+                                            height: parent.height;
+                                            alignment: center;
+                                            spacing: 3px;
+
+                                            HorizontalLayout {
+                                                spacing: 5px;
+                                                alignment: space-between;
+
+                                                HorizontalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 6px;
+
+                                                    Rectangle {
+                                                        width: 7px;
+                                                        height: 7px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        border-radius: 4px;
+                                                        background: !p.enabled ? Theme.text-muted
+                                                            : (p.ready ? Theme.status-ok : Theme.status-warn);
+                                                    }
+
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        text: p.name;
+                                                        color: Theme.text-primary;
+                                                        font-size: 13px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+
+                                                if p.is-bailian : Rectangle {
+                                                    height: 18px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 9px;
+                                                    background: #17364e;
+                                                    border-width: 1px;
+                                                    border-color: #38bdf866;
+
+                                                    HorizontalLayout {
+                                                        padding-left: 6px;
+                                                        padding-right: 6px;
+                                                        Text {
+                                                            text: "推荐";
+                                                            color: #7dd3fc;
+                                                            font-size: 10px;
+                                                            font-weight: 700;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: p.status-hint + " · " + p.model-count + " 个模型";
+                                                color: Theme.text-muted;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            ScrollbarTrack {
+                                x: parent.width - 8px;
+                                y: 2px;
+                                height: parent.height - 4px;
+                                content-height: prov-flick.content-height;
+                                view-height: prov-flick.height;
+                                viewport-y <=> prov-flick.content-y;
+                            }
+                        }
+                    }
+                }
+
+                // Right Detail Pane (Scrollable)
+                detail-box := Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    detail-flick := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width - 14px;
+                        height: parent.height;
+                        interactive: false;
+                        content-y <=> root.detail-viewport-y;
+                        content-width: self.width;
+                        content-height: detail-col.preferred-height + 24px;
+
+                        detail-col := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: detail-flick.width;
+                            padding: 14px;
+                            spacing: 12px;
+
+                            // Bailian Onboarding Callout (always shown when Bailian has no key yet)
+                            if root.provider-is-bailian && !root.provider-ready : Rectangle {
+                                border-radius: 7px;
+                                background: #14243b;
+                                border-width: 1px;
+                                border-color: #38bdf866;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "推荐首选阿里百炼：5 分钟即可申请 API Key（新用户自带免费额度）";
+                                        color: Theme.accent-primary;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        text: "一站支持超低延迟流式语音识别（边说边出字）、二次元口语翻译与端到端同传，在下方填入 API Key 并保存即可立即生效。";
+                                        color: Theme.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        ActionButton {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            label: "打开阿里云百炼官网（申请 API Key）";
+                                            base-color: #1c324a;
+                                            hover-color: #254466;
+                                            label-color: #7dd3fc;
+                                            clicked => { root.open-bailian-console(); }
+                                        }
+
+                                        ActionButton {
+                                            width: 112px;
+                                            height: 32px;
+                                            label: "5 分钟教程 ?";
+                                            clicked => { root.open-apikey-tutorial(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Provider Connection Settings Card
+                            Rectangle {
+                                border-radius: 7px;
+                                background: #0f1624;
+                                border-width: 1px;
+                                border-color: Theme.border-color;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 9px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 8px;
+
+                                            Text {
+                                                text: root.provider-is-bailian ? "阿里百炼连接配置" : "服务商连接配置";
+                                                color: Theme.text-primary;
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+
+                                            MaterialCheckBox {
+                                                checked: root.provider-enabled;
+                                                label: "启用";
+                                                toggled => { root.provider-enabled = !root.provider-enabled; }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+
+                                            if root.provider-is-bailian && root.provider-ready : ActionButton {
+                                                width: 78px;
+                                                height: 28px;
+                                                label: "百炼官网";
+                                                base-color: #1c324a;
+                                                hover-color: #254466;
+                                                label-color: #7dd3fc;
+                                                clicked => { root.open-bailian-console(); }
+                                            }
+
+                                            if root.provider-is-bailian && root.provider-ready : ActionButton {
+                                                width: 58px;
+                                                height: 28px;
+                                                label: "教程 ?";
+                                                clicked => { root.open-apikey-tutorial(); }
+                                            }
+
+                                            if !root.provider-is-bailian : ActionButton {
+                                                width: 82px;
+                                                height: 28px;
+                                                label: "删除服务商";
+                                                base-color: #4c1d2a;
+                                                hover-color: #6b2538;
+                                                label-color: #fda4af;
+                                                clicked => { root.delete-provider-clicked(); }
+                                            }
+                                        }
+                                    }
+
+                                    if !root.provider-is-bailian : HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 68px; text: "服务商名"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                        DarkTextField {
+                                            horizontal-stretch: 1;
+                                            text <=> root.provider-name;
+                                            placeholder: "例如：我的中转站 / OpenAI / Groq";
+                                        }
+                                    }
+
+                                    if !root.provider-is-bailian : HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 68px; text: "Base URL"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                        DarkTextField {
+                                            horizontal-stretch: 1;
+                                            text <=> root.provider-base-url;
+                                            placeholder: "https://api.openai.com/v1";
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 68px; text: "API Key"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                        DarkTextField {
+                                            horizontal-stretch: 1;
+                                            text <=> root.provider-api-key;
+                                            placeholder: "sk-...";
+                                            secret: !root.show-provider-key;
+                                        }
+                                        ActionButton {
+                                            width: 54px;
+                                            height: 36px;
+                                            label: root.show-provider-key ? "隐藏" : "显示";
+                                            clicked => { root.show-provider-key = !root.show-provider-key; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        ActionButton {
+                                            width: 156px;
+                                            height: 32px;
+                                            label: root.probe-busy ? "正在测试连接..." : "测试连接 / 拉取模型";
+                                            clicked => {
+                                                if (!root.probe-busy) {
+                                                    root.probe-provider-clicked();
+                                                }
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            width: 124px;
+                                            height: 32px;
+                                            label: "保存服务商设置";
+                                            base-color: Theme.accent-primary;
+                                            hover-color: Theme.accent-primary-hover;
+                                            label-color: #09101a;
+                                            clicked => { root.save-provider-clicked(); }
+                                        }
+                                    }
+
+                                    if root.probe-status != "" : Text {
+                                        text: root.probe-status;
+                                        color: root.probe-status-level == 1 ? Theme.status-ok
+                                            : (root.probe-status-level == 3 ? Theme.status-err : Theme.text-secondary);
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Searchable & compact 3-row scrollable fetched models strip from GET /models
+                                    if root.fetched-total-count > 0 || root.fetched-models.length > 0 : Rectangle {
+                                        border-radius: 5px;
+                                        background: #0b111d;
+                                        border-width: 1px;
+                                        border-color: #24334d;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 6px;
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: space-between;
+
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: root.fetched-filter == ""
+                                                        ? "接口返回 " + Math.max(root.fetched-total-count, root.fetched-models.length) + " 个模型（点击选用）："
+                                                        : "匹配 " + root.fetched-models.length + " / " + Math.max(root.fetched-total-count, root.fetched-models.length) + " 个模型（点击选用）：";
+                                                    color: Theme.accent-primary;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 6px;
+
+                                                DarkTextField {
+                                                    horizontal-stretch: 1;
+                                                    height: 30px;
+                                                    text <=> root.fetched-filter;
+                                                    placeholder: "搜索过滤模型名（如 whisper / gpt / deepseek）...";
+                                                    edited(q) => {
+                                                        root.fetched-viewport-y = 0px;
+                                                        root.fetched-filter-changed(q);
+                                                    }
+                                                }
+
+                                                if root.fetched-filter != "" : ActionButton {
+                                                    width: 48px;
+                                                    height: 30px;
+                                                    label: "清空";
+                                                    clicked => {
+                                                        root.fetched-filter = "";
+                                                        root.fetched-viewport-y = 0px;
+                                                        root.fetched-filter-changed("");
+                                                    }
+                                                }
+                                            }
+
+                                            if root.fetched-models.length == 0 : Rectangle {
+                                                height: 34px;
+                                                border-radius: 4px;
+                                                background: #101827;
+
+                                                Text {
+                                                    text: "没有匹配的模型，请调整关键词或手动添加模型名";
+                                                    color: Theme.text-muted;
+                                                    font-size: 11px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            // Compact 3-row viewport (3 * 26px + 2 * 4px = 86px) with scrollbar
+                                            if root.fetched-models.length > 0 : Rectangle {
+                                                height: Math.min(86px, root.fetched-models.length * 30px - 4px);
+                                                clip: true;
+
+                                                fetched-flick := Flickable {
+                                                    x: 0px;
+                                                    y: 0px;
+                                                    width: root.fetched-models.length > 3 ? parent.width - 14px : parent.width;
+                                                    height: parent.height;
+                                                    interactive: false;
+                                                    content-y <=> root.fetched-viewport-y;
+                                                    content-width: self.width;
+                                                    content-height: fetched-col.preferred-height;
+
+                                                    fetched-col := VerticalLayout {
+                                                        width: fetched-flick.width;
+                                                        spacing: 4px;
+
+                                                        for fm in root.fetched-models : Rectangle {
+                                                            height: 26px;
+                                                            border-radius: 4px;
+                                                            background: fm-touch.has-hover ? #1d2d47 : #131c2e;
+
+                                                            fm-touch := TouchArea {
+                                                                clicked => {
+                                                                    root.pick-fetched-model(fm);
+                                                                    root.scroll-to-editor();
+                                                                }
+                                                            }
+
+                                                            HorizontalLayout {
+                                                                x: 0px;
+                                                                y: 0px;
+                                                                width: parent.width;
+                                                                height: parent.height;
+                                                                padding-left: 8px;
+                                                                padding-right: 8px;
+                                                                alignment: space-between;
+
+                                                                Text {
+                                                                    horizontal-stretch: 1;
+                                                                    text: fm;
+                                                                    color: Theme.text-primary;
+                                                                    font-size: 12px;
+                                                                    vertical-alignment: center;
+                                                                    overflow: elide;
+                                                                }
+
+                                                                Text {
+                                                                    text: "+ 选用";
+                                                                    color: Theme.accent-primary;
+                                                                    font-size: 11px;
+                                                                    font-weight: 600;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                ScrollbarTrack {
+                                                    x: parent.width - 10px;
+                                                    y: 0px;
+                                                    height: parent.height;
+                                                    content-height: fetched-flick.content-height;
+                                                    view-height: fetched-flick.height;
+                                                    viewport-y <=> root.fetched-viewport-y;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Provider Models Header + Capability Filter + Add Model Button
+                            models-toolbar := HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    alignment: start;
+
+                                    SmallPillButton {
+                                        label: "全部";
+                                        active: root.cap-filter == -1;
+                                        clicked => {
+                                            root.cap-filter = -1;
+                                            root.cap-filter-changed(-1);
+                                        }
+                                    }
+                                    SmallPillButton {
+                                        label: "语音识别";
+                                        active: root.cap-filter == 0;
+                                        clicked => {
+                                            root.cap-filter = 0;
+                                            root.cap-filter-changed(0);
+                                        }
+                                    }
+                                    SmallPillButton {
+                                        label: "翻译";
+                                        active: root.cap-filter == 1;
+                                        clicked => {
+                                            root.cap-filter = 1;
+                                            root.cap-filter-changed(1);
+                                        }
+                                    }
+                                    SmallPillButton {
+                                        label: "同传";
+                                        active: root.cap-filter == 2;
+                                        clicked => {
+                                            root.cap-filter = 2;
+                                            root.cap-filter-changed(2);
+                                        }
+                                    }
+                                }
+
+                                ActionButton {
+                                    width: 96px;
+                                    height: 28px;
+                                    label: "+ 添加模型";
+                                    base-color: #1c324a;
+                                    hover-color: #254466;
+                                    label-color: #7dd3fc;
+                                    clicked => {
+                                        root.start-add-model(root.cap-filter);
+                                        root.scroll-to-editor();
+                                    }
+                                }
+                            }
+
+                            // Inline Add / Edit Model Form
+                            if root.editor-open : Rectangle {
+                                border-radius: 7px;
+                                background: #141f34;
+                                border-width: 1px;
+                                border-color: Theme.border-active;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: root.editor-is-new ? "添加新模型" : "编辑模型配置";
+                                        color: Theme.accent-primary;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                    }
+
+                                    // Capability selector
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 68px; text: "模型用途"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            SmallPillButton {
+                                                label: "语音识别";
+                                                active: root.editor-capability == 0;
+                                                clicked => { root.editor-capability-changed(0); }
+                                            }
+                                            SmallPillButton {
+                                                label: "翻译";
+                                                active: root.editor-capability == 1;
+                                                clicked => { root.editor-capability-changed(1); }
+                                            }
+                                            SmallPillButton {
+                                                label: "同传";
+                                                active: root.editor-capability == 2;
+                                                clicked => { root.editor-capability-changed(2); }
+                                            }
+                                        }
+                                    }
+
+                                    // Protocol selector (filtered strictly by capability)
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 68px; text: "兼容协议"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+
+                                            if root.editor-capability == 0 : SmallPillButton {
+                                                label: "OpenAI Audio";
+                                                active: root.editor-protocol-id == "openai_audio_http";
+                                                clicked => { root.editor-protocol-changed("openai_audio_http"); }
+                                            }
+                                            if root.editor-capability == 0 : SmallPillButton {
+                                                label: "Deepgram 流式";
+                                                active: root.editor-protocol-id == "deepgram_asr_ws";
+                                                clicked => { root.editor-protocol-changed("deepgram_asr_ws"); }
+                                            }
+                                            if root.editor-capability == 0 : SmallPillButton {
+                                                label: "百炼流式 WS";
+                                                active: root.editor-protocol-id == "dashscope_asr_ws";
+                                                clicked => { root.editor-protocol-changed("dashscope_asr_ws"); }
+                                            }
+
+                                            if root.editor-capability == 1 : SmallPillButton {
+                                                label: "OpenAI Chat 兼容";
+                                                active: root.editor-protocol-id == "openai_chat";
+                                                clicked => { root.editor-protocol-changed("openai_chat"); }
+                                            }
+                                            if root.editor-capability == 1 : SmallPillButton {
+                                                label: "百炼专用翻译";
+                                                active: root.editor-protocol-id == "dashscope_mt";
+                                                clicked => { root.editor-protocol-changed("dashscope_mt"); }
+                                            }
+
+                                            if root.editor-capability == 2 : SmallPillButton {
+                                                label: "百炼同传 WS";
+                                                active: root.editor-protocol-id == "dashscope_live_translate";
+                                                clicked => { root.editor-protocol-changed("dashscope_live_translate"); }
+                                            }
+                                        }
+                                    }
+
+                                    if root.editor-protocol-hint != "" : Text {
+                                        text: root.editor-protocol-hint;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 68px; text: "模型名称"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                        DarkTextField {
+                                            horizontal-stretch: 1;
+                                            text <=> root.editor-model-name;
+                                            placeholder: root.editor-capability == 0 ? "例如：whisper-1 / whisper-large-v3-turbo"
+                                                : (root.editor-capability == 1 ? "例如：gpt-4o-mini / deepseek-chat" : "例如：qwen3.8-livetranslate-flash-realtime");
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 68px; text: "显示别名"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                        DarkTextField {
+                                            horizontal-stretch: 1;
+                                            text <=> root.editor-display-name;
+                                            placeholder: "可选，留空则直接显示模型名称";
+                                        }
+                                    }
+
+                                    // Collapsible advanced options
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        SmallPillButton {
+                                            label: root.editor-show-advanced ? "收起高级选项" : "展开高级选项（独立端点 / 思考开关）";
+                                            active: root.editor-show-advanced;
+                                            active-bg: #243552;
+                                            active-fg: Theme.accent-primary;
+                                            clicked => { root.editor-show-advanced = !root.editor-show-advanced; }
+                                        }
+                                    }
+
+                                    if root.editor-show-advanced : VerticalLayout {
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { width: 68px; text: "端点覆盖"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                            DarkTextField {
+                                                horizontal-stretch: 1;
+                                                text <=> root.editor-endpoint-override;
+                                                placeholder: "留空则自动继承服务商 Base URL";
+                                            }
+                                        }
+
+                                        if root.editor-protocol-id == "openai_chat" : MaterialCheckBox {
+                                            checked: root.editor-disable-thinking;
+                                            label: "关闭思考模式提速（百炼发 enable_thinking: false，DeepSeek 官方发 thinking.type=disabled）";
+                                            toggled => { root.editor-disable-thinking = !root.editor-disable-thinking; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: end;
+
+                                        ActionButton {
+                                            width: 72px;
+                                            height: 30px;
+                                            label: "取消";
+                                            clicked => { root.cancel-model-edit(); }
+                                        }
+
+                                        ActionButton {
+                                            width: 96px;
+                                            height: 30px;
+                                            label: "保存模型";
+                                            base-color: Theme.accent-primary;
+                                            hover-color: Theme.accent-primary-hover;
+                                            label-color: #09101a;
+                                            clicked => { root.save-model-clicked(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Model List under Selected Provider
+                            if root.models.length == 0 : Rectangle {
+                                height: 68px;
+                                border-radius: 6px;
+                                background: #0f1624;
+                                border-width: 1px;
+                                border-color: Theme.border-color;
+
+                                Text {
+                                    text: root.cap-filter == -1
+                                        ? "该服务商下暂无模型，点击右上角「+ 添加模型」或「测试连接 / 拉取模型」添加"
+                                        : "该分类下暂无模型，点击右上角「+ 添加模型」添加";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            for m in root.models : Rectangle {
+                                height: 54px;
+                                clip: true;
+                                border-radius: 6px;
+                                background: #0f1624;
+                                border-width: 1px;
+                                border-color: #223047;
+
+                                HorizontalLayout {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    alignment: space-between;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 3px;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+
+                                            // Capability badge
+                                            Rectangle {
+                                                height: 18px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 4px;
+                                                background: m.capability == 0 ? #15344a
+                                                    : (m.capability == 1 ? #15382a : #37234d);
+                                                border-width: 1px;
+                                                border-color: m.capability == 0 ? #38bdf866
+                                                    : (m.capability == 1 ? #22c55e66 : #c084fc66);
+
+                                                HorizontalLayout {
+                                                    padding-left: 6px;
+                                                    padding-right: 6px;
+                                                    Text {
+                                                        text: m.capability-label;
+                                                        color: m.capability == 0 ? #7dd3fc
+                                                            : (m.capability == 1 ? #86efac : #e9d5ff);
+                                                        font-size: 10px;
+                                                        font-weight: 700;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: m.display-name;
+                                                color: Theme.text-primary;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            Rectangle {
+                                                height: 18px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 9px;
+                                                background: #182336;
+                                                border-width: 1px;
+                                                border-color: #2a3b58;
+
+                                                HorizontalLayout {
+                                                    padding-left: 7px;
+                                                    padding-right: 7px;
+                                                    Text {
+                                                        text: m.protocol-label;
+                                                        color: Theme.text-secondary;
+                                                        font-size: 10px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: m.description != "" ? m.description : m.model-name;
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+
+                                        if !m.builtin : ActionButton {
+                                            width: 48px;
+                                            height: 26px;
+                                            y: (parent.height - self.height) / 2;
+                                            label: "编辑";
+                                            clicked => {
+                                                root.start-edit-model(m.model-id);
+                                                root.scroll-to-editor();
+                                            }
+                                        }
+
+                                        if !m.builtin : ActionButton {
+                                            width: 48px;
+                                            height: 26px;
+                                            y: (parent.height - self.height) / 2;
+                                            label: "删除";
+                                            base-color: #4c1d2a;
+                                            hover-color: #6b2538;
+                                            label-color: #fda4af;
+                                            clicked => { root.delete-model(m.model-id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ScrollbarTrack {
+                        x: parent.width - 10px;
+                        y: 4px;
+                        height: parent.height - 8px;
+                        content-height: detail-flick.content-height;
+                        view-height: detail-flick.height;
+                        viewport-y <=> root.detail-viewport-y;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -2,11 +2,13 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
-use vrc_core::{SpeakProviderConfig, TranslateProviderConfig};
+use vrc_core::{ResolvedModel, SpeakProviderConfig, TranslateProviderConfig};
+#[cfg(test)]
+use vrc_speech::{DashScopeLiveTranslateProvider, DashScopeParaformerProvider};
 use vrc_speech::{
-    DashScopeLiveTranslateProvider, DashScopeParaformerProvider, DashScopeTextTranslator,
-    LiveTranslateProvider, SpeechError, SpeechToTextProvider, SttEvent, SttProviderEvent,
-    SttTokenUsage, TranslateEvent, TranslateProviderEvent, TranslateTokenUsage,
+    build_live_translate_provider, build_stt_provider, build_text_translator,
+    DashScopeTextTranslator, LiveTranslateProvider, SpeechError, SpeechToTextProvider, SttEvent,
+    SttProviderEvent, SttTokenUsage, TranslateEvent, TranslateProviderEvent, TranslateTokenUsage,
 };
 
 use super::{TranslateSessionManager, PCM_AGGREGATE_BYTES};
@@ -18,6 +20,7 @@ pub(super) struct Providers {
 }
 
 impl Providers {
+    #[cfg(test)]
     pub fn build(cfg: &TranslateProviderConfig, fallback_key: &str) -> Self {
         Self {
             live: Arc::new(DashScopeLiveTranslateProvider::new(
@@ -33,6 +36,21 @@ impl Providers {
                 .map(Arc::new),
         }
     }
+
+    pub fn build_from_models(
+        cfg: &TranslateProviderConfig,
+        live: Option<&ResolvedModel>,
+        cascade_asr: Option<&ResolvedModel>,
+        cascade_translate: Option<&ResolvedModel>,
+    ) -> Self {
+        let mut speak_prefs = SpeakProviderConfig::default();
+        speak_prefs.language_hints.clear();
+        Self {
+            live: build_live_translate_provider(live, cfg),
+            asr: build_stt_provider(cascade_asr, &speak_prefs),
+            translator: build_text_translator(cascade_translate, &cfg.target_language),
+        }
+    }
 }
 
 pub(super) fn asr_model(cfg: &TranslateProviderConfig) -> String {
@@ -42,6 +60,7 @@ pub(super) fn asr_model(cfg: &TranslateProviderConfig) -> String {
     }
 }
 
+#[cfg(test)]
 fn build_cascade_asr_cfg(
     tr: &TranslateProviderConfig,
     fallback_speak_api_key: &str,
