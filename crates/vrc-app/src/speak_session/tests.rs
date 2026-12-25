@@ -945,3 +945,99 @@ async fn desktop_manual_mode_auto_debounce_and_cached_send_reuse_translations() 
     mgr.handle_set_manual_limit_reached(false);
     assert!(!mgr.limit_reached);
 }
+
+#[tokio::test(start_paused = true)]
+async fn draft_typing_aggregates_with_speech_and_expires_after_idle() {
+    fn drain_typing(rx: &mut mpsc::UnboundedReceiver<OscTaskMsg>) -> Vec<bool> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let OscTaskMsg::Typing(v) = msg {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+    let (osc_tx, mut osc_rx) = mpsc::unbounded_channel();
+    let mut mgr = SpeakSessionManager::new(
+        AudioConfig::default(),
+        SpeakProviderConfig::default(),
+        144,
+        false,
+        Arc::new(DashScopeParaformerProvider::new(
+            SpeakProviderConfig::default(),
+        )),
+        None,
+        cmd_rx,
+        ui_tx,
+        osc_tx,
+    );
+    // Ignored when not listening or when already inactive.
+    mgr.handle_set_draft_typing(true);
+    mgr.handle_set_draft_typing(false);
+    assert!(drain_typing(&mut osc_rx).is_empty());
+
+    // While listening, redundant false is a no-op; draft typing and speech combine via logical OR.
+    mgr.listening = true;
+    mgr.handle_set_draft_typing(false);
+    assert!(drain_typing(&mut osc_rx).is_empty());
+    mgr.handle_set_draft_typing(true);
+    assert_eq!(drain_typing(&mut osc_rx), vec![true]);
+
+    // Speech starts and ends while draft typing is still active -> stays true.
+    mgr.handle_audio_event(AudioEvent::SpeechStart);
+    assert_eq!(drain_typing(&mut osc_rx), vec![true]);
+    mgr.handle_audio_event(AudioEvent::SpeechEnd);
+    assert_eq!(drain_typing(&mut osc_rx), vec![true]);
+
+    // Explicit draft typing false while not speaking -> turns off immediately.
+    mgr.handle_set_draft_typing(false);
+    assert_eq!(drain_typing(&mut osc_rx), vec![false]);
+
+    // While speaking, draft typing turning off does not turn off speech typing.
+    mgr.handle_audio_event(AudioEvent::SpeechStart);
+    mgr.handle_set_draft_typing(true);
+    let _ = drain_typing(&mut osc_rx);
+    mgr.handle_set_draft_typing(false);
+    assert_eq!(drain_typing(&mut osc_rx), vec![true]);
+    mgr.handle_audio_event(AudioEvent::SpeechEnd);
+    assert_eq!(drain_typing(&mut osc_rx), vec![false]);
+
+    // Run event loop with paused simulated time to verify idle timeout & deadline refresh deterministically.
+    let handle = tokio::spawn(mgr.run());
+    let _ = cmd_tx.send(SpeakCommand::SetDraftTyping(true));
+    tokio::task::yield_now().await;
+    assert_eq!(drain_typing(&mut osc_rx), vec![true]);
+
+    // Advance 4s (still before the 5s deadline) and refresh.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::task::yield_now().await;
+    assert!(drain_typing(&mut osc_rx).is_empty());
+
+    let _ = cmd_tx.send(SpeakCommand::SetDraftTyping(true));
+    tokio::task::yield_now().await;
+    assert_eq!(drain_typing(&mut osc_rx), vec![true]);
+
+    // Advance another 2s (past the original 5s window, still before the refreshed 9s deadline).
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(drain_typing(&mut osc_rx).is_empty());
+
+    // Advance the remaining 3s to reach the refreshed deadline -> automatically turns off.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(drain_typing(&mut osc_rx), vec![false]);
+
+    // Clearing also cancels active typing immediately.
+    let _ = cmd_tx.send(SpeakCommand::SetDraftTyping(true));
+    tokio::task::yield_now().await;
+    assert_eq!(drain_typing(&mut osc_rx), vec![true]);
+    let _ = cmd_tx.send(SpeakCommand::Clear);
+    tokio::task::yield_now().await;
+    assert_eq!(drain_typing(&mut osc_rx), vec![false]);
+
+    let _ = cmd_tx.send(SpeakCommand::Shutdown);
+    let _ = handle.await;
+}

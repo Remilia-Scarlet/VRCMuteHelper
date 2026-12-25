@@ -270,6 +270,7 @@ impl VrKeyboard {
         hud.ui.set_vr_keyboard_open(*open);
         if !*open {
             input.cancel_preedit(hud);
+            input.stop_draft_typing();
             if let Some(ime) = &mut self.ime {
                 ime.set_active(false);
             }

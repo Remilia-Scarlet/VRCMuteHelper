@@ -32,6 +32,9 @@ pub(crate) struct SpeakInput {
     max_chars: usize,
     auto_send: bool,
     pending_clear_retries: usize,
+    /// Last draft box text observed after programmatic updates or user edits, used to detect
+    /// user-driven text changes for VRChat `/chatbox/typing`.
+    last_draft_text: SharedString,
 }
 
 impl SpeakInput {
@@ -63,6 +66,7 @@ impl SpeakInput {
             max_chars: cfg.osc.max_chars_per_message.max(1),
             auto_send: hud.ui.get_auto_send(),
             pending_clear_retries: 0,
+            last_draft_text: hud.ui.get_draft_text(),
         }
     }
 
@@ -88,6 +92,15 @@ impl SpeakInput {
         }
     }
 
+    fn notify_draft_typing(&self, active: bool) {
+        let _ = self.tx.send(SpeakCommand::SetDraftTyping(active));
+    }
+
+    /// Explicitly clear the manual/VR draft typing indicator (e.g. when closing the VR keyboard).
+    pub fn stop_draft_typing(&mut self) {
+        self.notify_draft_typing(false);
+    }
+
     pub fn has_draft(&self, hud: &SpeakHudHost) -> bool {
         !self.editor.clean_draft_text(hud).trim().is_empty()
     }
@@ -97,6 +110,7 @@ impl SpeakInput {
         self.requests.clear.set(false);
         self.requests.edited.set(false);
         self.editor.clear_all(hud);
+        self.last_draft_text = hud.ui.get_draft_text();
     }
 
     pub fn blur(&mut self, hud: &SpeakHudHost) {
@@ -104,6 +118,8 @@ impl SpeakInput {
         if !self.auto_send {
             self.sync(hint);
         }
+        self.last_draft_text = hud.ui.get_draft_text();
+        self.notify_draft_typing(false);
         hud.ui.invoke_clear_draft_focus();
         hud.ui.set_editor_focused(false);
         self.requests.edited.set(false);
@@ -134,6 +150,7 @@ impl SpeakInput {
         if !self.auto_send {
             self.sync(hint);
         }
+        self.last_draft_text = hud.ui.get_draft_text();
     }
 
     pub fn speech_active(&self, hud: &SpeakHudHost) -> bool {
@@ -153,6 +170,7 @@ impl SpeakInput {
             self.reset(hud);
         } else {
             self.editor.seed_from_preview(hud);
+            self.last_draft_text = hud.ui.get_draft_text();
             let text = self.editor.clean_draft_text(hud);
             if !text.trim().is_empty() {
                 self.sync(DraftSyncHint {
@@ -188,6 +206,7 @@ impl SpeakInput {
                     .editor
                     .restore_retry_draft(hud, &retry_text, self.max_chars, only);
                 self.sync(hint);
+                self.last_draft_text = hud.ui.get_draft_text();
                 dirty = true;
             }
         }
@@ -199,6 +218,7 @@ impl SpeakInput {
                         .on_speech_chunk(hud, sid, &text, is_final, self.max_chars, only);
                 self.sync(hint);
             }
+            self.last_draft_text = hud.ui.get_draft_text();
             dirty = true;
         }
         dirty
@@ -257,6 +277,7 @@ impl SpeakInput {
         let mut submit = self.requests.send.replace(false);
         let clear = self.requests.clear.replace(false);
         let occupied = self.speech_active(hud);
+        let mut had_ime_commit = false;
         for event in events {
             use OverlayTextEvent::*;
             match event {
@@ -266,6 +287,8 @@ impl SpeakInput {
                     if !hud.ui.get_vr_mode() {
                         hud.ui.set_editor_focused(false);
                         hud.ui.invoke_clear_draft_focus();
+                        had_ime_commit = false;
+                        self.notify_draft_typing(false);
                     }
                 }
                 _ if occupied => continue,
@@ -308,13 +331,21 @@ impl SpeakInput {
                 ImeCommit(text) => {
                     if !text.is_empty() {
                         self.begin_typing(hud);
+                        had_ime_commit = true;
                     }
                     let hint = self.editor.on_ime_commit(hud, &text, self.max_chars);
                     self.sync(hint);
                 }
                 ImeEnd => {
+                    let had_preedit = self.editor.is_ime_composing();
                     let hint = self.editor.on_ime_end(hud, self.max_chars);
                     self.sync(hint);
+                    if had_preedit {
+                        self.last_draft_text = hud.ui.get_draft_text();
+                        if self.last_draft_text.is_empty() {
+                            self.notify_draft_typing(false);
+                        }
+                    }
                 }
                 SubmitRequested => submit |= !self.auto_send && !self.editor.is_ime_composing(),
             }
@@ -333,6 +364,14 @@ impl SpeakInput {
             result.consumed_draft = true;
         } else if submit {
             result.consumed_draft = self.submit(hud);
+        } else if !occupied {
+            // Whenever the draft box text changes (PC keyboard, PC IME, VR virtual keyboard, or
+            // VR TSF IME), turn on / refresh VRChat's typing indicator; if cleared to empty, stop.
+            let current_draft = hud.ui.get_draft_text();
+            if current_draft != self.last_draft_text || had_ime_commit {
+                self.last_draft_text = current_draft.clone();
+                self.notify_draft_typing(!current_draft.is_empty());
+            }
         }
         result
     }
@@ -367,12 +406,14 @@ mod tests {
     fn manual_confirmation_excludes_preedit_and_later_edits() {
         let (hud, mut input, mut rx) = setup(false);
         hud.ui.set_draft_text("确认".into());
+        input.last_draft_text = hud.ui.get_draft_text();
         hud.ui.invoke_set_draft_selection(6, 6);
         let result = input.process(
             &hud,
             vec![ImeStart, ImePreedit("ma".into()), SubmitRequested],
         );
         assert!(!result.consumed_draft);
+        assert!(matches!(rx.try_recv(), Ok(SpeakCommand::SetDraftTyping(true))));
         assert!(rx.try_recv().is_err());
         hud.ui.invoke_send_clicked();
         assert!(input.process(&hud, vec![]).consumed_draft);
@@ -390,12 +431,124 @@ mod tests {
             rx.try_recv(),
             Ok(SpeakCommand::SetAutoSend(false))
         ));
+        assert!(matches!(rx.try_recv(), Ok(SpeakCommand::SetDraftTyping(true))));
         assert_eq!(input.mode_change(&hud), None);
         input.process(&hud, vec![ImeCommit("你".into())]);
         assert!(
             matches!(rx.try_recv(), Ok(SpeakCommand::SyncManualDraft {text, ..}) if text == "你")
         );
+        assert!(matches!(rx.try_recv(), Ok(SpeakCommand::SetDraftTyping(true))));
         assert_eq!(hud.ui.get_draft_text().as_str(), "你");
+    }
+
+    #[test]
+    fn draft_text_changes_drive_typing_indicator_for_pc_and_vr() {
+        let (hud, mut input, mut rx) = setup(false);
+        // No-op navigation does not trigger typing.
+        input.process(
+            &hud,
+            vec![KeyDown {
+                vk: vrc_platform::win32::vk::LEFT,
+                ctrl_down: false,
+            }],
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Typing a character turns typing indicator on.
+        input.process(&hud, vec![CharInput('a')]);
+        let mut saw_typing_on = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, SpeakCommand::SetDraftTyping(true)) {
+                saw_typing_on = true;
+            }
+        }
+        assert!(saw_typing_on, "CharInput changing draft_text must emit SetDraftTyping(true)");
+
+        // Deleting the only character back to empty turns typing indicator off.
+        input.process(
+            &hud,
+            vec![KeyDown {
+                vk: vrc_platform::win32::vk::BACK,
+                ctrl_down: false,
+            }],
+        );
+        let mut saw_typing_off = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, SpeakCommand::SetDraftTyping(false)) {
+                saw_typing_off = true;
+            }
+        }
+        assert!(saw_typing_off, "Emptying draft_text must emit SetDraftTyping(false)");
+
+        // Cancelling preedit on focus loss in PC mode must not falsely emit SetDraftTyping(true).
+        input.process(&hud, vec![ImeStart, ImePreedit("ni".into())]);
+        while rx.try_recv().is_ok() {}
+        input.process(&hud, vec![FocusChanged(false)]);
+        let mut saw_true = false;
+        let mut saw_false = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                SpeakCommand::SetDraftTyping(true) => saw_true = true,
+                SpeakCommand::SetDraftTyping(false) => saw_false = true,
+                _ => {}
+            }
+        }
+        assert!(!saw_true, "FocusChanged(false) must not trigger SetDraftTyping(true)");
+        assert!(saw_false, "FocusChanged(false) in PC mode must emit SetDraftTyping(false)");
+
+        // Cancelling preedit via ImeEnd when older text remains must not falsely emit SetDraftTyping(true).
+        hud.ui.set_draft_text("你好".into());
+        input.last_draft_text = hud.ui.get_draft_text();
+        hud.ui.invoke_set_draft_selection(6, 6);
+        input.process(&hud, vec![ImeStart, ImePreedit("ma".into())]);
+        while rx.try_recv().is_ok() {}
+        input.process(&hud, vec![ImeEnd]);
+        let mut saw_true_on_cancel = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, SpeakCommand::SetDraftTyping(true)) {
+                saw_true_on_cancel = true;
+            }
+        }
+        assert!(
+            !saw_true_on_cancel,
+            "ImeEnd cancelling preedit must not falsely emit SetDraftTyping(true)"
+        );
+
+        // Cancelling preedit via ImeEnd when the box becomes empty must emit SetDraftTyping(false).
+        input.reset(&hud);
+        input.process(&hud, vec![ImeStart, ImePreedit("ni".into())]);
+        while rx.try_recv().is_ok() {}
+        input.process(&hud, vec![ImeEnd]);
+        let mut saw_false_on_empty_cancel = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, SpeakCommand::SetDraftTyping(false)) {
+                saw_false_on_empty_cancel = true;
+            }
+        }
+        assert!(
+            saw_false_on_empty_cancel,
+            "ImeEnd emptying draft_text must emit SetDraftTyping(false)"
+        );
+
+        // Same-frame ImeCommit followed by PC FocusChanged(false) must end with typing off,
+        // without re-emitting SetDraftTyping(true) after blur.
+        input.reset(&hud);
+        while rx.try_recv().is_ok() {}
+        input.process(
+            &hud,
+            vec![ImeStart, ImeCommit("你".into()), FocusChanged(false)],
+        );
+        let mut typing_events = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let SpeakCommand::SetDraftTyping(v) = cmd {
+                typing_events.push(v);
+            }
+        }
+        assert_eq!(
+            typing_events,
+            vec![false],
+            "same-frame ImeCommit + PC FocusChanged(false) must not emit SetDraftTyping(true) after blur"
+        );
     }
 
     #[test]

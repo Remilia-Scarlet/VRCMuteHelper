@@ -43,6 +43,9 @@ const MAX_RECONNECT_ATTEMPTS: u32 = 4;
 const TRANSLATION_FAILED: &str = "翻译失败，已保留草稿";
 const TRANSLATION_FAILED_FALLBACK: &str = "翻译失败";
 
+/// Idle timeout after the last draft text change before turning off `/chatbox/typing`.
+const DRAFT_TYPING_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Commands sent from the UI/main loop thread to the background `SpeakSessionManager`.
 #[derive(Debug, Clone)]
 pub enum SpeakCommand {
@@ -63,6 +66,9 @@ pub enum SpeakCommand {
         translate_debounced: bool,
     },
     SetManualLimitReached(bool),
+    /// Notify that the user's draft input box text changed (`true`, refreshes idle timeout)
+    /// or that draft typing ended explicitly (`false`, e.g. emptied, blurred, or closed).
+    SetDraftTyping(bool),
     SendManualDraft(String),
     UpdateModels {
         speak: SpeakProviderConfig,
@@ -200,6 +206,8 @@ pub struct SpeakSessionManager {
     manual_translate_deadline: Option<Instant>,
     manual_active_partials: Vec<(u64, String)>,
     speech_open: bool,
+    /// Deadline after which manual/VR draft typing automatically turns off `/chatbox/typing`.
+    draft_typing_deadline: Option<Instant>,
     limit_reached: bool,
     reconnect_deadline: Option<Instant>,
     reconnect_attempts: u32,
@@ -275,6 +283,7 @@ impl SpeakSessionManager {
             manual_translate_deadline: None,
             manual_active_partials: Vec::new(),
             speech_open: false,
+            draft_typing_deadline: None,
             limit_reached: false,
             reconnect_deadline: None,
             reconnect_attempts: 0,
@@ -323,6 +332,12 @@ impl SpeakSessionManager {
                     None => std::future::pending::<()>().await,
                 }
             };
+            let draft_typing_sleep = async {
+                match self.draft_typing_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             let recv_audio = async {
                 match self.audio_rx.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -345,6 +360,9 @@ impl SpeakSessionManager {
                             self.auto_send = enabled;
                             if enabled {
                                 self.clear_manual_draft_state();
+                                if self.draft_typing_deadline.take().is_some() {
+                                    self.sync_typing_indicator();
+                                }
                                 if self.limit_reached {
                                     self.limit_reached = false;
                                     if self.listening
@@ -411,6 +429,9 @@ impl SpeakSessionManager {
                         Some(SpeakCommand::SetManualLimitReached(reached)) => {
                             self.handle_set_manual_limit_reached(reached);
                         }
+                        Some(SpeakCommand::SetDraftTyping(active)) => {
+                            self.handle_set_draft_typing(active);
+                        }
                         Some(SpeakCommand::SendManualDraft(text)) => {
                             if self.listening {
                                 self.handle_send_manual_draft(text);
@@ -459,6 +480,11 @@ impl SpeakSessionManager {
                 _ = manual_translate_sleep => {
                     self.manual_translate_deadline = None;
                     self.trigger_manual_draft_translation_preview();
+                }
+                _ = draft_typing_sleep => {
+                    if self.draft_typing_deadline.take().is_some() {
+                        self.sync_typing_indicator();
+                    }
                 }
                 maybe_audio = recv_audio => {
                     if let Some((generation, ev)) = maybe_audio {
@@ -583,8 +609,23 @@ impl SpeakSessionManager {
         info!("Reset local speech usage statistics");
     }
 
-    fn set_typing(&self, typing: bool) {
-        self.outbox.typing(typing);
+    /// Synchronize VRChat `/chatbox/typing` from the logical OR of active speech and
+    /// active draft editing so neither source prematurely clears the other.
+    fn sync_typing_indicator(&self) {
+        self.outbox
+            .typing(self.speech_open || self.draft_typing_deadline.is_some());
+    }
+
+    fn handle_set_draft_typing(&mut self, active: bool) {
+        if active {
+            if !self.listening {
+                return;
+            }
+            self.draft_typing_deadline = Some(Instant::now() + DRAFT_TYPING_IDLE_TIMEOUT);
+            self.sync_typing_indicator();
+        } else if self.draft_typing_deadline.take().is_some() {
+            self.sync_typing_indicator();
+        }
     }
 
     fn advance_generation_and_hard_cancel(&mut self, clear_transcript: bool) {
@@ -620,10 +661,11 @@ impl SpeakSessionManager {
         }
 
         self.speech_open = false;
+        self.draft_typing_deadline = None;
         self.reconnect_deadline = None;
         self.reconnect_attempts = 0;
         self.fatal_error_latched = false;
-        self.set_typing(false);
+        self.sync_typing_indicator();
 
         if clear_transcript {
             self.translation_failed = false;
@@ -866,7 +908,7 @@ impl SpeakSessionManager {
                 self.reconnect_attempts = 0;
                 self.reconnect_deadline = None;
                 self.speech_open = true;
-                self.set_typing(true);
+                self.sync_typing_indicator();
 
                 if self.fatal_error_latched {
                     // Do not reconnect in a loop after a fatal auth/key error; wait for user Clear/reopen.
@@ -916,7 +958,7 @@ impl SpeakSessionManager {
                 }
                 self.speech_open = false;
                 self.reconnect_deadline = None;
-                self.set_typing(false);
+                self.sync_typing_indicator();
 
                 // Flush any remaining sub-64ms tail bytes and immediately trigger graceful
                 // `finish-task` so cloud ASR returns `sentence_end: true` promptly instead of
@@ -1197,7 +1239,7 @@ impl SpeakSessionManager {
                         // In bypass mode (no local VAD SpeechEnd), explicitly drop the VRChat
                         // /chatbox/typing indicator when a fatal error halts recognition.
                         self.speech_open = false;
-                        self.set_typing(false);
+                        self.sync_typing_indicator();
                     }
                     self.emit_status_with_detail(
                         err.hud_status_text(),
