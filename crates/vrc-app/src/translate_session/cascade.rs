@@ -336,7 +336,11 @@ impl TranslateSessionManager {
                     if self.subtitles.finish_pending() {
                         self.emit_subtitles();
                     }
-                    self.emit_status(err.hud_status_text(), 3);
+                    self.emit_status_with_detail(
+                        err.hud_status_text(),
+                        3,
+                        format!("文本翻译失败：{}", err.hud_error_detail()),
+                    );
                 }
             }
         }

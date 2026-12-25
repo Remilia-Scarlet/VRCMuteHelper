@@ -915,6 +915,7 @@ async fn desktop_manual_mode_auto_debounce_and_cached_send_reuse_translations() 
         )],
         usage: Vec::new(),
         confirmed: false,
+        last_error: None,
     });
     assert!(!mgr.manual_translation_dirty);
 

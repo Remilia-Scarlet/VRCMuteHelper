@@ -795,10 +795,25 @@ async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
         vrc_core::ProviderPreset::OpenAiCompatible,
         Some("中转".into()),
     );
+    relay.models.push(vrc_core::ModelConfig {
+        id: "gpt-4o-mini".into(),
+        capability: vrc_core::ModelCapability::Translate,
+        model_name: "gpt-4o-mini".into(),
+        display_name: String::new(),
+        protocol: vrc_core::ModelProtocol::OpenAiChat,
+        endpoint_override: String::new(),
+        disable_thinking: false,
+        description: String::new(),
+        builtin: false,
+    });
     reg.providers.push(relay.clone());
     let missing_key_mt = reg.resolve("relay-1::gpt-4o-mini").unwrap();
     m.set_resolved_model_state(None, Some(&ready_asr), Some(&missing_key_mt));
-    assert_eq!(m.active_mode_unavailable_status(), Some("未配翻译 Key"));
+    let (status, detail) = m
+        .active_mode_unavailable_status()
+        .expect("missing key status");
+    assert_eq!(status, "未配翻译 Key");
+    assert!(detail.contains("API Key"));
 
     // Selecting a translation model whose provider is disabled surfaces a disabled-provider status.
     relay.api_key = "sk-relay".into();
@@ -806,5 +821,59 @@ async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
     *reg.provider_mut("relay-1").unwrap() = relay;
     let disabled_mt = reg.resolve("relay-1::gpt-4o-mini").unwrap();
     m.set_resolved_model_state(None, Some(&ready_asr), Some(&disabled_mt));
-    assert_eq!(m.active_mode_unavailable_status(), Some("翻译服务商已禁用"));
+    let (status, detail) = m
+        .active_mode_unavailable_status()
+        .expect("disabled provider status");
+    assert_eq!(status, "翻译服务商已禁用");
+    assert!(detail.contains("已禁用"));
+}
+
+#[test]
+fn provider_error_emits_detailed_footer_and_recovery_clears_it() {
+    let mut m = manager(TranslateMode::LiveTranslate);
+    let (tx, mut ui_rx) = mpsc::unbounded_channel();
+    m.ui_tx = tx;
+    m.speech_open = true;
+    m.handle_provider_error(
+        1,
+        true,
+        SpeechError::TaskFailed {
+            code: "Arrearage".into(),
+            message: "Account balance insufficient".into(),
+        },
+    );
+
+    let mut last_status = None;
+    while let Ok(ev) = ui_rx.try_recv() {
+        if let TranslateUiUpdate::Status {
+            text,
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            last_status = Some((text, level, error_detail));
+        }
+    }
+    let (text, level, detail) = last_status.expect("fatal error status");
+    assert_eq!(text, "权限/余额异常");
+    assert_eq!(level, 3);
+    assert!(detail.contains("Arrearage"));
+    assert!(detail.contains("Account balance insufficient"));
+
+    // Returning to idle clears error_detail so the footer reverts to normal hints.
+    m.fatal_error_latched = false;
+    m.emit_idle_status();
+    let mut cleared = None;
+    while let Ok(ev) = ui_rx.try_recv() {
+        if let TranslateUiUpdate::Status {
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            cleared = Some((level, error_detail));
+        }
+    }
+    assert_eq!(cleared, Some((0, String::new())));
 }

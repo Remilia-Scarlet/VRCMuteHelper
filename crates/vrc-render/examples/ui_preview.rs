@@ -89,7 +89,7 @@ const SCENES: &[SceneSpec] = &[
         group: "settings",
         default_w: 840,
         default_h: 720,
-        description: "控制台 - 服务商与模型管理弹窗（第三方中转站与添加模型表单）",
+        description: "控制台 - 服务商与模型管理弹窗（自定义服务商与添加模型表单）",
     },
     SceneSpec {
         name: "settings_audio",
@@ -176,6 +176,13 @@ const SCENES: &[SceneSpec] = &[
         description: "Speak 悬浮窗 - 窄窗口布局回归检查",
     },
     SceneSpec {
+        name: "speak_error",
+        group: "speak",
+        default_w: 620,
+        default_h: 380,
+        description: "Speak 悬浮窗 - 底部详细报错横幅（权限/余额异常）",
+    },
+    SceneSpec {
         name: "speak_vr_keyboard",
         group: "speak",
         default_w: 840,
@@ -188,6 +195,20 @@ const SCENES: &[SceneSpec] = &[
         default_w: 960,
         default_h: 540,
         description: "Translate 实时翻译字幕窗口（多说话人 + 原文/译文）",
+    },
+    SceneSpec {
+        name: "translate_hud_tip2",
+        group: "translate",
+        default_w: 960,
+        default_h: 540,
+        description: "Translate 实时翻译字幕窗口（底部轮播第二条提示）",
+    },
+    SceneSpec {
+        name: "translate_hud_error",
+        group: "translate",
+        default_w: 960,
+        default_h: 540,
+        description: "Translate 实时翻译字幕窗口（底部详细报错横幅）",
     },
     SceneSpec {
         name: "chatbox_preview",
@@ -621,7 +642,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                     is_bailian: false,
                     ready: false,
                     enabled: true,
-                    model_count: 2,
+                    model_count: 1,
                     status_hint: "待填 Key".into(),
                 },
             ]));
@@ -811,6 +832,23 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.ui.set_clear_hotkey_hint("Backspace".into());
             host.surface.render_if_needed().expect("render speak_hud").to_vec()
         }
+        "speak_error" => {
+            let mut host = SpeakHudHost::new(w, h).expect("create SpeakHudHost");
+            host.ui.set_status_text("权限/余额异常".into());
+            host.ui.set_status_level(3);
+            host.ui
+                .set_error_detail("权限/余额异常（Arrearage）：Access denied, please make sure your account is in good standing and has sufficient balance.".into());
+            host.ui.set_mic_name("耳机麦克风 (USB Audio)".into());
+            host.ui.set_editable_mode(true);
+            host.ui.set_editor_focused(true);
+            host.ui.set_translate_ja(true);
+            host.ui.set_send_hotkey_hint("Enter".into());
+            host.ui.set_clear_hotkey_hint("Backspace".into());
+            host.surface
+                .render_if_needed()
+                .expect("render speak_error")
+                .to_vec()
+        }
         "speak_vr_keyboard" => {
             let mut host = SpeakHudHost::new(w, h).expect("create SpeakHudHost");
             host.ui.set_vr_mode(true);
@@ -837,12 +875,24 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 .expect("render speak_vr_keyboard")
                 .to_vec()
         }
-        "translate_hud" => {
+        "translate_hud" | "translate_hud_tip2" | "translate_hud_error" => {
             let mut host = TranslateHudHost::new(w, h).expect("create TranslateHudHost");
-            host.ui.set_status_text("实时同传中".into());
+            if name == "translate_hud_error" {
+                host.ui.set_status_text("权限/余额异常".into());
+                host.ui.set_status_level(3);
+                host.ui.set_error_detail(
+                    "权限/余额异常（Arrearage）：Access denied, please make sure your account is in good standing and has sufficient balance."
+                        .into(),
+                );
+            } else {
+                host.ui.set_status_text("实时同传中".into());
+                host.ui.set_status_level(1);
+            }
             host.ui.set_source_label("VRChat.exe".into());
-            host.ui.set_status_level(1);
             host.ui.set_show_original(true);
+            if name == "translate_hud_tip2" {
+                host.ui.set_footer_hint_index(1);
+            }
             let items = Rc::new(VecModel::from(vec![
                 SubtitleItem {
                     speaker_id: "S1".into(),

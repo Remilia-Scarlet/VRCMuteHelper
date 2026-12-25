@@ -75,6 +75,7 @@ export component ModelManagerDialog inherits ModalOverlay {
     in-out property <string> editor-endpoint-override: "";
     in-out property <bool> editor-disable-thinking: true;
     in-out property <bool> editor-show-advanced: false;
+    in-out property <string> editor-error: "";
 
     callback select-provider(string);
     callback add-provider-preset(string); // "openai_compatible" | "deepseek" | "groq" | "custom"
@@ -206,7 +207,7 @@ export component ModelManagerDialog inherits ModalOverlay {
 
                         ActionButton {
                             height: 32px;
-                            label: root.show-add-provider-menu ? "收起预设列表" : "+ 添加第三方服务商";
+                            label: root.show-add-provider-menu ? "收起预设列表" : "+ 添加服务商";
                             base-color: #1c324a;
                             hover-color: #254466;
                             label-color: #7dd3fc;
@@ -894,6 +895,7 @@ export component ModelManagerDialog inherits ModalOverlay {
                                             text <=> root.editor-model-name;
                                             placeholder: root.editor-capability == 0 ? "例如：whisper-1 / whisper-large-v3-turbo"
                                                 : (root.editor-capability == 1 ? "例如：gpt-4o-mini / deepseek-chat" : "例如：qwen3.8-livetranslate-flash-realtime");
+                                            edited => { root.editor-error = ""; }
                                         }
                                     }
 
@@ -936,6 +938,27 @@ export component ModelManagerDialog inherits ModalOverlay {
                                             checked: root.editor-disable-thinking;
                                             label: "关闭思考模式提速（百炼发 enable_thinking: false，DeepSeek 官方发 thinking.type=disabled）";
                                             toggled => { root.editor-disable-thinking = !root.editor-disable-thinking; }
+                                        }
+                                    }
+
+                                    if root.editor-error != "" : Rectangle {
+                                        border-radius: 5px;
+                                        background: #2b141a;
+                                        border-width: 1px;
+                                        border-color: #ef444466;
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+
+                                            Text {
+                                                text: root.editor-error;
+                                                color: Theme.status-err;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
                                         }
                                     }
 

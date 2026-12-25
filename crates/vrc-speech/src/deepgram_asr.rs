@@ -10,7 +10,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION, USER_AGENT};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
@@ -328,7 +327,10 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
             _ = wait_cancelled(&mut cancel) => {
                 return Err(SpeechError::Cancelled);
             }
-            res = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(req)) => {
+            res = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                crate::proxy::connect_ws_with_system_proxy(&ws_url, req),
+            ) => {
                 match res {
                     Ok(Ok((stream, _))) => stream,
                     Ok(Err(ws_err)) => {

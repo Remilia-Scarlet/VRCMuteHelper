@@ -19,8 +19,9 @@ use vrc_core::{
     UsageSnapshot,
 };
 use vrc_speech::{
-    pcm16_to_le_bytes, DashScopeTextTranslator, LiveTranslateProvider, SpeechError,
-    SpeechToTextProvider, SttAudioInput, SttEvent, TextTranslationProvider, TranslateAudioInput,
+    format_hud_error_detail, pcm16_to_le_bytes, DashScopeTextTranslator, LiveTranslateProvider,
+    SpeechError, SpeechToTextProvider, SttAudioInput, SttEvent, TextTranslationProvider,
+    TranslateAudioInput,
 };
 
 use cascade::CascadeTranslationMsg;
@@ -65,6 +66,8 @@ pub enum TranslateUiUpdate {
         text: String,
         /// 0 = gray (idle/waiting), 1 = green (active), 2 = amber (warn/waiting proc), 3 = red (err)
         level: i32,
+        /// Detailed error explanation shown in the unified HUD footer (empty when healthy).
+        error_detail: String,
     },
     Subtitles {
         generation: u64,
@@ -239,7 +242,11 @@ impl TranslateSessionManager {
                         Some((generation, ev)) => self.handle_capture_event(generation, ev),
                         None => {
                             self.detach_loopback();
-                            self.emit_status("音频捕获异常", 3);
+                            self.emit_status_with_detail(
+                                "音频捕获异常",
+                                3,
+                                "音频捕获通道意外关闭，请检查系统音频设备或在设置中重新选择",
+                            );
                         }
                     }
                 }
@@ -310,10 +317,20 @@ impl TranslateSessionManager {
     }
 
     fn emit_status(&self, text: impl Into<String>, level: i32) {
+        self.emit_status_with_detail(text, level, "");
+    }
+
+    fn emit_status_with_detail(
+        &self,
+        text: impl Into<String>,
+        level: i32,
+        error_detail: impl Into<String>,
+    ) {
         let _ = self.ui_tx.send(TranslateUiUpdate::Status {
             generation: self.generation,
             text: text.into(),
             level,
+            error_detail: error_detail.into(),
         });
     }
 
@@ -363,31 +380,55 @@ impl TranslateSessionManager {
             .unwrap_or_else(|| provider::asr_model(&self.translate_cfg));
     }
 
-    fn active_mode_unavailable_status(&self) -> Option<&'static str> {
+    fn active_mode_unavailable_status(&self) -> Option<(&'static str, &'static str)> {
         if self.use_registry_readiness {
             match self.translate_cfg.mode {
                 TranslateMode::LiveTranslate => {
                     if !self.live_model_configured {
-                        Some("未配同传模型")
+                        Some((
+                            "未配同传模型",
+                            "尚未配置实时同传模型，请前往「设置 -> 模型设置」选择",
+                        ))
                     } else if !self.live_provider_enabled {
-                        Some("服务商已禁用")
+                        Some((
+                            "服务商已禁用",
+                            "当前同传模型所属服务商已禁用，请前往「设置 -> 模型设置」启用或切换模型",
+                        ))
                     } else if !self.live_model_ready {
-                        Some("未配置 Key")
+                        Some((
+                            "未配置 Key",
+                            "当前同传模型尚未配置 API Key，请前往「设置 -> 模型设置」填写",
+                        ))
                     } else {
                         None
                     }
                 }
                 TranslateMode::CascadeAsrMt => {
                     if !self.cascade_asr_configured {
-                        Some("未配识别模型")
+                        Some((
+                            "未配识别模型",
+                            "尚未配置语音识别模型，请前往「设置 -> 模型设置」选择",
+                        ))
                     } else if !self.cascade_asr_provider_enabled {
-                        Some("服务商已禁用")
+                        Some((
+                            "服务商已禁用",
+                            "当前语音识别模型所属服务商已禁用，请前往「设置 -> 模型设置」启用或切换模型",
+                        ))
                     } else if !self.cascade_asr_ready {
-                        Some("未配置 Key")
+                        Some((
+                            "未配置 Key",
+                            "当前语音识别模型尚未配置 API Key，请前往「设置 -> 模型设置」填写",
+                        ))
                     } else if self.cascade_mt_configured && !self.cascade_mt_provider_enabled {
-                        Some("翻译服务商已禁用")
+                        Some((
+                            "翻译服务商已禁用",
+                            "当前文本翻译模型所属服务商已禁用，请前往「设置 -> 模型设置」启用或切换模型",
+                        ))
                     } else if self.cascade_mt_configured && !self.cascade_mt_ready {
-                        Some("未配翻译 Key")
+                        Some((
+                            "未配翻译 Key",
+                            "当前文本翻译模型尚未配置 API Key，请前往「设置 -> 模型设置」填写",
+                        ))
                     } else {
                         None
                     }
@@ -398,7 +439,10 @@ impl TranslateSessionManager {
             .resolve_api_key(&self.fallback_speak_api_key)
             .is_none()
         {
-            Some("未配置 Key")
+            Some((
+                "未配置 Key",
+                "尚未配置 API Key，请前往「设置 -> 模型设置」填写",
+            ))
         } else {
             None
         }
@@ -447,9 +491,9 @@ impl TranslateSessionManager {
                 self.fatal_error_latched = false;
                 self.reset_capture_gate();
                 if self.listening {
-                    if let Some(err_status) = self.active_mode_unavailable_status() {
+                    if let Some((err_status, err_detail)) = self.active_mode_unavailable_status() {
                         self.fatal_error_latched = true;
-                        self.emit_status(err_status, 3);
+                        self.emit_status_with_detail(err_status, 3, err_detail);
                     } else {
                         self.emit_idle_status();
                     }
@@ -489,9 +533,9 @@ impl TranslateSessionManager {
                 self.fatal_error_latched = false;
                 self.reset_capture_gate();
                 if self.listening {
-                    if let Some(err_status) = self.active_mode_unavailable_status() {
+                    if let Some((err_status, err_detail)) = self.active_mode_unavailable_status() {
                         self.fatal_error_latched = true;
-                        self.emit_status(err_status, 3);
+                        self.emit_status_with_detail(err_status, 3, err_detail);
                     } else {
                         self.emit_idle_status();
                     }
@@ -521,9 +565,9 @@ impl TranslateSessionManager {
         self.fatal_error_latched = false;
         self.restart_loopback();
 
-        if let Some(err_status) = self.active_mode_unavailable_status() {
+        if let Some((err_status, err_detail)) = self.active_mode_unavailable_status() {
             self.fatal_error_latched = true;
-            self.emit_status(err_status, 3);
+            self.emit_status_with_detail(err_status, 3, err_detail);
         }
     }
 
@@ -562,7 +606,11 @@ impl TranslateSessionManager {
             }
             Err(err) => {
                 warn!(%err, "Failed to start Translate loopback capture");
-                self.emit_status("音频捕获异常", 3);
+                self.emit_status_with_detail(
+                    "音频捕获异常",
+                    3,
+                    format_hud_error_detail(&format!("音频捕获启动失败：{err}")),
+                );
                 let _ = self
                     .ui_tx
                     .send(TranslateUiUpdate::SourceLabel("捕获失败".to_string()));
@@ -642,7 +690,11 @@ impl TranslateSessionManager {
                 // The worker already reset the gate and ordered this before any
                 // replacement source/onset. Don't drain the first fresh segment.
                 self.reset_sessions();
-                self.emit_status("音频异常", 3);
+                self.emit_status_with_detail(
+                    "音频异常",
+                    3,
+                    format_hud_error_detail(&format!("音频捕获设备异常：{msg}")),
+                );
             }
             AudioEvent::SpeechStart => self.begin_speech(),
             AudioEvent::PcmFrame(samples) => {
@@ -823,7 +875,10 @@ impl TranslateSessionManager {
                             // Bypass keeps `speech_open` alive across the capture. Apply
                             // backoff/budget on unexpected server finish so the next PCM
                             // frame cannot trigger an unbounded reconnect storm.
-                            self.schedule_reconnect("识别提前结束");
+                            self.schedule_reconnect(
+                                "识别提前结束",
+                                "语音识别连接被服务端提前关闭".to_string(),
+                            );
                         } else {
                             self.speech_open = false;
                             self.emit_idle_status();
@@ -835,14 +890,20 @@ impl TranslateSessionManager {
         }
     }
 
-    fn schedule_reconnect(&mut self, exhausted_status: &str) {
+    fn schedule_reconnect(&mut self, exhausted_status: &str, error_detail: String) {
         if self.reconnect_attempts < MAX_RECONNECT_ATTEMPTS && self.listening && self.speech_open {
             let delay_secs = 1u64 << self.reconnect_attempts;
             self.reconnect_attempts += 1;
+            let attempt = self.reconnect_attempts;
             self.reconnect_deadline = Some(Instant::now() + Duration::from_secs(delay_secs));
-            self.emit_status("重连中", 3);
+            let reconnect_detail = if error_detail.is_empty() {
+                format!("连接中断，正在尝试第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次重连…")
+            } else {
+                format!("正在重连（第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次）：{error_detail}")
+            };
+            self.emit_status_with_detail("重连中", 3, reconnect_detail);
         } else {
-            self.emit_status(exhausted_status, 3);
+            self.emit_status_with_detail(exhausted_status, 3, error_detail);
         }
     }
 
@@ -860,13 +921,13 @@ impl TranslateSessionManager {
             self.finishing_fatal_session = (!active).then_some(session_id);
             warn!(%err, "Translate provider fatal error; suspending new sessions");
             self.fatal_error_latched = true;
-            self.emit_status(err.hud_status_text(), 3);
+            self.emit_status_with_detail(err.hud_status_text(), 3, err.hud_error_detail());
             return;
         }
         if !active || self.fatal_error_latched {
             return;
         }
         warn!(%err, attempts = self.reconnect_attempts, "Translate transient error");
-        self.schedule_reconnect(err.hud_status_text());
+        self.schedule_reconnect(err.hud_status_text(), err.hud_error_detail());
     }
 }

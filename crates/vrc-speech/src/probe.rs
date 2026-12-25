@@ -71,7 +71,7 @@ fn resolve_deepgram_projects_url(base_url: &str) -> String {
 
 async fn probe_deepgram_provider(provider: &ProviderConfig, api_key: &str) -> ProviderProbeResult {
     let url = resolve_deepgram_projects_url(&provider.base_url);
-    let client = match reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() {
+    let client = match crate::proxy::build_http_client_for_url(&url, PROBE_TIMEOUT) {
         Ok(c) => c,
         Err(e) => {
             return ProviderProbeResult {
@@ -151,7 +151,7 @@ pub async fn probe_provider(provider: &ProviderConfig) -> ProviderProbeResult {
         };
     };
 
-    let client = match reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() {
+    let client = match crate::proxy::build_http_client_for_url(&url, PROBE_TIMEOUT) {
         Ok(c) => c,
         Err(e) => {
             return ProviderProbeResult {

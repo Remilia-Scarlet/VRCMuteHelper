@@ -133,6 +133,7 @@ async fn stale_click_during_auto_translation_does_not_enqueue_a_second_job() {
         group: vec![ChatboxUtterance::new("原文", &[("en", "text".into())])],
         usage: vec![],
         confirmed: true,
+        last_error: None,
     });
     let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
     assert_eq!(drain_sent(&mut osc, &mut history).len(), 1);
@@ -205,6 +206,7 @@ fn reset_and_out_of_order_completion_do_not_hide_pending_translation() {
             group: vec![ChatboxUtterance::new("原文", &[("en", "text".into())])],
             usage: vec![],
             confirmed: true,
+            last_error: None,
         });
         let SpeakUiUpdate::Status { text, .. } = ui.try_recv().unwrap() else {
             panic!()
@@ -250,6 +252,7 @@ fn translation_only_never_falls_back_and_restores_draft() {
                     )],
                     usage: vec![],
                     confirmed: true,
+                    last_error: None,
                 });
             }
         }
@@ -352,6 +355,7 @@ fn reverse_translation_completion_preserves_confirmation_order_and_privacy() {
             group: vec![ChatboxUtterance::new("原文", &[("en", id.to_string())])],
             usage: Vec::new(),
             confirmed: true,
+            last_error: None,
         });
     }
     assert_eq!(
@@ -382,6 +386,7 @@ fn failed_auto_translation_does_not_consume_new_partial_or_join_next_auto_send()
         group: vec![ChatboxUtterance::new("失败草稿", &[])],
         usage: Vec::new(),
         confirmed: true,
+        last_error: None,
     });
     assert_eq!(mgr.transcript.full_text(), "第二句");
     mgr.handle_set_translate_targets(SpeakTranslateTargets::default());
@@ -664,6 +669,7 @@ fn editing_cancels_preview_but_preserves_confirmed_translation() {
             group: vec![ChatboxUtterance::new("旧内容", &[("en", "old".into())])],
             usage: vec![],
             confirmed,
+            last_error: None,
         });
     }
     assert!(mgr.manual_cached_translations.is_empty());
@@ -688,6 +694,7 @@ fn failed_batch_preserves_completed_lines_for_retry() {
         ],
         usage: vec![],
         confirmed: true,
+        last_error: None,
     });
     let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
     assert!(drain_sent(&mut osc, &mut history).is_empty());
@@ -1099,6 +1106,7 @@ async fn rapidly_enabling_multiple_languages_keeps_distinct_job_cancel_handles()
         )],
         usage: Vec::new(),
         confirmed: false,
+        last_error: None,
     });
 
     assert_eq!(
@@ -1160,4 +1168,310 @@ async fn osc_sender_processes_typing_immediately_during_chatbox_cooldown() {
 
     drop(tx);
     handle.abort();
+}
+
+#[test]
+fn speak_fatal_and_translation_errors_emit_error_detail_and_clear_on_recovery() {
+    let (mut mgr, mut ui, _) = manager();
+    mgr.listening = true;
+    mgr.speech_open = true;
+
+    // 1. Fatal STT error carries full code & server message in error_detail.
+    mgr.handle_stt_event(
+        mgr.generation,
+        1,
+        SttProviderEvent::Error(vrc_speech::SpeechError::TaskFailed {
+            code: "Arrearage".into(),
+            message: "Access denied due to overdue balance".into(),
+        }),
+    );
+    let mut last_status = None;
+    while let Ok(ev) = ui.try_recv() {
+        if let SpeakUiUpdate::Status {
+            text,
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            last_status = Some((text, level, error_detail));
+        }
+    }
+    let (text, level, detail) = last_status.expect("fatal STT status");
+    assert_eq!(text, "权限/余额异常");
+    assert_eq!(level, 3);
+    assert!(detail.contains("Arrearage"));
+    assert!(detail.contains("overdue balance"));
+
+    // 2. Translation failure carries the concrete provider error detail.
+    mgr.fatal_error_latched = false;
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.send_translation_only = true;
+    mgr.update_translation_policy();
+    let job_id = mgr.alloc_translate_job_id();
+    mgr.outbox.reserve(job_id, true, watch::channel(false).0);
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id,
+        group: vec![ChatboxUtterance::new("测试", &[])],
+        usage: vec![],
+        confirmed: true,
+        last_error: Some("鉴权失败（401）：Invalid API key".into()),
+    });
+    let mut tr_status = None;
+    while let Ok(ev) = ui.try_recv() {
+        if let SpeakUiUpdate::Status {
+            text,
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            tr_status = Some((text, level, error_detail));
+        }
+    }
+    let (text, level, detail) = tr_status.expect("translation error status");
+    assert_eq!(text, TRANSLATION_FAILED);
+    assert_eq!(level, 3);
+    assert!(detail.contains("401"));
+    assert!(detail.contains("Invalid API key"));
+
+    // 3. Clearing translation failure and emitting idle clears error_detail.
+    mgr.translation_failed = false;
+    mgr.translation_error_detail = None;
+    mgr.emit_status("待命", 0, false);
+    let mut idle_status = None;
+    while let Ok(ev) = ui.try_recv() {
+        if let SpeakUiUpdate::Status {
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            idle_status = Some((level, error_detail));
+        }
+    }
+    assert_eq!(idle_status, Some((0, String::new())));
+}
+
+#[test]
+fn translation_error_surfaces_in_speak_hud_when_send_translation_only_is_off() {
+    // 1. Confirmed send with send_translation_only=false still degrades to sending original text,
+    //    AND surfaces the concrete translation error in the HUD footer banner.
+    let (mut mgr, mut ui, mut osc) = manager();
+    mgr.listening = true;
+    mgr.auto_send = true;
+    mgr.speak_cfg.translate_ja = true;
+    mgr.speak_cfg.send_translation_only = false;
+    mgr.update_translation_policy();
+
+    let job_id = mgr.alloc_translate_job_id();
+    mgr.outbox.reserve(job_id, false, watch::channel(false).0);
+    let err_detail = vrc_speech::SpeechError::TaskFailed {
+        code: "model_not_found".into(),
+        message: "The model `llama-3.3-70b-versatile` does not exist".into(),
+    }
+    .hud_error_detail();
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id,
+        group: vec![ChatboxUtterance::new("你好", &[])],
+        usage: vec![],
+        confirmed: true,
+        last_error: Some(err_detail.clone()),
+    });
+
+    // Original text still degrades gracefully to Chatbox.
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert_eq!(drain_sent(&mut osc, &mut history), vec!["你好".to_string()]);
+
+    let mut status = None;
+    while let Ok(ev) = ui.try_recv() {
+        if let SpeakUiUpdate::Status {
+            text,
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            status = Some((text, level, error_detail));
+        }
+    }
+    let (text, level, detail) = status.expect("translation error status when fallback sends orig");
+    assert_eq!(text, TRANSLATION_FAILED_FALLBACK);
+    assert_eq!(level, 3);
+    assert!(detail.contains("model_not_found"));
+    assert!(detail.contains("llama-3.3-70b-versatile"));
+
+    // Subsequent idle status must keep the error detail visible until a later translation succeeds.
+    mgr.emit_status("待命", 0, false);
+    let mut sticky = None;
+    while let Ok(ev) = ui.try_recv() {
+        if let SpeakUiUpdate::Status {
+            text,
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            sticky = Some((text, level, error_detail));
+        }
+    }
+    assert_eq!(
+        sticky,
+        Some((TRANSLATION_FAILED_FALLBACK.to_string(), 3, err_detail.clone()))
+    );
+
+    // A later successful confirmed translation clears the error banner back to idle.
+    let ok_job = mgr.alloc_translate_job_id();
+    mgr.outbox.reserve(ok_job, false, watch::channel(false).0);
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id: ok_job,
+        group: vec![ChatboxUtterance::new("你好", &[("ja", "こんにちは".into())])],
+        usage: vec![],
+        confirmed: true,
+        last_error: None,
+    });
+    let mut cleared = None;
+    while let Ok(ev) = ui.try_recv() {
+        if let SpeakUiUpdate::Status {
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            cleared = Some((level, error_detail));
+        }
+    }
+    assert_eq!(cleared, Some((0, String::new())));
+
+    // 2. Desktop manual edit live preview with send_translation_only=false also surfaces the error.
+    let (mut mgr, mut ui, _) = manager();
+    mgr.listening = true;
+    mgr.auto_send = false;
+    mgr.manual_edit_mode = true;
+    mgr.speak_cfg.translate_ja = true;
+    mgr.speak_cfg.send_translation_only = false;
+    mgr.update_translation_policy();
+    mgr.manual_draft_text = "测试草稿".into();
+    let preview_job = mgr.alloc_translate_job_id();
+    mgr.manual_latest_translate_job_id = Some(preview_job);
+
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id: preview_job,
+        group: vec![ChatboxUtterance::new("测试草稿", &[])],
+        usage: vec![],
+        confirmed: false,
+        last_error: Some(err_detail.clone()),
+    });
+
+    let mut preview_hint = None;
+    let mut preview_status = None;
+    while let Ok(ev) = ui.try_recv() {
+        match ev {
+            SpeakUiUpdate::ManualTranslationPreview { hint, .. } => preview_hint = Some(hint),
+            SpeakUiUpdate::Status {
+                text,
+                level,
+                error_detail,
+                ..
+            } => preview_status = Some((text, level, error_detail)),
+            _ => {}
+        }
+    }
+    assert_eq!(preview_hint.as_deref(), Some(TRANSLATION_FAILED_FALLBACK));
+    assert_eq!(
+        preview_status,
+        Some((TRANSLATION_FAILED_FALLBACK.to_string(), 3, err_detail.clone()))
+    );
+
+    // 3. VR / read-only preview with send_translation_only=false also surfaces the error.
+    let (mut mgr, mut ui, _) = manager();
+    mgr.listening = true;
+    mgr.auto_send = false;
+    mgr.manual_edit_mode = false;
+    mgr.speak_cfg.translate_ja = true;
+    mgr.speak_cfg.send_translation_only = false;
+    mgr.update_translation_policy();
+    let utt_id = mgr.alloc_translate_job_id();
+    mgr.preview_utterances.push(PreviewUtterance {
+        id: utt_id,
+        orig: "测试".into(),
+        translations: vec![],
+    });
+    let vr_job = mgr.alloc_translate_job_id();
+    mgr.preview_job_targets.insert(vr_job, utt_id);
+
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id: vr_job,
+        group: vec![ChatboxUtterance::new("测试", &[])],
+        usage: vec![],
+        confirmed: false,
+        last_error: Some(err_detail.clone()),
+    });
+
+    let mut vr_status = None;
+    while let Ok(ev) = ui.try_recv() {
+        if let SpeakUiUpdate::Status {
+            text,
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            vr_status = Some((text, level, error_detail));
+        }
+    }
+    assert_eq!(
+        vr_status,
+        Some((TRANSLATION_FAILED_FALLBACK.to_string(), 3, err_detail))
+    );
+}
+
+#[test]
+fn partial_translation_failure_sends_completed_languages_and_reports_error() {
+    let (mut mgr, mut ui, mut osc) = manager();
+    mgr.listening = true;
+    mgr.auto_send = true;
+    mgr.speak_cfg.translate_en = true;
+    mgr.speak_cfg.translate_ja = true;
+    mgr.speak_cfg.send_translation_only = false;
+    mgr.update_translation_policy();
+
+    let job_id = mgr.alloc_translate_job_id();
+    mgr.outbox.reserve(job_id, false, watch::channel(false).0);
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation: mgr.generation,
+        job_id,
+        group: vec![ChatboxUtterance::new("你好", &[("en", "Hello".into())])],
+        usage: vec![],
+        confirmed: true,
+        last_error: Some("权限/余额异常（model_not_found）：missing ja model".into()),
+    });
+
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert_eq!(
+        drain_sent(&mut osc, &mut history),
+        vec!["Hello\n你好".to_string()]
+    );
+
+    let mut status = None;
+    while let Ok(ev) = ui.try_recv() {
+        if let SpeakUiUpdate::Status {
+            text,
+            level,
+            error_detail,
+            ..
+        } = ev
+        {
+            status = Some((text, level, error_detail));
+        }
+    }
+    let (text, level, detail) = status.expect("partial translation failure status");
+    assert_eq!(text, TRANSLATION_FAILED_FALLBACK);
+    assert_eq!(level, 3);
+    assert!(detail.contains("model_not_found"));
 }

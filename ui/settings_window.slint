@@ -135,6 +135,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> mgr-editor-endpoint-override: "";
     in-out property <bool> mgr-editor-disable-thinking: true;
     in-out property <bool> mgr-editor-show-advanced: false;
+    in-out property <string> mgr-editor-error: "";
 
     // Audio & local VAD configuration fields
     in property <[string]> mic-devices <=> audio-page.mic-devices;
@@ -181,12 +182,12 @@ export component SettingsWindow inherits Window {
     in-out property <bool> desktop-auto-open-huds <=> desktop-page.desktop-auto-open-huds;
     in-out property <int> desktop-edit-translate-mode: 0; // 0=停手自动重译(实时预览), 1=仅在发送时翻译
 
-    callback save-models-clicked;
     callback open-bailian-console;
     callback open-model-manager(int);
     callback apply-quickstart-bailian-key;
     callback select-speak-asr(string);
     callback select-speak-translate(string);
+    callback select-translate-mode(int);
     callback select-translate-live(string);
     callback select-translate-cascade-asr(string);
     callback select-translate-cascade-mt(string);
@@ -205,6 +206,7 @@ export component SettingsWindow inherits Window {
     callback mgr-editor-protocol-changed(string);
     callback mgr-save-model-clicked;
     callback mgr-cancel-model-edit;
+    callback mgr-close-requested;
     callback open-config-dir-clicked;
     callback reset-usage-clicked <=> models-page.reset-usage-clicked;
     callback usage-details-scope-changed(int);
@@ -563,6 +565,7 @@ export component SettingsWindow inherits Window {
                         apply-quickstart-bailian-key => { root.apply-quickstart-bailian-key(); }
                         select-speak-asr(id) => { root.select-speak-asr(id); }
                         select-speak-translate(id) => { root.select-speak-translate(id); }
+                        select-translate-mode(mode) => { root.select-translate-mode(mode); }
                         select-translate-live(id) => { root.select-translate-live(id); }
                         select-translate-cascade-asr(id) => { root.select-translate-cascade-asr(id); }
                         select-translate-cascade-mt(id) => { root.select-translate-cascade-mt(id); }
@@ -625,8 +628,11 @@ export component SettingsWindow inherits Window {
 
                 Text {
                     horizontal-stretch: 1;
-                    text: root.status-banner;
-                    color: root.status-banner-level == 1 ? Theme.status-ok
+                    text: root.status-banner != ""
+                        ? root.status-banner
+                        : (root.active-tab == 0 ? "更改模型或模式后将自动保存并热生效" : "");
+                    color: root.status-banner == "" ? Theme.text-muted
+                        : root.status-banner-level == 1 ? Theme.status-ok
                         : root.status-banner-level == 3 ? Theme.status-err
                         : Theme.text-secondary;
                     font-size: 13px;
@@ -652,16 +658,6 @@ export component SettingsWindow inherits Window {
                     hover-color: Theme.accent-primary-hover;
                     label-color: #09101a;
                     clicked => { root.save-audio-clicked(); }
-                }
-
-                if root.active-tab == 0 : ActionButton {
-                    width: 136px;
-                    height: 36px;
-                    label: "保存并热生效";
-                    base-color: Theme.accent-primary;
-                    hover-color: Theme.accent-primary-hover;
-                    label-color: #09101a;
-                    clicked => { root.save-models-clicked(); }
                 }
             }
         }
@@ -736,6 +732,7 @@ export component SettingsWindow inherits Window {
         editor-endpoint-override <=> root.mgr-editor-endpoint-override;
         editor-disable-thinking <=> root.mgr-editor-disable-thinking;
         editor-show-advanced <=> root.mgr-editor-show-advanced;
+        editor-error <=> root.mgr-editor-error;
 
         select-provider(id) => { root.mgr-select-provider(id); }
         add-provider-preset(preset) => { root.mgr-add-provider-preset(preset); }
@@ -754,11 +751,7 @@ export component SettingsWindow inherits Window {
         editor-protocol-changed(pid) => { root.mgr-editor-protocol-changed(pid); }
         save-model-clicked => { root.mgr-save-model-clicked(); }
         cancel-model-edit => { root.mgr-cancel-model-edit(); }
-        close-requested => {
-            root.mgr-show-add-provider-menu = false;
-            root.mgr-editor-open = false;
-            root.show-model-manager-dialog = false;
-        }
+        close-requested => { root.mgr-close-requested(); }
     }
 
     if root.show-apikey-tutorial : ApiKeyTutorialDialog {

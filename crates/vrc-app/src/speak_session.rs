@@ -31,8 +31,9 @@ use vrc_core::{
 #[cfg(test)]
 use vrc_speech::DashScopeParaformerProvider;
 use vrc_speech::{
-    build_stt_provider, build_text_translator, pcm16_to_le_bytes, AudioUsageTracker,
-    DashScopeTextTranslator, SpeechToTextProvider, SttAudioInput, SttProviderEvent, SttTokenUsage,
+    build_stt_provider, build_text_translator, format_hud_error_detail, pcm16_to_le_bytes,
+    AudioUsageTracker, DashScopeTextTranslator, SpeechToTextProvider, SttAudioInput,
+    SttProviderEvent, SttTokenUsage,
 };
 
 /// Aggregate 4 x 16ms frames (64ms = 2048 bytes @ 16kHz PCM16) per WebSocket binary frame.
@@ -40,6 +41,7 @@ const PCM_AGGREGATE_BYTES: usize = 2048;
 /// Maximum transient reconnect attempts before resting until next speech onset.
 const MAX_RECONNECT_ATTEMPTS: u32 = 4;
 const TRANSLATION_FAILED: &str = "翻译失败，已保留草稿";
+const TRANSLATION_FAILED_FALLBACK: &str = "翻译失败";
 
 /// Commands sent from the UI/main loop thread to the background `SpeakSessionManager`.
 #[derive(Debug, Clone)]
@@ -83,6 +85,8 @@ pub enum SpeakUiUpdate {
         /// 0 = gray (idle / VAD inactive), 1 = green (recognizing), 3 = red (connecting / error)
         level: i32,
         vad_active: bool,
+        /// Detailed error explanation shown in the unified HUD footer (empty when healthy).
+        error_detail: String,
     },
     WaveformLevel(f32),
     Transcript {
@@ -139,6 +143,7 @@ struct SpeakTranslateOutcome {
     group: Vec<ChatboxUtterance>,
     usage: Vec<(String, SttTokenUsage)>,
     confirmed: bool,
+    last_error: Option<String>,
 }
 
 /// Background event-driven coordinator owning the microphone handle, Bailian STT sessions,
@@ -152,6 +157,7 @@ pub struct SpeakSessionManager {
     send_translation_only: bool,
     translator: Option<DashScopeTextTranslator>,
     translation_failed: bool,
+    translation_error_detail: Option<String>,
     provider: Arc<dyn SpeechToTextProvider>,
     asr_billing_model: Option<String>,
     translate_model_fingerprint: String,
@@ -169,6 +175,7 @@ pub struct SpeakSessionManager {
     listening: bool,
     mic: Option<MicCaptureHandle>,
     mic_failed: bool,
+    mic_error_detail: Option<String>,
     audio_rx: Option<mpsc::Receiver<(usize, AudioEvent)>>,
     audio_generation: usize,
     active_stt: Option<ActiveSttSession>,
@@ -228,6 +235,7 @@ impl SpeakSessionManager {
             send_translation_only,
             translator,
             translation_failed: false,
+            translation_error_detail: None,
             provider,
             asr_billing_model: None,
             translate_model_fingerprint,
@@ -244,6 +252,7 @@ impl SpeakSessionManager {
             listening: false,
             mic: None,
             mic_failed: false,
+            mic_error_detail: None,
             audio_rx: None,
             audio_generation: 0,
             active_stt: None,
@@ -368,15 +377,13 @@ impl SpeakSessionManager {
                                     self.emit_status("待命", 0, false);
                                 }
                             }
-                            if !enabled && self.translation_failed {
-                                self.translation_failed = false;
-                                if self.listening
-                                    && self.mic.is_some()
-                                    && !self.fatal_error_latched
-                                    && !self.speech_open
-                                {
-                                    self.emit_status("待命", 0, false);
-                                }
+                            if self.translation_failed
+                                && self.listening
+                                && self.mic.is_some()
+                                && !self.fatal_error_latched
+                                && !self.speech_open
+                            {
+                                self.emit_status("待命", 0, false);
                             }
                             info!(
                                 send_translation_only = enabled,
@@ -465,28 +472,61 @@ impl SpeakSessionManager {
     }
 
     fn emit_status(&self, text: impl Into<String>, level: i32, vad_active: bool) {
-        let (text, level, vad_active) = if self.listening && self.mic_failed {
-            ("麦克风异常".to_string(), 3, false)
+        self.emit_status_with_detail(text, level, vad_active, "");
+    }
+
+    fn emit_status_with_detail(
+        &self,
+        text: impl Into<String>,
+        level: i32,
+        vad_active: bool,
+        error_detail: impl Into<String>,
+    ) {
+        let (text, level, vad_active, error_detail) = if self.listening && self.mic_failed {
+            (
+                "麦克风异常".to_string(),
+                3,
+                false,
+                self.mic_error_detail
+                    .clone()
+                    .unwrap_or_else(|| "麦克风捕获异常，请检查设备连接".to_string()),
+            )
         } else if level == 0 && self.translation_failed {
-            (TRANSLATION_FAILED.to_string(), 3, vad_active)
+            (
+                self.translation_failed_status_text().to_string(),
+                3,
+                vad_active,
+                self.translation_error_detail
+                    .clone()
+                    .unwrap_or_else(|| "文本翻译失败，请检查模型配置或网络状态".to_string()),
+            )
         } else if level == 0
             && self.listening
             && (self.outbox.translating() || !self.translate_cancels.is_empty())
         {
-            ("翻译中".to_string(), 1, false)
+            ("翻译中".to_string(), 1, false, String::new())
         } else {
-            (text.into(), level, vad_active)
+            (text.into(), level, vad_active, error_detail.into())
         };
         let _ = self.ui_tx.send(SpeakUiUpdate::Status {
             generation: self.generation,
             text,
             level,
             vad_active,
+            error_detail,
         });
     }
 
     fn is_translation_only_active(&self) -> bool {
         self.send_translation_only && self.translate_targets.any()
+    }
+
+    pub(super) fn translation_failed_status_text(&self) -> &'static str {
+        if self.is_translation_only_active() {
+            TRANSLATION_FAILED
+        } else {
+            TRANSLATION_FAILED_FALLBACK
+        }
     }
 
     fn emit_usage(&mut self, snap: UsageSnapshot, force: bool) {
@@ -587,6 +627,7 @@ impl SpeakSessionManager {
 
         if clear_transcript {
             self.translation_failed = false;
+            self.translation_error_detail = None;
             self.limit_reached = false;
             self.transcript.clear();
             self.preview_utterances.clear();
@@ -606,6 +647,7 @@ impl SpeakSessionManager {
         self.listening = true;
         self.outbox.clear();
         self.translation_failed = false;
+        self.translation_error_detail = None;
         // Clear any stale preview transcript left over from the previous time Speak HUD was open.
         self.generation = self.generation.saturating_add(1);
         let _ = self
@@ -634,6 +676,7 @@ impl SpeakSessionManager {
             Ok(handle) => {
                 self.audio_generation = 0;
                 self.mic_failed = false;
+                self.mic_error_detail = None;
                 let name = handle.device_name().to_string();
                 let _ = self.ui_tx.send(SpeakUiUpdate::MicName(name));
                 self.mic = Some(handle);
@@ -642,6 +685,9 @@ impl SpeakSessionManager {
             }
             Err(err) => {
                 self.mic_failed = true;
+                self.mic_error_detail = Some(format_hud_error_detail(&format!(
+                    "麦克风打开失败：{err}"
+                )));
                 warn!(%err, "Failed to open microphone capture");
                 let _ = self.ui_tx.send(SpeakUiUpdate::MicName(String::new()));
                 self.emit_status("麦克风异常", 3, false);
@@ -653,6 +699,9 @@ impl SpeakSessionManager {
         self.outbox.clear();
         let _ = self.ui_tx.send(SpeakUiUpdate::ClearManualRetries);
         self.translation_failed = false;
+        self.translation_error_detail = None;
+        self.mic_failed = false;
+        self.mic_error_detail = None;
         self.listening = false;
         self.limit_reached = false;
         self.advance_generation_and_hard_cancel(false);
@@ -713,6 +762,7 @@ impl SpeakSessionManager {
 
     fn finish_provider_reload(&mut self, translate_model_changed: bool) {
         self.translation_failed = false;
+        self.translation_error_detail = None;
         self.advance_generation_and_hard_cancel(false);
         if translate_model_changed {
             // Invalidate cached translations from the old model so subsequent previews/sends
@@ -773,6 +823,8 @@ impl SpeakSessionManager {
         self.audio_rx = None;
         self.mic = None;
         self.mic_failed = true;
+        self.mic_error_detail =
+            Some("麦克风音频流已断开，请检查设备连接或在设置中重新选择麦克风".to_string());
         // A full event queue can lose both DeviceError and the final SpeechEnd.
         if self.speech_open {
             self.handle_audio_event(AudioEvent::SpeechEnd);
@@ -799,10 +851,14 @@ impl SpeakSessionManager {
             AudioEvent::DeviceError(msg) => {
                 warn!(error = %msg, "Microphone device reported stream error");
                 self.mic_failed = true;
+                self.mic_error_detail = Some(format_hud_error_detail(&format!(
+                    "麦克风设备异常：{msg}"
+                )));
                 self.emit_status("麦克风异常", 3, false);
             }
             AudioEvent::SpeechStart => {
                 self.mic_failed = false;
+                self.mic_error_detail = None;
                 if self.limit_reached || self.speech_open {
                     return;
                 }
@@ -951,7 +1007,7 @@ impl SpeakSessionManager {
         }
     }
 
-    fn schedule_reconnect(&mut self, exhausted_status: &str) {
+    fn schedule_reconnect(&mut self, exhausted_status: &str, error_detail: String) {
         if self.listening
             && self.speech_open
             && !self.fatal_error_latched
@@ -960,10 +1016,16 @@ impl SpeakSessionManager {
         {
             let backoff = Duration::from_secs(1 << self.reconnect_attempts);
             self.reconnect_attempts += 1;
+            let attempt = self.reconnect_attempts;
             self.reconnect_deadline = Some(Instant::now() + backoff);
-            self.emit_status("重连中", 3, true);
+            let reconnect_detail = if error_detail.is_empty() {
+                format!("连接中断，正在尝试第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次重连…")
+            } else {
+                format!("正在重连（第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次）：{error_detail}")
+            };
+            self.emit_status_with_detail("重连中", 3, true, reconnect_detail);
         } else {
-            self.emit_status(exhausted_status, 3, false);
+            self.emit_status_with_detail(exhausted_status, 3, false, error_detail);
         }
     }
 
@@ -1104,7 +1166,10 @@ impl SpeakSessionManager {
                     // Normal SpeechEnd already moved this stream to finishing_cancels.
                     // A server-initiated finish during bypass gets no new VAD onset.
                     if self.speech_open && !self.fatal_error_latched {
-                        self.schedule_reconnect("识别提前结束");
+                        self.schedule_reconnect(
+                            "识别提前结束",
+                            "语音识别连接被服务端提前关闭".to_string(),
+                        );
                     }
                 }
                 if self.listening
@@ -1134,11 +1199,16 @@ impl SpeakSessionManager {
                         self.speech_open = false;
                         self.set_typing(false);
                     }
-                    self.emit_status(err.hud_status_text(), 3, false);
+                    self.emit_status_with_detail(
+                        err.hud_status_text(),
+                        3,
+                        false,
+                        err.hud_error_detail(),
+                    );
                 } else if is_active {
                     warn!(%err, session_id = ev_session_id, attempt = self.reconnect_attempts + 1, "Transient STT error");
                     self.cleanup_failed_session_partial(ev_session_id, true);
-                    self.schedule_reconnect(err.hud_status_text());
+                    self.schedule_reconnect(err.hud_status_text(), err.hud_error_detail());
                 } else {
                     // Transient error on an already-finishing session: flush any partial text so it
                     // isn't stranded, without disturbing a newly opened active session.

@@ -79,6 +79,9 @@ impl SpeakSessionManager {
         if self.manual_translate_deadline.is_some() {
             return "停手后将自动重译...".to_string();
         }
+        if self.translation_failed {
+            return self.translation_failed_status_text().to_string();
+        }
         String::new()
     }
 
@@ -175,6 +178,7 @@ impl SpeakSessionManager {
             self.manual_translation_dirty = false;
             if self.translation_failed {
                 self.translation_failed = false;
+                self.translation_error_detail = None;
                 if self.listening
                     && self.mic.is_some()
                     && !self.fatal_error_latched
@@ -252,7 +256,10 @@ impl SpeakSessionManager {
             return;
         }
         if self.translator.is_none() {
-            self.emit_manual_translation_preview("未配置可用翻译模型或 API Key".to_string());
+            self.record_translation_error(
+                Some("未配置可用翻译模型或 API Key，请前往「设置 -> 模型设置」检查".to_string()),
+                true,
+            );
             return;
         }
         self.cancel_in_flight_preview_translations();
@@ -306,17 +313,33 @@ impl SpeakSessionManager {
         });
     }
 
-    fn translation_error(&mut self) {
-        self.translation_failed = true;
-        if self.is_desktop_manual_edit_active() {
-            self.emit_manual_translation_preview(TRANSLATION_FAILED.to_string());
-        } else {
-            self.emit_transcript();
-        }
-        self.emit_status(TRANSLATION_FAILED, 3, false);
+    fn translation_error(&mut self, detail: Option<String>) {
+        self.record_translation_error(detail, true);
     }
 
-    fn restore_failed_group(&mut self, job_id: u64, group: Vec<ChatboxUtterance>) {
+    fn record_translation_error(&mut self, detail: Option<String>, update_preview: bool) {
+        self.translation_failed = true;
+        let status_text = self.translation_failed_status_text();
+        let detail = detail
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "文本翻译失败，请检查模型配置或网络状态".to_string());
+        self.translation_error_detail = Some(detail.clone());
+        if update_preview {
+            if self.is_desktop_manual_edit_active() {
+                self.emit_manual_translation_preview(status_text.to_string());
+            } else {
+                self.emit_transcript();
+            }
+        }
+        self.emit_status_with_detail(status_text, 3, self.speech_open, detail);
+    }
+
+    fn restore_failed_group(
+        &mut self,
+        job_id: u64,
+        group: Vec<ChatboxUtterance>,
+        error_detail: Option<String>,
+    ) {
         if self.is_desktop_manual_edit_active() {
             // The editor has optimistically cleared the confirmed snapshot. Never replace
             // a newer draft with this older one; the controller waits for an empty editor.
@@ -339,7 +362,7 @@ impl SpeakSessionManager {
                     }),
             );
         }
-        self.translation_error();
+        self.translation_error(error_detail);
     }
 
     pub(super) fn finish_send(
@@ -348,10 +371,15 @@ impl SpeakSessionManager {
         orig: &str,
         translations: &[(&'static str, String)],
     ) -> bool {
-        self.finish_group(job, vec![ChatboxUtterance::new(orig, translations)])
+        self.finish_group(job, vec![ChatboxUtterance::new(orig, translations)], None)
     }
 
-    fn finish_group(&mut self, job: Option<u64>, group: Vec<ChatboxUtterance>) -> bool {
+    fn finish_group(
+        &mut self,
+        job: Option<u64>,
+        group: Vec<ChatboxUtterance>,
+        error_detail: Option<String>,
+    ) -> bool {
         let mut text = aggregate_draft(&group);
         // A later settings change must never relax privacy for an in-flight confirmation.
         if self.is_translation_only_active()
@@ -361,7 +389,7 @@ impl SpeakSessionManager {
             if text.translations.is_empty() {
                 self.outbox.finish(job, None);
                 let id = job.unwrap_or_else(|| self.alloc_translate_job_id());
-                self.restore_failed_group(id, group);
+                self.restore_failed_group(id, group, error_detail);
                 return false;
             }
             text.orig.clear();
@@ -435,7 +463,9 @@ impl SpeakSessionManager {
         let translate = targets.any()
             && group.iter().any(|u| !u.missing_codes(targets).is_empty());
         if translate && only && self.translator.is_none() && !self.is_desktop_manual_edit_active() {
-            self.translation_error();
+            self.translation_error(Some(
+                "未配置可用翻译模型或 API Key，请前往「设置 -> 模型设置」检查".to_string(),
+            ));
             return;
         }
         self.advance_generation_and_hard_cancel(true);
@@ -451,7 +481,7 @@ impl SpeakSessionManager {
                 true,
             );
         } else {
-            self.finish_group(None, group);
+            self.finish_group(None, group, None);
             self.emit_status("待命", 0, false);
         }
     }
@@ -463,6 +493,7 @@ impl SpeakSessionManager {
         self.update_translation_policy();
         if !targets.any() && self.translation_failed {
             self.translation_failed = false;
+            self.translation_error_detail = None;
             if self.listening
                 && self.mic.is_some()
                 && !self.fatal_error_latched
@@ -568,15 +599,17 @@ impl SpeakSessionManager {
     ) {
         let Some(translator) = self.translator.clone().filter(|_| !lang_codes.is_empty()) else {
             warn!("Speak translation unavailable");
+            let missing_detail =
+                Some("未配置可用翻译模型或 API Key，请前往「设置 -> 模型设置」检查".to_string());
             if confirmed {
                 if self.is_translation_only_active() {
-                    self.restore_failed_group(job_id, group);
+                    self.restore_failed_group(job_id, group, missing_detail);
                 } else {
-                    self.finish_group(None, group);
-                    self.emit_status("待命", 0, false);
+                    self.finish_group(None, group, None);
+                    self.record_translation_error(missing_detail, false);
                 }
-            } else if self.is_translation_only_active() {
-                self.translation_error();
+            } else {
+                self.translation_error(missing_detail);
             }
             return;
         };
@@ -599,6 +632,7 @@ impl SpeakSessionManager {
 
         tokio::spawn(async move {
             let mut usage_list: Vec<(String, SttTokenUsage)> = Vec::new();
+            let mut last_error: Option<String> = None;
             // Preserve cached translations and sentence order. Translate only target
             // languages missing on each sentence so newly enabled languages are filled
             // without wasting tokens re-translating already cached ones.
@@ -644,9 +678,13 @@ impl SpeakSessionManager {
                         Ok((_, Err(vrc_speech::SpeechError::Cancelled))) => {}
                         Ok((code, Err(err))) => {
                             warn!(job_id, code, %err, "Speak translation failed for target language");
+                            last_error = Some(err.hud_error_detail());
                         }
                         Err(err) => {
                             warn!(job_id, %err, "Speak translation task panicked/cancelled");
+                            last_error = Some(format_hud_error_detail(&format!(
+                                "翻译任务异常：{err}"
+                            )));
                         }
                     }
                 }
@@ -661,6 +699,7 @@ impl SpeakSessionManager {
                 group,
                 usage: usage_list,
                 confirmed,
+                last_error,
             });
         });
     }
@@ -692,7 +731,14 @@ impl SpeakSessionManager {
         }
 
         if outcome.confirmed {
-            if !self.finish_group(Some(outcome.job_id), outcome.group) {
+            let last_error = outcome.last_error.clone();
+            if !self.finish_group(Some(outcome.job_id), outcome.group, outcome.last_error) {
+                return;
+            }
+            if let Some(err_detail) = last_error {
+                // Even when original text or partial translations were sent to Chatbox,
+                // surface the translation failure in the Speak HUD error banner.
+                self.record_translation_error(Some(err_detail), false);
                 return;
             }
             if self
@@ -701,6 +747,7 @@ impl SpeakSessionManager {
                 .all(|u| !u.ordered_translations(self.translate_targets).is_empty())
             {
                 self.translation_failed = false;
+                self.translation_error_detail = None;
             }
         } else if self.is_desktop_manual_edit_active() {
             self.manual_latest_translate_job_id = None;
@@ -709,11 +756,14 @@ impl SpeakSessionManager {
             self.manual_cached_orig = draft.orig;
             self.manual_cached_translations = draft.translations;
             self.manual_translation_dirty = self.manual_cached_translations.is_empty();
-            if self.manual_translation_dirty && self.is_translation_only_active() {
-                self.translation_error();
+            if outcome.last_error.is_some()
+                || (self.manual_translation_dirty && self.is_translation_only_active())
+            {
+                self.translation_error(outcome.last_error);
                 return;
             }
             self.translation_failed = false;
+            self.translation_error_detail = None;
             self.emit_manual_translation_preview(String::new());
         } else if let Some(u) = {
             let target_id = self
@@ -731,11 +781,12 @@ impl SpeakSessionManager {
                     u.translations.push((code, text));
                 }
             }
-            if self.send_translation_only
-                && self.translate_targets.any()
-                && u.ordered_translations(self.translate_targets).is_empty()
+            if outcome.last_error.is_some()
+                || (self.send_translation_only
+                    && self.translate_targets.any()
+                    && u.ordered_translations(self.translate_targets).is_empty())
             {
-                self.translation_error();
+                self.translation_error(outcome.last_error);
                 return;
             }
             if self
@@ -744,6 +795,7 @@ impl SpeakSessionManager {
                 .all(|u| !u.ordered_translations(self.translate_targets).is_empty())
             {
                 self.translation_failed = false;
+                self.translation_error_detail = None;
             }
             self.emit_transcript();
         }

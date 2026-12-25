@@ -332,8 +332,75 @@ mod tests {
         let t_narrow = translate
             .surface
             .render_if_needed()
-            .expect("narrow translate resize should trigger redraw");
+            .expect("narrow translate resize should trigger redraw")
+            .to_vec();
         assert_eq!(t_narrow.len(), 520 * 460 * 4);
+
+        // Switching the rotating footer hint index must trigger a redraw with visible pixel changes.
+        translate.ui.set_footer_hint_index(1);
+        let t_hint2 = translate
+            .surface
+            .render_if_needed()
+            .expect("switching footer_hint_index should trigger redraw")
+            .to_vec();
+        let hint_diff = t_narrow
+            .chunks_exact(4)
+            .zip(t_hint2.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            hint_diff > 100,
+            "expected rotating footer hint text to change visibly (diff_pixels={hint_diff})"
+        );
+
+        // Showing and clearing error_detail in TranslateHud must switch the unified footer visibly.
+        translate
+            .ui
+            .set_error_detail("鉴权失败（401）：Invalid API key".into());
+        let t_err = translate
+            .surface
+            .render_if_needed()
+            .expect("setting TranslateHud error_detail should trigger redraw")
+            .to_vec();
+        let t_err_diff = t_hint2
+            .chunks_exact(4)
+            .zip(t_err.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            t_err_diff > 200,
+            "expected TranslateHud error_detail banner to render visibly (diff_pixels={t_err_diff})"
+        );
+        translate.ui.set_error_detail("".into());
+        assert!(
+            translate.surface.render_if_needed().is_some(),
+            "clearing TranslateHud error_detail should revert footer to hint"
+        );
+
+        // Showing and clearing error_detail in SpeakHud must switch the unified footer visibly.
+        let s_before_err = speak.surface.rgba_bytes().to_vec();
+        speak
+            .ui
+            .set_error_detail("权限/余额异常（Arrearage）：Account overdue".into());
+        let s_err = speak
+            .surface
+            .render_if_needed()
+            .expect("setting SpeakHud error_detail should trigger redraw")
+            .to_vec();
+        let s_err_diff = s_before_err
+            .chunks_exact(4)
+            .zip(s_err.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            s_err_diff > 200,
+            "expected SpeakHud error_detail banner to render visibly (diff_pixels={s_err_diff})"
+        );
+        speak.ui.set_error_detail("".into());
+        assert!(
+            speak.surface.render_if_needed().is_some(),
+            "clearing SpeakHud error_detail should revert footer to hint"
+        );
 
         // Resizing must immediately request a redraw and adapt both right & bottom borders.
         speak.surface.resize(520, 460);

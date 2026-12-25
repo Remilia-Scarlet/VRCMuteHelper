@@ -73,11 +73,21 @@ fn main() -> Result<()> {
     let preview_mode = args.iter().any(|a| a == "--preview" || a == "--desktop");
     let force_desktop_overlay = args.iter().any(|a| a == "--desktop-overlay");
 
-    if let Some(log_path) = logging::init_logging(debug_mode) {
-        info!(path = %log_path.display(), "Debug file logging enabled");
+    let config_path_result = AppConfig::resolve_path();
+    let log_dir = match &config_path_result {
+        Ok(path) => logging::log_dir_beside_config(path),
+        Err(_) => PathBuf::from("logs"),
+    };
+
+    let log_paths = logging::init_logging(&log_dir, debug_mode);
+    if let Some(app_log) = &log_paths.app_log {
+        info!(path = %app_log.display(), "File logging enabled");
+    }
+    if let Some(debug_log) = &log_paths.debug_log {
+        info!(path = %debug_log.display(), "Debug file logging enabled");
     }
 
-    let config_path = AppConfig::resolve_path()?;
+    let config_path = config_path_result?;
     let config = Rc::new(RefCell::new(AppConfig::load_or_create(&config_path)?));
     info!(path = %config_path.display(), "Loaded VRCMuteHelper config");
     info!(

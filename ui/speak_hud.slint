@@ -160,6 +160,8 @@ export component SpeakHud inherits Window {
 
     in property <string> status-text: "待命";
     in property <int> status-level: 0; // 0=idle(gray), 1=recognizing(green), 2=warn(amber), 3=connecting/err(red)
+    in property <string> error-detail: "";
+    in-out property <int> footer-hint-index: 0;
     in property <string> mic-name: "";
     in property <[float]> wave-bars: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     in property <bool> vad-active: false;
@@ -253,6 +255,15 @@ export component SpeakHud inherits Window {
         return draft-input.has-focus;
     }
 
+    // Periodically rotate footer tips when no error detail is active.
+    Timer {
+        interval: 8s;
+        running: root.error-detail == "";
+        triggered() => {
+            root.footer-hint-index = Math.mod(root.footer-hint-index + 1, 2);
+        }
+    }
+
     Rectangle {
         x: 0px;
         y: 0px;
@@ -274,7 +285,10 @@ export component SpeakHud inherits Window {
         }
 
         VerticalLayout {
-            padding: 16px;
+            padding-top: 14px;
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-bottom: 10px;
             spacing: 10px;
 
             // Header / Drag bar
@@ -783,6 +797,44 @@ export component SpeakHud inherits Window {
                     base-color: Theme.accent-danger;
                     hover-color: Theme.accent-danger-hover;
                     clicked => { root.close-clicked(); }
+                }
+            }
+
+            // Unified footer: rotating tips in normal state, detailed error banner when an error occurs.
+            if root.error-detail == "" : Text {
+                text: root.footer-hint-index == 0
+                    ? "提示：不使用时请关闭此窗口，以免误触发语音识别消耗 Token"
+                    : "提示：开启语言开关可自动附带译文，点右上角「锁定」可防误触";
+                color: Theme.text-muted;
+                font-size: 13px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if root.error-detail != "" : Rectangle {
+                border-radius: 7px;
+                background: #ef444422;
+                border-width: 1px;
+                border-color: #ef444466;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "错误：" + root.error-detail;
+                        color: #fecaca;
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
                 }
             }
 

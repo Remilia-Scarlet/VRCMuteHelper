@@ -44,9 +44,7 @@ pub struct OpenAiAudioHttpProvider {
 impl OpenAiAudioHttpProvider {
     /// Create a new OpenAI-compatible HTTP transcription provider.
     pub fn new(cfg: OpenAiAudioHttpConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
+        let client = crate::proxy::build_http_client_for_url(&cfg.endpoint_url, REQUEST_TIMEOUT)
             .map_err(|e| format!("HTTP client build failed: {e}"));
         Self { cfg, client }
     }

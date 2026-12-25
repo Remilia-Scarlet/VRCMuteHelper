@@ -18,10 +18,12 @@ export component TranslateHud inherits Window {
     in property <string> status-text: "监听中";
     in property <string> source-label: "";
     in property <int> status-level: 0; // 0=idle, 1=ok, 2=warn, 3=err
+    in property <string> error-detail: "";
     in property <bool> show-original: true;
     in property <bool> locked: false;
     in property <bool> resize-highlight: false;
     in property <[SubtitleItem]> items: [];
+    in-out property <int> footer-hint-index: 0;
     out property <length> lock-btn-x: lock-btn.absolute-position.x;
     out property <length> lock-btn-y: lock-btn.absolute-position.y;
     out property <length> lock-btn-width: lock-btn.width;
@@ -37,6 +39,16 @@ export component TranslateHud inherits Window {
     callback clear-clicked;
     callback settings-clicked;
     callback drag-surface-pressed;
+
+    // Periodically rotate footer tips between idle-close reminder and mode cost advice
+    // when no error detail is active.
+    Timer {
+        interval: 8s;
+        running: root.error-detail == "";
+        triggered() => {
+            root.footer-hint-index = Math.mod(root.footer-hint-index + 1, 2);
+        }
+    }
 
     Rectangle {
         width: 100%;
@@ -316,6 +328,44 @@ export component TranslateHud inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Unified footer: rotating tips in normal state, detailed error banner when an error occurs.
+            if root.error-detail == "" : Text {
+                text: root.footer-hint-index == 0
+                    ? "提示：不使用时请关闭此窗口，以免持续消耗 Token"
+                    : "提示：长时间泡聊天房请用先转文字后翻译模式，同传模式价格较高不适合长时间使用";
+                color: Theme.text-muted;
+                font-size: 13px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if root.error-detail != "" : Rectangle {
+                border-radius: 7px;
+                background: #ef444422;
+                border-width: 1px;
+                border-color: #ef444466;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "错误：" + root.error-detail;
+                        color: #fecaca;
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
                     }
                 }
             }

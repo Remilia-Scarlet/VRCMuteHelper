@@ -408,9 +408,7 @@ impl DashScopeTextTranslator {
         } else {
             target_language.trim().to_string()
         };
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
+        let client = crate::proxy::build_http_client_for_url(endpoint, REQUEST_TIMEOUT)
             .map_err(|e| SpeechError::InvalidConfig(format!("HTTP client build failed: {e}")))?;
 
         Ok(Self {
@@ -742,7 +740,7 @@ mod tests {
         );
         ds_official.api_key = "sk-ds".into();
         reg.providers.push(ds_official);
-        let resolved_ds = reg.resolve("deepseek-1::deepseek-chat").unwrap();
+        let resolved_ds = reg.resolve("deepseek-1::deepseek-flash").unwrap();
         assert_eq!(
             ThinkingDisableStyle::from_resolved(&resolved_ds),
             ThinkingDisableStyle::DeepSeekThinkingObject
@@ -772,6 +770,17 @@ mod tests {
             None,
         );
         openai_p.api_key = "sk-oa".into();
+        openai_p.models.push(vrc_core::ModelConfig {
+            id: "gpt-4o-mini".into(),
+            capability: vrc_core::ModelCapability::Translate,
+            model_name: "gpt-4o-mini".into(),
+            display_name: String::new(),
+            protocol: ModelProtocol::OpenAiChat,
+            endpoint_override: String::new(),
+            disable_thinking: false,
+            description: String::new(),
+            builtin: false,
+        });
         reg.providers.push(openai_p);
         let resolved_oa = reg.resolve("openai-1::gpt-4o-mini").unwrap();
         assert_eq!(
@@ -804,9 +813,19 @@ mod tests {
             None,
         );
         groq_p.api_key = "gsk-test".into();
-        groq_p.models[1].disable_thinking = true;
+        groq_p.models.push(vrc_core::ModelConfig {
+            id: "openai/gpt-oss-120b".into(),
+            capability: vrc_core::ModelCapability::Translate,
+            model_name: "openai/gpt-oss-120b".into(),
+            display_name: String::new(),
+            protocol: ModelProtocol::OpenAiChat,
+            endpoint_override: String::new(),
+            disable_thinking: true,
+            description: String::new(),
+            builtin: false,
+        });
         reg.providers.push(groq_p);
-        let resolved_groq = reg.resolve("groq-1::llama-3.3-70b-versatile").unwrap();
+        let resolved_groq = reg.resolve("groq-1::openai/gpt-oss-120b").unwrap();
         assert_eq!(
             ThinkingDisableStyle::from_resolved(&resolved_groq),
             ThinkingDisableStyle::None
@@ -851,6 +870,17 @@ mod tests {
         );
         p.api_key = "sk-custom".into();
         p.base_url = "https://relay.example.com/v1?group=fast".into();
+        p.models.push(vrc_core::ModelConfig {
+            id: "gpt-4o-mini".into(),
+            capability: vrc_core::ModelCapability::Translate,
+            model_name: "gpt-4o-mini".into(),
+            display_name: String::new(),
+            protocol: ModelProtocol::OpenAiChat,
+            endpoint_override: String::new(),
+            disable_thinking: false,
+            description: String::new(),
+            builtin: false,
+        });
         p.models.push(vrc_core::ModelConfig {
             id: "azure-mt".into(),
             capability: vrc_core::ModelCapability::Translate,

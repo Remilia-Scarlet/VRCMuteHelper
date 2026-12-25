@@ -197,7 +197,7 @@ pub enum ProviderPreset {
     OpenAiCompatible,
     /// DeepSeek official API (`https://api.deepseek.com/v1`).
     DeepSeek,
-    /// Groq official API (`https://api.groq.com/openai/v1`, fast Whisper + LLM).
+    /// Groq official API (`https://api.groq.com/openai/v1`, fast Whisper ASR).
     Groq,
     /// Deepgram official live streaming ASR (`wss://api.deepgram.com/v1/listen`, Nova-3).
     Deepgram,
@@ -372,6 +372,11 @@ impl ProviderConfig {
     }
 
     /// Create a new third-party provider seeded with sensible defaults for `preset`.
+    ///
+    /// Official fixed-catalog providers (`Bailian`, `DeepSeek`, `Groq`, `Deepgram`) are seeded
+    /// with their known official models. Generic third-party relays (`OpenAiCompatible` and
+    /// `Custom`) start with an empty model list so users must fetch or manually add models that
+    /// their endpoint actually supports.
     pub fn new_from_preset(id: String, preset: ProviderPreset, name: Option<String>) -> Self {
         let display = name
             .map(|s| s.trim().to_string())
@@ -387,34 +392,10 @@ impl ProviderConfig {
 
         let models = match preset {
             ProviderPreset::Bailian => default_bailian_models(),
-            ProviderPreset::OpenAiCompatible => vec![
-                ModelConfig {
-                    id: "whisper-1".to_string(),
-                    capability: ModelCapability::Asr,
-                    model_name: "whisper-1".to_string(),
-                    display_name: String::new(),
-                    protocol: ModelProtocol::OpenAiAudioHttp,
-                    endpoint_override: String::new(),
-                    disable_thinking: false,
-                    description: "OpenAI 标准语音识别（分句转写）".to_string(),
-                    builtin: false,
-                },
-                ModelConfig {
-                    id: "gpt-4o-mini".to_string(),
-                    capability: ModelCapability::Translate,
-                    model_name: "gpt-4o-mini".to_string(),
-                    display_name: String::new(),
-                    protocol: ModelProtocol::OpenAiChat,
-                    endpoint_override: String::new(),
-                    disable_thinking: false,
-                    description: "OpenAI 兼容高速翻译模型".to_string(),
-                    builtin: false,
-                },
-            ],
             ProviderPreset::DeepSeek => vec![ModelConfig {
-                id: "deepseek-chat".to_string(),
+                id: "deepseek-flash".to_string(),
                 capability: ModelCapability::Translate,
-                model_name: "deepseek-chat".to_string(),
+                model_name: "deepseek-flash".to_string(),
                 display_name: String::new(),
                 protocol: ModelProtocol::OpenAiChat,
                 endpoint_override: String::new(),
@@ -422,30 +403,17 @@ impl ProviderConfig {
                 description: "DeepSeek 官方对话/翻译模型".to_string(),
                 builtin: false,
             }],
-            ProviderPreset::Groq => vec![
-                ModelConfig {
-                    id: "whisper-large-v3-turbo".to_string(),
-                    capability: ModelCapability::Asr,
-                    model_name: "whisper-large-v3-turbo".to_string(),
-                    display_name: String::new(),
-                    protocol: ModelProtocol::OpenAiAudioHttp,
-                    endpoint_override: String::new(),
-                    disable_thinking: false,
-                    description: "Groq 极速 Whisper 多语种识别".to_string(),
-                    builtin: false,
-                },
-                ModelConfig {
-                    id: "llama-3.3-70b-versatile".to_string(),
-                    capability: ModelCapability::Translate,
-                    model_name: "llama-3.3-70b-versatile".to_string(),
-                    display_name: String::new(),
-                    protocol: ModelProtocol::OpenAiChat,
-                    endpoint_override: String::new(),
-                    disable_thinking: false,
-                    description: "Groq 高速翻译大模型".to_string(),
-                    builtin: false,
-                },
-            ],
+            ProviderPreset::Groq => vec![ModelConfig {
+                id: "whisper-large-v3-turbo".to_string(),
+                capability: ModelCapability::Asr,
+                model_name: "whisper-large-v3-turbo".to_string(),
+                display_name: String::new(),
+                protocol: ModelProtocol::OpenAiAudioHttp,
+                endpoint_override: String::new(),
+                disable_thinking: false,
+                description: "Groq 极速 Whisper 多语种识别".to_string(),
+                builtin: false,
+            }],
             ProviderPreset::Deepgram => vec![
                 ModelConfig {
                     id: "nova-3".to_string(),
@@ -470,7 +438,9 @@ impl ProviderConfig {
                     builtin: false,
                 },
             ],
-            ProviderPreset::Custom => Vec::new(),
+            // Generic relays and custom gateways have no guaranteed model catalog;
+            // keep them empty so users add or fetch only models their endpoint supports.
+            ProviderPreset::OpenAiCompatible | ProviderPreset::Custom => Vec::new(),
         };
 
         Self {
@@ -1563,10 +1533,10 @@ mod tests {
         ds.api_key = "sk-ds-123".into();
         reg.providers.push(ds);
         let resolved = reg
-            .resolve("deepseek-1::deepseek-chat")
+            .resolve("deepseek-1::deepseek-flash")
             .expect("resolve deepseek");
         assert!(resolved.is_ready);
-        assert_eq!(resolved.billing_key(), "[DeepSeek官方] deepseek-chat");
+        assert_eq!(resolved.billing_key(), "[DeepSeek官方] deepseek-flash");
     }
 
     #[test]
@@ -1622,6 +1592,17 @@ mod tests {
             Some("中转站".into()),
         );
         relay.api_key = "sk-relay".into();
+        relay.models.push(ModelConfig {
+            id: "whisper-1".into(),
+            capability: ModelCapability::Asr,
+            model_name: "whisper-1".into(),
+            display_name: String::new(),
+            protocol: ModelProtocol::OpenAiAudioHttp,
+            endpoint_override: String::new(),
+            disable_thinking: false,
+            description: String::new(),
+            builtin: false,
+        });
         reg.providers.push(relay);
 
         let selected = reg.active_speak_asr().expect("explicitly selected bailian");
@@ -1637,5 +1618,36 @@ mod tests {
         reg.speak_asr_ref = Some("relay-1::whisper-1".into());
         reg.translate_cascade_asr_ref = None;
         assert!(reg.active_translate_cascade_asr().is_none());
+    }
+
+    #[test]
+    fn generic_third_party_presets_start_with_zero_default_models() {
+        let relay = ProviderConfig::new_from_preset(
+            "relay-1".into(),
+            ProviderPreset::OpenAiCompatible,
+            None,
+        );
+        assert!(relay.models.is_empty());
+
+        let custom = ProviderConfig::new_from_preset(
+            "custom-1".into(),
+            ProviderPreset::Custom,
+            None,
+        );
+        assert!(custom.models.is_empty());
+
+        // Official fixed-catalog presets still seed their official models.
+        let deepseek = ProviderConfig::new_from_preset(
+            "deepseek-1".into(),
+            ProviderPreset::DeepSeek,
+            None,
+        );
+        assert!(!deepseek.models.is_empty());
+
+        // Groq preset only seeds Whisper ASR by default.
+        let groq = ProviderConfig::new_from_preset("groq-1".into(), ProviderPreset::Groq, None);
+        assert_eq!(groq.models.len(), 1);
+        assert_eq!(groq.models[0].id, "whisper-large-v3-turbo");
+        assert_eq!(groq.models[0].capability, ModelCapability::Asr);
     }
 }

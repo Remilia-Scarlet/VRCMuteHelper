@@ -87,6 +87,7 @@ impl TranslateController {
             .set_items(ModelRc::from(Rc::clone(&self.items_model)));
         translate_hud.ui.set_status_text("待命".into());
         translate_hud.ui.set_status_level(0);
+        translate_hud.ui.set_error_detail("".into());
     }
 
     pub fn set_listening(&mut self, enabled: bool) {
@@ -120,12 +121,14 @@ impl TranslateController {
                     generation,
                     text,
                     level,
+                    error_detail,
                 } => {
                     if generation < self.ui_generation {
                         continue;
                     }
                     translate_hud.ui.set_status_text(text.into());
                     translate_hud.ui.set_status_level(level);
+                    translate_hud.ui.set_error_detail(error_detail.into());
                     changed = true;
                 }
                 TranslateUiUpdate::Subtitles { generation, items } => {

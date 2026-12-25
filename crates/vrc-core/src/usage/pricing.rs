@@ -188,11 +188,11 @@ fn format_rate_num(v: f64) -> String {
 }
 
 /// Format a model's input/output unit price per 1M tokens in CNY (e.g. `¥0.7 / ¥1.95`),
-/// or `"第三方"` for non-Bailian models without built-in pricing.
+/// or `"未计价"` for non-Bailian models without built-in pricing.
 pub fn format_model_price_rate(model: &str) -> String {
     let trimmed = model.trim();
     if is_third_party_model_key(trimmed) {
-        return "第三方".to_string();
+        return "未计价".to_string();
     }
     let lower = trimmed.to_lowercase();
     if lower.contains("livetranslate") {
@@ -205,16 +205,16 @@ pub fn format_model_price_rate(model: &str) -> String {
             format_rate_num(out_per_m)
         )
     } else {
-        "第三方".to_string()
+        "未计价".to_string()
     }
 }
 
 /// Optional hover tooltip explaining time-of-use pricing (e.g. DeepSeek off-peak half-price)
-/// or third-party billing note.
+/// or external-provider billing note.
 pub fn model_price_tooltip(model: &str) -> &'static str {
     let trimmed = model.trim();
     if is_third_party_model_key(trimmed) {
-        return "第三方 / 中转站模型不套用阿里百炼官方单价，此处仅统计 Token 用量，实际费用请以对应服务商账单为准。";
+        return "其他服务商 / 中转站模型不套用阿里百炼官方单价，此处仅统计 Token 用量，实际费用请以对应服务商账单为准。";
     }
     let lower = trimmed.to_lowercase();
     if lower.contains("deepseek") {
@@ -270,8 +270,8 @@ mod tests {
             detailed_token_cost_cny(420, 0, 200, 0, "[中转站] qwen3.8-livetranslate-flash-realtime"),
             0.0
         );
-        assert_eq!(format_model_price_rate("[中转站] gpt-4o-mini"), "第三方");
-        assert!(model_price_tooltip("[中转站] gpt-4o-mini").contains("第三方"));
+        assert_eq!(format_model_price_rate("[中转站] gpt-4o-mini"), "未计价");
+        assert!(model_price_tooltip("[中转站] gpt-4o-mini").contains("其他服务商"));
         assert_eq!(format_tokens_compact(420), "420 tok");
         assert_eq!(format_tokens_compact(12_540), "12.5K tok");
         assert_eq!(format_tokens_compact(1_240_000), "1.24M tok");

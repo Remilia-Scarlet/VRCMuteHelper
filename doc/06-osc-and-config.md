@@ -22,7 +22,7 @@
 
 ## 2. 持久化配置文件（`config.json` 与 `usage.json`）
 
-- **`config.json`**：默认存储于 `%AppData%\VRCMuteHelper\config.json`（若程序同级目录存在 `config.json` 则优先启用便携模式），写入采用 `.json.tmp` 临时文件 + 原子重命名防止损坏。所有服务商（阿里百炼及第三方服务商）的 API Key 统一由桌面设置窗「模型设置」管理并持久化在 `config.json` 中，不读取外部环境变量；切勿将真实密钥提交至 Git 仓库。
+- **`config.json`**：默认存储于 `%AppData%\VRCMuteHelper\config.json`（若程序同级目录存在 `config.json` 则优先启用便携模式），写入采用 `.json.tmp` 临时文件 + 原子重命名防止损坏。所有服务商（阿里百炼及其他自定义服务商）的 API Key 统一由桌面设置窗「模型设置」管理并持久化在 `config.json` 中，不读取外部环境变量；切勿将真实密钥提交至 Git 仓库。
 - 所有界面共享一个保存计时器：编辑后 500 ms 写入；写入失败 5 秒后重试。退出时尝试写入尚未保存的变更。
 - **`usage.json`**：与 `config.json` 同目录存储（如 `%AppData%\VRCMuteHelper\usage.json`），记录基于百炼实返 Token 的 `today / month / total` 输入输出 Token 数与人民币精确费用，跨午夜或跨月自动归零。Speak 和 Translate 的快照按同一账本的版本号更新，迟到的快照不能覆盖新用量或保存状态。
 

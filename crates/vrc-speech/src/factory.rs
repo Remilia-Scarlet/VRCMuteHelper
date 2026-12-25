@@ -217,6 +217,17 @@ mod tests {
             Some("我的中转".into()),
         );
         p.api_key = "sk-relay".into();
+        p.models.push(vrc_core::ModelConfig {
+            id: "gpt-4o-mini".into(),
+            capability: vrc_core::ModelCapability::Translate,
+            model_name: "gpt-4o-mini".into(),
+            display_name: String::new(),
+            protocol: vrc_core::ModelProtocol::OpenAiChat,
+            endpoint_override: String::new(),
+            disable_thinking: false,
+            description: String::new(),
+            builtin: false,
+        });
         reg.providers.push(p);
 
         let resolved = reg.resolve("relay-1::gpt-4o-mini").unwrap();
@@ -234,6 +245,17 @@ mod tests {
         );
         p.api_key = "sk-has-key".into();
         p.enabled = false;
+        p.models.push(vrc_core::ModelConfig {
+            id: "whisper-1".into(),
+            capability: vrc_core::ModelCapability::Asr,
+            model_name: "whisper-1".into(),
+            display_name: String::new(),
+            protocol: vrc_core::ModelProtocol::OpenAiAudioHttp,
+            endpoint_override: String::new(),
+            disable_thinking: false,
+            description: String::new(),
+            builtin: false,
+        });
         reg.providers.push(p);
 
         let asr_model = reg.resolve("relay-1::whisper-1").unwrap();

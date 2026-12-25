@@ -141,6 +141,7 @@ impl SpeakController {
             .set_wave_bars(ModelRc::from(Rc::clone(&self.wave_model)));
         speak_hud.ui.set_status_text("待命".into());
         speak_hud.ui.set_status_level(0);
+        speak_hud.ui.set_error_detail("".into());
         speak_hud.ui.set_vad_active(false);
     }
 
@@ -163,6 +164,7 @@ impl SpeakController {
             speak_hud.ui.set_preview_translation_text("".into());
             speak_hud.ui.set_preview_original_text("".into());
             speak_hud.ui.set_translation_hint("".into());
+            speak_hud.ui.set_error_detail("".into());
             speak_hud.ui.set_char_count(0);
             self.pending_speech_chunks.clear();
             self.pending_manual_translation = Some(String::new());
@@ -202,12 +204,14 @@ impl SpeakController {
                     text,
                     level,
                     vad_active,
+                    error_detail,
                 } => {
                     if generation < self.ui_generation {
                         continue;
                     }
                     speak_hud.ui.set_status_text(text.into());
                     speak_hud.ui.set_status_level(level);
+                    speak_hud.ui.set_error_detail(error_detail.into());
                     speak_hud.ui.set_vad_active(vad_active);
                     changed = true;
                 }

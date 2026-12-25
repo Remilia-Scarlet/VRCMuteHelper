@@ -140,7 +140,17 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
         "bailian"
     );
 
-    // Add a custom translation model via fetched-model quick pick.
+    // Generic OpenAI-compatible relays start with 0 default models.
+    assert_eq!(ui.get_mgr_models().row_count(), 0);
+
+    // Add a custom ASR model and a custom translation model via fetched-model quick pick.
+    ui.invoke_mgr_pick_fetched_model("whisper-1".into());
+    assert!(ui.get_mgr_editor_open());
+    assert_eq!(ui.get_mgr_editor_capability(), 0);
+    assert_eq!(ui.get_mgr_editor_model_name().as_str(), "whisper-1");
+    ui.invoke_mgr_save_model_clicked();
+    assert!(!ui.get_mgr_editor_open());
+
     ui.invoke_mgr_pick_fetched_model("gpt-4.1-mini".into());
     assert!(ui.get_mgr_editor_open());
     assert_eq!(ui.get_mgr_editor_capability(), 1);
@@ -160,15 +170,23 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
     }
 
     // Bind Speak ASR to Bailian message, Speak Translate to relay gpt-4.1-mini, Cascade ASR to relay whisper-1.
+    // Each selection auto-saves and hot-reloads immediately without a manual Save button.
     let relay_asr = format!("{relay_id}::whisper-1");
     let relay_mt = format!("{relay_id}::gpt-4.1-mini");
+    actions.borrow_mut().clear();
     ui.invoke_select_speak_asr("bailian::qwen-audio-3.1-asr-flash-message".into());
     ui.invoke_select_speak_translate(relay_mt.clone().into());
-    ui.set_translate_mode(1);
+    ui.invoke_select_translate_mode(0);
+    assert_eq!(config.borrow().translate_provider.mode, TranslateMode::LiveTranslate);
+    ui.invoke_select_translate_mode(1);
     ui.invoke_select_translate_cascade_asr(relay_asr.clone().into());
     ui.invoke_select_translate_cascade_mt("".into()); // Optional: disable cascade MT
-    actions.borrow_mut().clear();
-    ui.invoke_save_models_clicked();
+
+    // Re-selecting the same model or mode is a no-op and emits no redundant reload.
+    let action_count_before_noop = actions.borrow().len();
+    ui.invoke_select_speak_asr("bailian::qwen-audio-3.1-asr-flash-message".into());
+    ui.invoke_select_translate_mode(1);
+    assert_eq!(actions.borrow().len(), action_count_before_noop);
 
     let saved = config.borrow().clone();
     assert!(!saved.translate_provider.show_original_text);
@@ -187,19 +205,22 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
     assert_eq!(saved.translate_provider.mode, TranslateMode::CascadeAsrMt);
 
     let acts = actions.borrow();
-    let [SettingsAction::Change(SettingsChange::ModelsSaved {
+    assert_eq!(acts.len(), 6);
+    let Some(SettingsAction::Change(SettingsChange::ModelsSaved {
         models,
         speak,
         translate,
         banner_message,
-    })] = acts.as_slice()
+    })) = acts.last()
     else {
-        panic!("expected exactly one model save");
+        panic!("expected final auto-saved ModelsSaved action");
     };
     assert_eq!(models, &saved.models);
     assert_eq!(speak, &saved.speak_provider);
     assert_eq!(translate, &saved.translate_provider);
-    assert_eq!(*banner_message, Some("模型与翻译配置已保存并下发"));
+    assert!(banner_message.is_none());
+    assert_eq!(ui.get_status_banner_level(), 1);
+    assert!(ui.get_status_banner().as_str().contains("已保存并热生效"));
 
     // Deleting the custom provider prunes dangling references cleanly without touching Bailian.
     drop(acts);
@@ -308,9 +329,9 @@ fn fetched_models_search_filter_and_bailian_builtin_base_url_work() {
     ui.invoke_mgr_fetched_filter_changed("".into());
     assert_eq!(ui.get_mgr_fetched_models().row_count(), 4);
 
-    // Unsaved main-page draft (translate_mode + dropdown selection) must survive modal edits,
-    // and switching providers must clear any in-flight probe busy state.
-    ui.set_translate_mode(0);
+    // Main-page selections (translate_mode + dropdown selection) auto-save immediately and
+    // survive modal edits; switching providers clears any in-flight probe busy state.
+    ui.invoke_select_translate_mode(0);
     ui.invoke_select_speak_asr("bailian::qwen-audio-3.1-asr-flash-message".into());
     ui.set_mgr_probe_busy(true);
     ui.invoke_mgr_add_provider_preset("deepgram".into());
@@ -393,6 +414,55 @@ fn fetched_models_search_filter_and_bailian_builtin_base_url_work() {
 }
 
 #[test]
+fn closing_model_manager_auto_saves_unsaved_provider_draft() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    let config = Rc::new(RefCell::new(AppConfig::default()));
+    let save = ConfigSave::new(config.clone(), Default::default());
+    let actions = ActionQueue::default();
+    models::bind(ui, &save, &actions);
+
+    ui.invoke_open_model_manager(-1);
+    assert!(ui.get_show_model_manager_dialog());
+
+    // Closing with no unsaved edits should not emit ModelsSaved.
+    actions.borrow_mut().clear();
+    ui.invoke_mgr_close_requested();
+    assert!(!ui.get_show_model_manager_dialog());
+    assert!(actions.borrow().is_empty());
+
+    // Reopen, edit a custom provider without clicking "保存服务商设置", then close.
+    ui.invoke_open_model_manager(-1);
+    ui.invoke_mgr_add_provider_preset("deepseek".into());
+    let pid = ui.get_mgr_selected_provider_id().to_string();
+    ui.set_mgr_provider_name("我的 DeepSeek".into());
+    ui.set_mgr_provider_base_url("https://api.deepseek.com/v1".into());
+    ui.set_mgr_provider_api_key("  sk-deepseek-autosave  ".into());
+    ui.set_mgr_show_add_provider_menu(true);
+    ui.set_mgr_editor_open(true);
+    actions.borrow_mut().clear();
+
+    ui.invoke_mgr_close_requested();
+    assert!(!ui.get_show_model_manager_dialog());
+    assert!(!ui.get_mgr_show_add_provider_menu());
+    assert!(!ui.get_mgr_editor_open());
+
+    let cfg = config.borrow();
+    let saved = cfg.models.provider(&pid).expect("provider exists");
+    assert_eq!(saved.name, "我的 DeepSeek");
+    assert_eq!(saved.base_url, "https://api.deepseek.com/v1");
+    assert_eq!(saved.api_key, "sk-deepseek-autosave");
+    assert!(saved.enabled);
+    assert!(matches!(
+        actions.borrow().as_slice(),
+        [SettingsAction::Change(SettingsChange::ModelsSaved {
+            banner_message: Some("已自动保存服务商设置"),
+            ..
+        })]
+    ));
+}
+
+#[test]
 fn audio_edits_survive_refresh_and_stay_private_until_audio_save() {
     let host = offscreen_settings();
     let ui = &host.ui;
@@ -438,7 +508,7 @@ fn audio_edits_survive_refresh_and_stay_private_until_audio_save() {
     assert_eq!(ui.get_vad_preroll_ms(), 250.0);
     assert!(actions.borrow().is_empty());
 
-    ui.invoke_save_models_clicked();
+    ui.invoke_select_speak_asr("bailian::qwen-audio-3.1-asr-flash-message".into());
     assert!(matches!(
         actions.borrow().as_slice(),
         [SettingsAction::Change(SettingsChange::ModelsSaved { .. })]
@@ -575,4 +645,221 @@ fn vr_and_desktop_auto_open_huds_default_on_and_toggle_independently() {
     assert!(ui.get_status_banner().contains("桌面模式"));
     assert!(ui.get_status_banner().contains("已开启"));
     assert!(actions.borrow().is_empty());
+}
+
+#[test]
+fn saving_duplicate_model_under_same_provider_and_capability_is_rejected() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    let config = Rc::new(RefCell::new(AppConfig::default()));
+    let save = ConfigSave::new(config.clone(), Default::default());
+    let actions = ActionQueue::default();
+    models::bind(ui, &save, &actions);
+
+    ui.invoke_open_model_manager(-1);
+    ui.invoke_mgr_add_provider_preset("deepseek".into());
+    let pid = ui.get_mgr_selected_provider_id().to_string();
+    let initial_count = config.borrow().models.provider(&pid).unwrap().models.len();
+    assert_eq!(initial_count, 1);
+    let existing_name = config.borrow().models.provider(&pid).unwrap().models[0]
+        .model_name
+        .clone();
+
+    // 1) Adding a duplicate model with exact or case/whitespace-variant name is blocked.
+    ui.invoke_mgr_pick_fetched_model(existing_name.as_str().into());
+    assert!(ui.get_mgr_editor_open());
+    assert!(ui.get_mgr_editor_error().is_empty());
+    ui.set_mgr_editor_model_name(format!("  {}  ", existing_name.to_uppercase()).into());
+    actions.borrow_mut().clear();
+    ui.invoke_mgr_save_model_clicked();
+
+    assert!(ui.get_mgr_editor_open(), "editor must stay open on duplicate");
+    assert!(
+        ui.get_mgr_editor_error().as_str().contains("已存在"),
+        "inline editor error should warn about duplicate: {}",
+        ui.get_mgr_editor_error()
+    );
+    assert!(ui.get_mgr_probe_status().as_str().contains("已存在"));
+    assert_eq!(ui.get_mgr_probe_status_level(), 3);
+    assert_eq!(
+        config.borrow().models.provider(&pid).unwrap().models.len(),
+        initial_count
+    );
+    assert!(actions.borrow().is_empty());
+
+    // 2) Switching capability clears the error and allows same model_name under a different role.
+    ui.invoke_mgr_editor_capability_changed(0); // ASR
+    assert!(ui.get_mgr_editor_error().is_empty());
+    ui.invoke_mgr_save_model_clicked();
+    assert!(!ui.get_mgr_editor_open());
+    assert_eq!(
+        config.borrow().models.provider(&pid).unwrap().models.len(),
+        initial_count + 1
+    );
+
+    // 3) Add a second Translate model, then verify editing itself succeeds while renaming to an
+    //    existing Translate model is rejected.
+    ui.invoke_mgr_pick_fetched_model("deepseek-v4-pro".into());
+    ui.invoke_mgr_save_model_clicked();
+    assert!(!ui.get_mgr_editor_open());
+    assert_eq!(
+        config.borrow().models.provider(&pid).unwrap().models.len(),
+        initial_count + 2
+    );
+
+    // Edit "deepseek-v4-pro" itself (only changing display_name) -> must succeed.
+    ui.invoke_mgr_start_edit_model("deepseek-v4-pro".into());
+    assert!(ui.get_mgr_editor_open());
+    ui.set_mgr_editor_display_name("DeepSeek V4 Pro".into());
+    ui.invoke_mgr_save_model_clicked();
+    assert!(!ui.get_mgr_editor_open());
+    assert!(ui.get_mgr_editor_error().is_empty());
+
+    // Edit "deepseek-v4-pro" and rename its model_name to existing Translate model -> must fail.
+    ui.invoke_mgr_start_edit_model("deepseek-v4-pro".into());
+    ui.set_mgr_editor_model_name(existing_name.as_str().into());
+    actions.borrow_mut().clear();
+    ui.invoke_mgr_save_model_clicked();
+    assert!(ui.get_mgr_editor_open());
+    assert!(ui.get_mgr_editor_error().as_str().contains("已存在"));
+    assert_eq!(ui.get_mgr_probe_status_level(), 3);
+    assert!(actions.borrow().is_empty());
+
+    // Cancelling clears editor error.
+    ui.invoke_mgr_cancel_model_edit();
+    assert!(!ui.get_mgr_editor_open());
+    assert!(ui.get_mgr_editor_error().is_empty());
+}
+
+#[test]
+fn switching_providers_stages_connection_and_model_editor_drafts() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    let config = Rc::new(RefCell::new(AppConfig::default()));
+    let save = ConfigSave::new(config.clone(), Default::default());
+    let actions = ActionQueue::default();
+    models::bind(ui, &save, &actions);
+
+    ui.invoke_open_model_manager(-1);
+
+    // Add two custom providers: DeepSeek (source to copy from) and an OpenAI relay (being filled).
+    ui.invoke_mgr_add_provider_preset("deepseek".into());
+    let deepseek_id = ui.get_mgr_selected_provider_id().to_string();
+    ui.set_mgr_provider_api_key("sk-ds-saved".into());
+    ui.invoke_mgr_save_provider_clicked();
+
+    ui.invoke_mgr_add_provider_preset("openai_compatible".into());
+    let relay_id = ui.get_mgr_selected_provider_id().to_string();
+
+    // Fill out connection fields AND open the inline model editor without saving yet.
+    ui.set_mgr_provider_name("我的中转站".into());
+    ui.set_mgr_provider_base_url("https://api.mengluo.win/v1".into());
+    ui.set_mgr_provider_api_key("sk-draft-relay".into());
+    ui.set_mgr_provider_enabled(false);
+    ui.invoke_mgr_start_add_model(1); // Translate
+    ui.set_mgr_editor_model_name("deepseek-ch".into());
+    ui.set_mgr_editor_display_name("DeepSeek 翻译".into());
+    ui.set_mgr_editor_endpoint_override("https://override.example.com/v1/chat".into());
+    ui.set_mgr_editor_show_advanced(true);
+
+    // Clicking the already-selected provider must be a no-op.
+    ui.invoke_mgr_select_provider(relay_id.clone().into());
+    assert!(ui.get_mgr_editor_open());
+    assert_eq!(ui.get_mgr_provider_base_url().as_str(), "https://api.mengluo.win/v1");
+    assert_eq!(ui.get_mgr_editor_model_name().as_str(), "deepseek-ch");
+
+    // Switch to DeepSeek to copy a model name -> DeepSeek shows its own persisted values,
+    // editor is closed there, and sidebar shows the relay's staged name + "已暂存".
+    ui.invoke_mgr_select_provider(deepseek_id.clone().into());
+    assert_eq!(ui.get_mgr_selected_provider_id().as_str(), deepseek_id);
+    assert_eq!(ui.get_mgr_provider_api_key().as_str(), "sk-ds-saved");
+    assert!(!ui.get_mgr_editor_open());
+    let relay_row = (0..ui.get_mgr_providers().row_count())
+        .filter_map(|i| ui.get_mgr_providers().row_data(i))
+        .find(|row| row.id.as_str() == relay_id)
+        .expect("relay row present");
+    assert_eq!(relay_row.name.as_str(), "我的中转站");
+    assert_eq!(relay_row.status_hint.as_str(), "已暂存");
+
+    // Switch back to the relay -> both connection draft and inline model editor draft are restored.
+    ui.invoke_mgr_select_provider(relay_id.clone().into());
+    assert_eq!(ui.get_mgr_provider_name().as_str(), "我的中转站");
+    assert_eq!(ui.get_mgr_provider_base_url().as_str(), "https://api.mengluo.win/v1");
+    assert_eq!(ui.get_mgr_provider_api_key().as_str(), "sk-draft-relay");
+    assert!(!ui.get_mgr_provider_enabled());
+    assert!(ui.get_mgr_editor_open());
+    assert!(ui.get_mgr_editor_is_new());
+    assert_eq!(ui.get_mgr_editor_capability(), 1);
+    assert_eq!(ui.get_mgr_editor_model_name().as_str(), "deepseek-ch");
+    assert_eq!(ui.get_mgr_editor_display_name().as_str(), "DeepSeek 翻译");
+    assert_eq!(
+        ui.get_mgr_editor_endpoint_override().as_str(),
+        "https://override.example.com/v1/chat"
+    );
+    assert!(ui.get_mgr_editor_show_advanced());
+    assert!(ui.get_mgr_probe_status().as_str().contains("已恢复暂存"));
+
+    // Adding another provider preset while relay has staged drafts must also keep relay's draft.
+    ui.invoke_mgr_add_provider_preset("groq".into());
+    let groq_id = ui.get_mgr_selected_provider_id().to_string();
+    assert_ne!(groq_id, relay_id);
+    assert!(!ui.get_mgr_editor_open());
+
+    ui.invoke_mgr_select_provider(relay_id.clone().into());
+    assert_eq!(ui.get_mgr_provider_base_url().as_str(), "https://api.mengluo.win/v1");
+    assert!(ui.get_mgr_editor_open());
+
+    // Saving the relay clears its connection draft; cancelling the editor clears "已暂存".
+    ui.invoke_mgr_save_provider_clicked();
+    assert_eq!(
+        config.borrow().models.provider(&relay_id).unwrap().base_url,
+        "https://api.mengluo.win/v1"
+    );
+    ui.invoke_mgr_cancel_model_edit();
+    assert!(!ui.get_mgr_editor_open());
+    let relay_row_after = (0..ui.get_mgr_providers().row_count())
+        .filter_map(|i| ui.get_mgr_providers().row_data(i))
+        .find(|row| row.id.as_str() == relay_id)
+        .expect("relay row present");
+    assert_ne!(relay_row_after.status_hint.as_str(), "已暂存");
+}
+
+#[test]
+fn closing_model_manager_auto_saves_staged_drafts_on_non_active_providers() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    let config = Rc::new(RefCell::new(AppConfig::default()));
+    let save = ConfigSave::new(config.clone(), Default::default());
+    let actions = ActionQueue::default();
+    models::bind(ui, &save, &actions);
+
+    ui.invoke_open_model_manager(-1);
+    ui.invoke_mgr_add_provider_preset("openai_compatible".into());
+    let relay_id = ui.get_mgr_selected_provider_id().to_string();
+
+    // Edit relay, then switch away to Bailian and also edit Bailian's key.
+    ui.set_mgr_provider_name("暂存中转站".into());
+    ui.set_mgr_provider_base_url("https://staged.example.com/v1".into());
+    ui.set_mgr_provider_api_key("  sk-staged-relay  ".into());
+
+    ui.invoke_mgr_select_provider("bailian".into());
+    ui.set_mgr_provider_api_key("sk-staged-bailian".into());
+
+    actions.borrow_mut().clear();
+    ui.invoke_mgr_close_requested();
+
+    // Both providers' unsaved edits must be persisted on close.
+    let cfg = config.borrow();
+    let relay = cfg.models.provider(&relay_id).expect("relay exists");
+    assert_eq!(relay.name, "暂存中转站");
+    assert_eq!(relay.base_url, "https://staged.example.com/v1");
+    assert_eq!(relay.api_key, "sk-staged-relay");
+    assert_eq!(cfg.models.bailian().unwrap().api_key, "sk-staged-bailian");
+    assert!(matches!(
+        actions.borrow().as_slice(),
+        [SettingsAction::Change(SettingsChange::ModelsSaved {
+            banner_message: Some("已自动保存服务商设置"),
+            ..
+        })]
+    ));
 }
