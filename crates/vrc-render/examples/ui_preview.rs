@@ -194,7 +194,14 @@ const SCENES: &[SceneSpec] = &[
         group: "translate",
         default_w: 960,
         default_h: 540,
-        description: "Translate 实时翻译字幕窗口（多说话人 + 原文/译文）",
+        description: "Translate 实时翻译字幕窗口（同传模式：多说话人 + 原文/译文）",
+    },
+    SceneSpec {
+        name: "translate_hud_cascade",
+        group: "translate",
+        default_w: 960,
+        default_h: 540,
+        description: "Translate 实时翻译字幕窗口（先转文字后翻译模式）",
     },
     SceneSpec {
         name: "translate_hud_tip2",
@@ -923,6 +930,45 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.surface
                 .render_if_needed()
                 .expect("render translate_hud")
+                .to_vec()
+        }
+        "translate_hud_cascade" => {
+            let mut host = TranslateHudHost::new(w, h).expect("create TranslateHudHost");
+            host.ui.set_status_text("识别中".into());
+            host.ui.set_status_level(1);
+            host.ui.set_source_label("VRChat.exe".into());
+            host.ui.set_show_original(true);
+            host.ui.set_footer_hint_index(1);
+            let items = Rc::new(VecModel::from(vec![
+                SubtitleItem {
+                    speaker_id: "S1".into(),
+                    speaker_color: Color::from_rgb_u8(0x38, 0xbd, 0xf8),
+                    source_lang: "EN".into(),
+                    original_text: "Anyone up for a round of Murder 4 after this?".into(),
+                    translated_text: "待会儿有人想一起玩一局 Murder 4 吗？".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S1".into(),
+                    speaker_color: Color::from_rgb_u8(0x38, 0xbd, 0xf8),
+                    source_lang: "JA".into(),
+                    original_text: "いいですね！でもちょっとだけアバター変えてきます。".into(),
+                    translated_text: "好呀！不过我先去稍微换一下模型。".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S1".into(),
+                    speaker_color: Color::from_rgb_u8(0x38, 0xbd, 0xf8),
+                    source_lang: "KO".into(),
+                    original_text: "저도 같이 갈게요, 잠깐만 기다려 주세요…".into(),
+                    translated_text: "译文中…".into(),
+                    is_final: false,
+                },
+            ]));
+            host.ui.set_items(items.into());
+            host.surface
+                .render_if_needed()
+                .expect("render translate_hud_cascade")
                 .to_vec()
         }
         "chatbox_preview" => {

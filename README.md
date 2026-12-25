@@ -51,7 +51,7 @@ VR 模式自带内置虚拟键盘能直接调用**系统输入法**，如微软�
 ### 2. 听别人说话出实时字幕（Translate 悬浮窗）
 
 <p align="center">
-  <img src="doc/pic/translate_window.png" alt="Translate 实时字幕翻译悬浮窗" width="720" />
+  <img src="doc/pic/translate_window_cascade.png" alt="Translate 实时字幕翻译悬浮窗（先转文字后翻译模式）" width="720" />
 </p>
 
 - **多人房分得清谁在说**：同传模式会给不同人标上彩色标签（`S1`、`S2`…），几个人同时聊也能看清哪句是谁说的。
@@ -63,6 +63,10 @@ VR 模式自带内置虚拟键盘能直接调用**系统输入法**，如微软�
 
 <p align="center">
   <img src="doc/pic/llm_setting.png" alt="控制台 - 模型设置" width="700" />
+</p>
+
+<p align="center">
+  <img src="doc/pic/model_manager.png" alt="控制台 - 服务商与模型管理" width="700" />
 </p>
 
 - **阿里百炼开箱即用，也支持多服务商扩展**：首次粘贴阿里云百炼 API Key 点 **「立即启用」** 即可一键开启全部推荐模型，也可点 **「管理服务商」** 接入 OpenAI 兼容中转站、DeepSeek、Groq、Deepgram 或自定义服务商，并支持一键测试连接与拉取模型列表（百炼与 DeepSeek 官方直连，其他海外/中转服务商自动走系统代理）。
@@ -100,7 +104,7 @@ VR 模式自带内置虚拟键盘能直接调用**系统输入法**，如微软�
 
 ---
 
-### 6. 桌面模式设置（VRChat Desktop）
+### 6. 桌面模式设置
 
 <p align="center">
   <img src="doc/pic/desktop_setting.png" alt="控制台 - 桌面模式设置" width="700" />
