@@ -286,3 +286,57 @@ fn about_tab_copy_qq_group_reports_clipboard_success_and_failure() {
     assert!(ui.get_status_banner().contains("失败"));
     assert!(ui.get_status_banner().contains("1138981290"));
 }
+
+#[test]
+fn vr_and_desktop_auto_open_huds_default_on_and_toggle_independently() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    assert!(ui.get_vr_auto_open_huds());
+    assert!(ui.get_desktop_auto_open_huds());
+
+    let save = ConfigSave::new(Rc::new(RefCell::new(AppConfig::default())), Default::default());
+    let actions = ActionQueue::default();
+    bindings::bind(
+        ui,
+        &save,
+        &actions,
+        &Rc::default(),
+        &Rc::default(),
+        &Rc::default(),
+    );
+
+    assert!(ui.get_vr_auto_open_huds());
+    assert!(ui.get_desktop_auto_open_huds());
+
+    ui.invoke_toggle_vr_auto_open_huds();
+    assert!(!ui.get_vr_auto_open_huds());
+    assert!(!save.config().windows.auto_open_huds_on_startup);
+    assert!(ui.get_desktop_auto_open_huds());
+    assert!(save.config().desktop.auto_open_huds_on_startup);
+    assert_eq!(ui.get_status_banner_level(), 1);
+    assert!(ui.get_status_banner().contains("VR 模式"));
+    assert!(ui.get_status_banner().contains("已关闭"));
+
+    ui.invoke_toggle_desktop_auto_open_huds();
+    assert!(!ui.get_desktop_auto_open_huds());
+    assert!(!save.config().desktop.auto_open_huds_on_startup);
+    assert_eq!(ui.get_status_banner_level(), 1);
+    assert!(ui.get_status_banner().contains("桌面模式"));
+    assert!(ui.get_status_banner().contains("已关闭"));
+
+    ui.invoke_toggle_vr_auto_open_huds();
+    assert!(ui.get_vr_auto_open_huds());
+    assert!(save.config().windows.auto_open_huds_on_startup);
+    assert!(!save.config().desktop.auto_open_huds_on_startup);
+    assert_eq!(ui.get_status_banner_level(), 1);
+    assert!(ui.get_status_banner().contains("VR 模式"));
+    assert!(ui.get_status_banner().contains("已开启"));
+
+    ui.invoke_toggle_desktop_auto_open_huds();
+    assert!(ui.get_desktop_auto_open_huds());
+    assert!(save.config().desktop.auto_open_huds_on_startup);
+    assert_eq!(ui.get_status_banner_level(), 1);
+    assert!(ui.get_status_banner().contains("桌面模式"));
+    assert!(ui.get_status_banner().contains("已开启"));
+    assert!(actions.borrow().is_empty());
+}

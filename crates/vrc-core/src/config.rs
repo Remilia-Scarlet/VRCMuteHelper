@@ -270,6 +270,8 @@ pub struct WindowsConfig {
     /// Whether the integrated VR virtual keyboard drawer opens expanded by default
     /// whenever the Speak HUD is shown (independent of `osc.auto_send`).
     pub vr_keyboard_default_open: bool,
+    /// Whether VR Mode automatically opens both Speak and Translate HUDs on startup.
+    pub auto_open_huds_on_startup: bool,
     pub speak: SpeakWindowConfig,
     pub translate: TranslateWindowConfig,
     pub settings: SettingsVrWindowConfig,
@@ -280,6 +282,7 @@ impl Default for WindowsConfig {
         Self {
             anchor_mode: WindowAnchorMode::World,
             vr_keyboard_default_open: false,
+            auto_open_huds_on_startup: true,
             speak: SpeakWindowConfig::default(),
             translate: TranslateWindowConfig::default(),
             settings: SettingsVrWindowConfig::default(),
@@ -456,6 +459,8 @@ pub struct DesktopModeConfig {
     pub opacity: f32,
     /// Keep desktop overlays always-on-top (`HWND_TOPMOST`).
     pub always_on_top: bool,
+    /// Whether Desktop Mode automatically opens both Speak and Translate overlays on startup.
+    pub auto_open_huds_on_startup: bool,
     /// When to re-translate manual Speak draft edits in Desktop Mode (`auto_debounce` or `on_send_only`).
     pub edit_translate_mode: DesktopEditTranslateMode,
     pub speak: DesktopWindowRect,
@@ -472,6 +477,7 @@ impl Default for DesktopModeConfig {
             hotkey_clear_draft: "Backspace".to_string(),
             opacity: 0.90,
             always_on_top: true,
+            auto_open_huds_on_startup: true,
             edit_translate_mode: DesktopEditTranslateMode::default(),
             speak: DesktopWindowRect::speak_default(),
             translate: DesktopWindowRect::translate_default(),
@@ -698,7 +704,9 @@ mod tests {
         assert_eq!(cfg.desktop.hotkey_toggle_translate, "Alt+2");
         assert_eq!(cfg.desktop.hotkey_toggle_click_through, "Alt+3");
         assert!(cfg.desktop.always_on_top);
+        assert!(cfg.desktop.auto_open_huds_on_startup);
         assert!(!cfg.windows.vr_keyboard_default_open);
+        assert!(cfg.windows.auto_open_huds_on_startup);
         assert_eq!(
             cfg.desktop.edit_translate_mode,
             DesktopEditTranslateMode::AutoDebounce
@@ -706,5 +714,28 @@ mod tests {
         assert!((cfg.desktop.opacity - 0.90).abs() < 1e-6);
         assert!(!cfg.desktop.speak.locked);
         assert!(!cfg.desktop.translate.locked);
+    }
+
+    #[test]
+    fn startup_auto_open_huds_flags_persist_independently_for_vr_and_desktop() {
+        let dir = TestDir::new();
+        let path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        assert!(cfg.windows.auto_open_huds_on_startup);
+        assert!(cfg.desktop.auto_open_huds_on_startup);
+
+        cfg.windows.auto_open_huds_on_startup = false;
+        cfg.save(&path).expect("save config");
+        let reloaded = AppConfig::load(&path).expect("reload config");
+        assert!(!reloaded.windows.auto_open_huds_on_startup);
+        assert!(reloaded.desktop.auto_open_huds_on_startup);
+
+        let mut cfg2 = reloaded;
+        cfg2.windows.auto_open_huds_on_startup = true;
+        cfg2.desktop.auto_open_huds_on_startup = false;
+        cfg2.save(&path).expect("save updated config");
+        let reloaded2 = AppConfig::load(&path).expect("reload updated config");
+        assert!(reloaded2.windows.auto_open_huds_on_startup);
+        assert!(!reloaded2.desktop.auto_open_huds_on_startup);
     }
 }

@@ -84,11 +84,25 @@ const SCENES: &[SceneSpec] = &[
         description: "控制台 - VR 模式设置（窗口固定、虚拟键盘勾选、SteamVR 绑定）",
     },
     SceneSpec {
+        name: "settings_vr_bottom",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - VR 模式设置底部（绑定设置、启动设置）",
+    },
+    SceneSpec {
         name: "settings_desktop",
         group: "settings",
         default_w: 840,
         default_h: 720,
         description: "控制台 - 桌面模式设置（悬浮窗控制、快捷键、置顶与透明度）",
+    },
+    SceneSpec {
+        name: "settings_desktop_bottom",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 桌面模式设置底部（快捷按键设置、启动设置）",
     },
     SceneSpec {
         name: "settings_about",
@@ -374,10 +388,32 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.ui.set_active_tab(2);
             host.surface.render_if_needed().expect("render settings_vr").to_vec()
         }
+        "settings_vr_bottom" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(2);
+            let _ = host.surface.render_if_needed();
+            host.surface
+                .inject_pointer_scrolled(w as f32 * 0.6, h as f32 * 0.5, 0.0, -2000.0);
+            host.surface
+                .render_if_needed()
+                .expect("render settings_vr_bottom")
+                .to_vec()
+        }
         "settings_desktop" => {
             let mut host = build_populated_settings(w, h);
             host.ui.set_active_tab(3);
             host.surface.render_if_needed().expect("render settings_desktop").to_vec()
+        }
+        "settings_desktop_bottom" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(3);
+            let _ = host.surface.render_if_needed();
+            host.surface
+                .inject_pointer_scrolled(w as f32 * 0.6, h as f32 * 0.5, 0.0, -2000.0);
+            host.surface
+                .render_if_needed()
+                .expect("render settings_desktop_bottom")
+                .to_vec()
         }
         "settings_about" => {
             let mut host = build_populated_settings(w, h);

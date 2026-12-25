@@ -35,6 +35,7 @@ fn anchor_mode_to_index(mode: WindowAnchorMode) -> i32 {
 pub(super) fn populate_general_ui(ui: &SettingsWindow, cfg: &AppConfig) {
     ui.set_anchor_mode(anchor_mode_to_index(cfg.windows.anchor_mode));
     ui.set_vr_keyboard_default_open(cfg.windows.vr_keyboard_default_open);
+    ui.set_vr_auto_open_huds(cfg.windows.auto_open_huds_on_startup);
 }
 
 fn edit_translate_mode_to_index(mode: DesktopEditTranslateMode) -> i32 {
@@ -71,6 +72,7 @@ pub(super) fn populate_desktop_ui(
     ui.set_desktop_opacity(opacity);
     ui.set_desktop_opacity_text(format!("{}%", (opacity * 100.0).round() as i32).into());
     ui.set_desktop_always_on_top(cfg.desktop.always_on_top);
+    ui.set_desktop_auto_open_huds(cfg.desktop.auto_open_huds_on_startup);
     ui.set_desktop_edit_translate_mode(edit_translate_mode_to_index(
         cfg.desktop.edit_translate_mode,
     ));
@@ -193,6 +195,30 @@ pub(super) fn bind(
         ui.on_toggle_steamvr_auto_launch(move || {
             acts.borrow_mut()
                 .push(SettingsAction::ToggleSteamVrAutoLaunch);
+        });
+    }
+
+    // Callback: Toggle auto-opening Speak & Translate HUDs on VR Mode startup
+    {
+        let ui_weak = ui.as_weak();
+        let save = save.clone();
+        ui.on_toggle_vr_auto_open_huds(move || {
+            let next = save.edit(|cfg| {
+                cfg.windows.auto_open_huds_on_startup = !cfg.windows.auto_open_huds_on_startup;
+                cfg.windows.auto_open_huds_on_startup
+            });
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_vr_auto_open_huds(next);
+                ui.set_status_banner(
+                    if next {
+                        "已开启：进入 VR 模式时自动打开 Speak 与 Translate 窗口（下次启动生效）"
+                    } else {
+                        "已关闭：进入 VR 模式时不自动打开 Speak 与 Translate 窗口（下次启动生效）"
+                    }
+                    .into(),
+                );
+                ui.set_status_banner_level(1);
+            }
         });
     }
 
@@ -366,6 +392,30 @@ pub(super) fn bind(
             }
             acts.borrow_mut()
                 .push(SettingsAction::DesktopAlwaysOnTopChanged(next));
+        });
+    }
+
+    // Callback: Toggle auto-opening Speak & Translate overlays on Desktop Mode startup
+    {
+        let ui_weak = ui.as_weak();
+        let save = save.clone();
+        ui.on_toggle_desktop_auto_open_huds(move || {
+            let next = save.edit(|cfg| {
+                cfg.desktop.auto_open_huds_on_startup = !cfg.desktop.auto_open_huds_on_startup;
+                cfg.desktop.auto_open_huds_on_startup
+            });
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_desktop_auto_open_huds(next);
+                ui.set_status_banner(
+                    if next {
+                        "已开启：进入桌面模式时自动打开 Speak 与 Translate 窗口（下次启动生效）"
+                    } else {
+                        "已关闭：进入桌面模式时不自动打开 Speak 与 Translate 窗口（下次启动生效）"
+                    }
+                    .into(),
+                );
+                ui.set_status_banner_level(1);
+            }
         });
     }
 

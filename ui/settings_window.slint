@@ -93,6 +93,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> vr-keyboard-default-open <=> vr-page.vr-keyboard-default-open;
     in-out property <bool> steamvr-auto-launch <=> vr-page.steamvr-auto-launch;
     in-out property <bool> steamvr-connected <=> vr-page.steamvr-connected;
+    in-out property <bool> vr-auto-open-huds <=> vr-page.vr-auto-open-huds;
     in-out property <bool> show-binding-help-dialog: false;
     in property <string> binding-speak <=> vr-page.binding-speak;
     in property <string> binding-translate <=> vr-page.binding-translate;
@@ -114,6 +115,7 @@ export component SettingsWindow inherits Window {
     in-out property <float> desktop-opacity <=> desktop-page.desktop-opacity;
     in property <string> desktop-opacity-text <=> desktop-page.desktop-opacity-text;
     in-out property <bool> desktop-always-on-top <=> desktop-page.desktop-always-on-top;
+    in-out property <bool> desktop-auto-open-huds <=> desktop-page.desktop-auto-open-huds;
     in-out property <int> desktop-edit-translate-mode: 0; // 0=停手自动重译(实时预览), 1=仅在发送时翻译
 
     callback save-models-clicked;
@@ -132,6 +134,7 @@ export component SettingsWindow inherits Window {
     callback reset-hud-pose <=> vr-page.reset-hud-pose;
     callback open-steamvr-bindings;
     callback toggle-steamvr-auto-launch <=> vr-page.toggle-steamvr-auto-launch;
+    callback toggle-vr-auto-open-huds <=> vr-page.toggle-vr-auto-open-huds;
     callback toggle-vr-keyboard-default-open <=> vr-page.toggle-vr-keyboard-default-open;
     callback save-config-clicked;
     callback toggle-desktop-hud <=> desktop-page.toggle-desktop-hud;
@@ -140,6 +143,7 @@ export component SettingsWindow inherits Window {
     callback reset-desktop-hotkeys <=> desktop-page.reset-desktop-hotkeys;
     callback desktop-opacity-changed <=> desktop-page.desktop-opacity-changed;
     callback toggle-desktop-always-on-top <=> desktop-page.toggle-desktop-always-on-top;
+    callback toggle-desktop-auto-open-huds <=> desktop-page.toggle-desktop-auto-open-huds;
     callback desktop-edit-translate-mode-changed(int);
     callback reset-desktop-window <=> desktop-page.reset-desktop-window;
     callback copy-qq-group-clicked <=> about-page.copy-qq-group-clicked;

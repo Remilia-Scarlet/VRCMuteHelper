@@ -877,4 +877,107 @@ mod tests {
             "empty space on About tab must still allow VR drag-surface-pressed"
         );
     }
+
+    #[test]
+    fn vr_and_desktop_auto_open_huds_checkboxes_default_checked_and_are_clickable_at_bottom() {
+        use std::cell::Cell;
+        let _ = VrcSlintPlatform::install();
+
+        let mut settings = SettingsWindowHost::new(840, 720).expect("create SettingsWindowHost");
+        assert!(
+            settings.ui.get_vr_auto_open_huds(),
+            "VR startup auto-open HUDs checkbox must default to checked"
+        );
+        assert!(
+            settings.ui.get_desktop_auto_open_huds(),
+            "Desktop startup auto-open HUDs checkbox must default to checked"
+        );
+
+        let vr_hits = Rc::new(Cell::new(0u32));
+        let desktop_hits = Rc::new(Cell::new(0u32));
+        let drag_hits = Rc::new(Cell::new(0u32));
+        {
+            let h = Rc::clone(&vr_hits);
+            settings
+                .ui
+                .on_toggle_vr_auto_open_huds(move || h.set(h.get() + 1));
+        }
+        {
+            let h = Rc::clone(&desktop_hits);
+            settings
+                .ui
+                .on_toggle_desktop_auto_open_huds(move || h.set(h.get() + 1));
+        }
+        {
+            let d = Rc::clone(&drag_hits);
+            settings
+                .ui
+                .on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+
+        // Helper: scroll the current settings tab to the bottom, locate the rendered checkbox row
+        // near the bottom of the body pane via real pointer clicks at x = 260px, verify clicking
+        // the checkbox never leaks to `drag-surface-pressed`, and verify empty space at x = 760px
+        // on the same row still falls through to VR panel dragging.
+        let verify_bottom_checkbox = |settings: &mut SettingsWindowHost,
+                                      tab: i32,
+                                      hits: &Cell<u32>,
+                                      drag_hits: &Cell<u32>,
+                                      tab_name: &str| {
+            settings.ui.set_active_tab(tab);
+            let _ = settings.surface.render_if_needed();
+            settings
+                .surface
+                .inject_pointer_scrolled(500.0, 360.0, 0.0, -2000.0);
+            let _ = settings.surface.render_if_needed();
+
+            let mut found_y = None;
+            let mut y = 520.0_f32;
+            while y <= 640.0 {
+                let before_hits = hits.get();
+                let before_drag = drag_hits.get();
+                settings.surface.inject_pointer_moved(260.0, y);
+                settings.surface.inject_pointer_pressed(260.0, y);
+                settings.surface.inject_pointer_released(260.0, y);
+                if hits.get() > before_hits {
+                    assert_eq!(
+                        drag_hits.get(),
+                        before_drag,
+                        "{tab_name}: clicking startup auto-open checkbox must not trigger VR drag"
+                    );
+                    found_y = Some(y);
+                    break;
+                }
+                y += 10.0;
+            }
+            let cb_y = found_y.unwrap_or_else(|| {
+                panic!("{tab_name}: startup auto-open checkbox was not clickable after scrolling to bottom")
+            });
+
+            let hits_before_empty = hits.get();
+            let drag_before_empty = drag_hits.get();
+            settings.surface.inject_pointer_moved(760.0, cb_y);
+            settings.surface.inject_pointer_pressed(760.0, cb_y);
+            settings.surface.inject_pointer_released(760.0, cb_y);
+            assert_eq!(
+                hits.get(),
+                hits_before_empty,
+                "{tab_name}: clicking empty space right of checkbox must not toggle it"
+            );
+            assert_eq!(
+                drag_hits.get(),
+                drag_before_empty + 1,
+                "{tab_name}: empty space right of checkbox must still allow VR drag-surface-pressed"
+            );
+        };
+
+        verify_bottom_checkbox(&mut settings, 2, &vr_hits, &drag_hits, "VR settings tab");
+        verify_bottom_checkbox(
+            &mut settings,
+            3,
+            &desktop_hits,
+            &drag_hits,
+            "Desktop settings tab",
+        );
+    }
 }

@@ -14,16 +14,15 @@ use vrc_core::{
     format_hotkey_button_badge, format_hotkey_display, DesktopWindowRect, HudKind, WindowAnchorMode,
 };
 
-/// Set the initial `(speak_visible, translate_visible)` flags when entering Desktop Mode.
-///
-/// Desktop Mode opens both floating Speak and Translate overlays by default so users can
-/// see and interact with them immediately on startup without pressing global hotkeys first.
+/// Set the initial `(speak_visible, translate_visible)` flags when entering Desktop Mode
+/// according to `desktop.auto_open_huds_on_startup`.
 fn apply_desktop_startup_visibility(
     speak_visible: &RefCell<bool>,
     translate_visible: &RefCell<bool>,
+    auto_open_huds: bool,
 ) {
-    *speak_visible.borrow_mut() = true;
-    *translate_visible.borrow_mut() = true;
+    *speak_visible.borrow_mut() = auto_open_huds;
+    *translate_visible.borrow_mut() = auto_open_huds;
 }
 
 pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
@@ -50,8 +49,13 @@ pub(crate) fn run(session: crate::UiSession<'_>) -> Result<()> {
         cursor_cell.set(Some((x.round() as i32, y.round() as i32)));
     });
     *is_desktop_mode.borrow_mut() = true;
-    apply_desktop_startup_visibility(&speak_visible, &translate_visible);
-    info!("Desktop mode started; opening Speak and Translate overlays by default");
+    let auto_open_huds = config_save.config().desktop.auto_open_huds_on_startup;
+    apply_desktop_startup_visibility(&speak_visible, &translate_visible, auto_open_huds);
+    if auto_open_huds {
+        info!("Desktop mode started; opening Speak and Translate overlays on startup");
+    } else {
+        info!("Desktop mode started with Speak and Translate overlays hidden by config");
+    }
     desktop_settings.set_desktop_mode_active(true);
 
     let (speak_rect_cfg, translate_rect_cfg, desktop_opacity, desktop_topmost) = {
@@ -559,18 +563,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_startup_opens_speak_and_translate_overlays_by_default() {
+    fn desktop_startup_visibility_follows_auto_open_config() {
         let speak_visible = RefCell::new(false);
         let translate_visible = RefCell::new(false);
 
-        apply_desktop_startup_visibility(&speak_visible, &translate_visible);
-
+        apply_desktop_startup_visibility(&speak_visible, &translate_visible, true);
         assert!(*speak_visible.borrow());
         assert!(*translate_visible.borrow());
 
-        // Calling again is idempotent and preserves open state.
-        apply_desktop_startup_visibility(&speak_visible, &translate_visible);
+        // Calling again with `true` is idempotent and preserves open state.
+        apply_desktop_startup_visibility(&speak_visible, &translate_visible, true);
         assert!(*speak_visible.borrow());
         assert!(*translate_visible.borrow());
+
+        // Disabling auto-open keeps both overlays hidden on startup.
+        apply_desktop_startup_visibility(&speak_visible, &translate_visible, false);
+        assert!(!*speak_visible.borrow());
+        assert!(!*translate_visible.borrow());
     }
 }

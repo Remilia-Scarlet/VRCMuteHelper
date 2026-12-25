@@ -14,6 +14,7 @@ use crate::{settings_desktop::DesktopSettingsHost, speak_input, vr_keyboard};
 use crate::{HudSignals, UiSession};
 use anyhow::Result;
 use glam::Mat4;
+use std::cell::RefCell;
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
@@ -27,18 +28,15 @@ use vrc_openvr::{
 };
 use vrc_render::{SpeakHudHost, TranslateHudHost};
 
-/// A manual toggle ends startup defaults, even while SteamVR is still resolving bindings.
-fn should_open_startup_huds(
-    checked: &mut bool,
-    manual_toggle: bool,
-    decision: Option<bool>,
-) -> bool {
-    if *checked || manual_toggle {
-        *checked = true;
-        return false;
-    }
-    *checked = decision.is_some();
-    decision == Some(true)
+/// Apply initial `(speak_visible, translate_visible)` flags when entering VR Mode
+/// according to `windows.auto_open_huds_on_startup`.
+fn apply_vr_startup_visibility(
+    speak_visible: &RefCell<bool>,
+    translate_visible: &RefCell<bool>,
+    auto_open_huds: bool,
+) {
+    *speak_visible.borrow_mut() = auto_open_huds;
+    *translate_visible.borrow_mut() = auto_open_huds;
 }
 
 struct VrLoop<'a> {
@@ -82,7 +80,6 @@ struct VrLoop<'a> {
     last_debug_log: Instant,
     last_bindings_poll: Instant,
     last_bindings_snapshot: Option<SteamVrBindingSnapshot>,
-    initial_unbound_checked: bool,
 }
 
 impl<'a> VrLoop<'a> {
@@ -122,6 +119,18 @@ impl<'a> VrLoop<'a> {
             vr_keyboard_open,
             1,
         );
+
+        let auto_open_huds = config_save.config().windows.auto_open_huds_on_startup;
+        apply_vr_startup_visibility(
+            &signals.speak_visible,
+            &signals.translate_visible,
+            auto_open_huds,
+        );
+        if auto_open_huds {
+            info!("VR mode started; opening Speak and Translate HUDs on startup");
+        } else {
+            info!("VR mode started with Speak and Translate HUDs hidden by config");
+        }
 
         let cur_anchor_mode = config_save.config().windows.anchor_mode;
         let initial_hmd = vr.get_hmd_world_pose().map(level_world_anchor);
@@ -168,7 +177,6 @@ impl<'a> VrLoop<'a> {
             last_debug_log: Instant::now(),
             last_bindings_poll: Instant::now() - Duration::from_secs(5),
             last_bindings_snapshot: None,
-            initial_unbound_checked: false,
         };
 
         // Apply initial HUD transforms (HMD-relative or World-fixed) and upload initial frames
@@ -224,12 +232,9 @@ impl<'a> VrLoop<'a> {
     }
 
     fn poll_bindings_and_toggles(&mut self, input: &InputFrame) {
-        let manual_toggle = input.toggle_speak_rising || input.toggle_translate_rising;
-        let mut startup_decision = None;
         if self.last_bindings_poll.elapsed() >= Duration::from_secs(2) {
             self.last_bindings_poll = Instant::now();
-            let (snap, decision) = self.vr.query_bindings_with_startup_decision();
-            startup_decision = decision;
+            let snap = self.vr.query_bindings();
             if self.last_bindings_snapshot.as_ref() != Some(&snap) {
                 #[cfg(windows)]
                 self.desktop_settings.update_bindings(&snap);
@@ -238,15 +243,6 @@ impl<'a> VrLoop<'a> {
             #[cfg(windows)]
             self.desktop_settings
                 .update_auto_launch(true, self.vr.get_auto_launch());
-        }
-        if should_open_startup_huds(
-            &mut self.initial_unbound_checked,
-            manual_toggle,
-            startup_decision,
-        ) {
-            info!("Unbound toggle detected on startup; opening both HUDs by default");
-            *self.signals.speak_visible.borrow_mut() = true;
-            *self.signals.translate_visible.borrow_mut() = true;
         }
 
         if input.left.ui_click_changed {
@@ -491,16 +487,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_defaults_never_override_manual_toggles_or_run_twice() {
-        let mut checked = false;
-        assert!(!should_open_startup_huds(&mut checked, false, None));
-        assert!(!should_open_startup_huds(&mut checked, true, None));
-        assert!(!should_open_startup_huds(&mut checked, false, Some(true)));
-        checked = false;
-        assert!(!should_open_startup_huds(&mut checked, true, Some(true)));
-        checked = false;
-        assert!(!should_open_startup_huds(&mut checked, false, None));
-        assert!(should_open_startup_huds(&mut checked, false, Some(true)));
-        assert!(!should_open_startup_huds(&mut checked, false, Some(true)));
+    fn vr_startup_visibility_follows_auto_open_config() {
+        let speak_visible = RefCell::new(false);
+        let translate_visible = RefCell::new(false);
+
+        apply_vr_startup_visibility(&speak_visible, &translate_visible, true);
+        assert!(*speak_visible.borrow());
+        assert!(*translate_visible.borrow());
+
+        // Calling again with `true` is idempotent.
+        apply_vr_startup_visibility(&speak_visible, &translate_visible, true);
+        assert!(*speak_visible.borrow());
+        assert!(*translate_visible.borrow());
+
+        // Disabling auto-open keeps both VR HUDs hidden on startup.
+        apply_vr_startup_visibility(&speak_visible, &translate_visible, false);
+        assert!(!*speak_visible.borrow());
+        assert!(!*translate_visible.borrow());
     }
 }

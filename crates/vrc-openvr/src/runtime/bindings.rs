@@ -12,12 +12,7 @@ enum BindingState {
     Unknown,
 }
 
-struct ActionBinding {
-    state: BindingState,
-    label: String,
-}
-
-/// The public strings are display labels, not evidence of binding status.
+/// Human-readable SteamVR controller binding labels shown on the VR settings page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SteamVrBindingSnapshot {
     pub toggle_speak: String,
@@ -36,50 +31,17 @@ impl SteamVrBindingSnapshot {
             ui_scroll: msg,
         }
     }
-
-    /// Legacy display-label helper. Use `query_bindings_with_startup_decision`
-    /// for startup policy, which must not depend on a localized name.
-    pub fn is_speak_unbound(&self) -> bool {
-        self.toggle_speak.trim() == "未绑定"
-    }
-
-    pub fn is_translate_unbound(&self) -> bool {
-        self.toggle_translate.trim() == "未绑定"
-    }
-}
-
-fn startup_decision(speak: BindingState, translate: BindingState) -> Option<bool> {
-    use BindingState::*;
-    match (speak, translate) {
-        (Unbound, _) | (_, Unbound) => Some(true),
-        (Bound, Bound) => Some(false),
-        _ => None,
-    }
 }
 
 impl SteamVrRuntime {
     /// Query human-readable SteamVR controller bindings for all main actions.
     pub fn query_bindings(&self) -> SteamVrBindingSnapshot {
-        self.query_bindings_with_startup_decision().0
-    }
-
-    /// Return display labels and an independent decision from the same poll.
-    /// Open both HUDs if either toggle is confirmed unbound. `None` means retry.
-    pub fn query_bindings_with_startup_decision(&self) -> (SteamVrBindingSnapshot, Option<bool>) {
-        let speak = self.describe_action_bindings(self.actions.action_toggle_speak);
-        let translate = self.describe_action_bindings(self.actions.action_toggle_translate);
-        let decision = startup_decision(speak.state, translate.state);
-        let snapshot = SteamVrBindingSnapshot {
-            toggle_speak: speak.label,
-            toggle_translate: translate.label,
-            ui_click: self
-                .describe_action_bindings(self.actions.action_ui_click)
-                .label,
-            ui_scroll: self
-                .describe_action_bindings(self.actions.action_ui_scroll)
-                .label,
-        };
-        (snapshot, decision)
+        SteamVrBindingSnapshot {
+            toggle_speak: self.describe_action_bindings(self.actions.action_toggle_speak),
+            toggle_translate: self.describe_action_bindings(self.actions.action_toggle_translate),
+            ui_click: self.describe_action_bindings(self.actions.action_ui_click),
+            ui_scroll: self.describe_action_bindings(self.actions.action_ui_scroll),
+        }
     }
 
     /// Ask SteamVR to open the controller binding UI inside the VR Dashboard (headset)
@@ -107,12 +69,9 @@ impl SteamVrRuntime {
         )))
     }
 
-    fn describe_action_bindings(&self, action: VRActionHandle_t) -> ActionBinding {
+    fn describe_action_bindings(&self, action: VRActionHandle_t) -> String {
         if action == 0 {
-            return ActionBinding {
-                state: BindingState::Unknown,
-                label: "动作不可用".into(),
-            };
+            return "动作不可用".into();
         }
         let infos = self.api.get_action_binding_info(action);
         resolve_binding(
@@ -136,7 +95,7 @@ fn resolve_binding(
     infos: Option<&[InputBindingInfo]>,
     query_origins: impl FnOnce() -> Option<[VRInputValueHandle_t; 8]>,
     origin_name: impl Fn(VRInputValueHandle_t) -> Option<String>,
-) -> ActionBinding {
+) -> String {
     let mut labels = Vec::new();
     let mut state = BindingState::Unknown;
     if let Some(infos) = infos {
@@ -170,13 +129,12 @@ fn resolve_binding(
             }
         }
     }
-    let label = match state {
+    match state {
         BindingState::Unknown => "查询失败".into(),
         BindingState::Unbound => "未绑定".into(),
         BindingState::Bound if labels.is_empty() => "已绑定（名称不可用）".into(),
         BindingState::Bound => labels.join(" / "),
-    };
-    ActionBinding { state, label }
+    }
 }
 
 fn format_binding_info(device: &str, input: &str, slot: &str) -> Option<String> {
@@ -242,33 +200,35 @@ mod tests {
 
     #[test]
     fn failed_queries_are_not_successful_empty_results() {
-        let failed = resolve_binding(None, || None, |_| unreachable!());
-        assert_eq!(failed.state, BindingState::Unknown);
-        assert_eq!(failed.label, "查询失败");
-
-        let empty = resolve_binding(Some(&[]), || Some([0; 8]), |_| unreachable!());
-        assert_eq!(empty.state, BindingState::Unbound);
-        assert_eq!(empty.label, "未绑定");
-        let fallback = resolve_binding(None, || Some([0; 8]), |_| unreachable!());
-        assert_eq!(fallback.state, BindingState::Unbound);
+        assert_eq!(resolve_binding(None, || None, |_| unreachable!()), "查询失败");
+        assert_eq!(
+            resolve_binding(Some(&[]), || Some([0; 8]), |_| unreachable!()),
+            "未绑定"
+        );
+        assert_eq!(
+            resolve_binding(None, || Some([0; 8]), |_| unreachable!()),
+            "未绑定"
+        );
     }
 
     #[test]
     fn binding_entries_and_origins_count_even_without_readable_names() {
         let unnamed = [InputBindingInfo::default()];
         for origins in [None, Some([0; 8])] {
-            let binding = resolve_binding(Some(&unnamed), || origins, |_| unreachable!());
-            assert_eq!(binding.state, BindingState::Bound);
-            assert_eq!(binding.label, "已绑定（名称不可用）");
+            assert_eq!(
+                resolve_binding(Some(&unnamed), || origins, |_| unreachable!()),
+                "已绑定（名称不可用）"
+            );
         }
         for infos in [None, Some([].as_slice())] {
-            let binding = resolve_binding(
-                infos,
-                || Some([1, 2, 0, 0, 0, 0, 0, 0]),
-                |origin| (origin == 2).then(String::new),
+            assert_eq!(
+                resolve_binding(
+                    infos,
+                    || Some([1, 2, 0, 0, 0, 0, 0, 0]),
+                    |origin| (origin == 2).then(String::new),
+                ),
+                "已绑定（名称不可用）"
             );
-            assert_eq!(binding.state, BindingState::Bound);
-            assert_eq!(binding.label, "已绑定（名称不可用）");
         }
     }
 
@@ -278,39 +238,22 @@ mod tests {
             input_path: "x".into(),
             ..Default::default()
         };
-        let direct = resolve_binding(
-            Some(&[info.clone(), info]),
-            || unreachable!(),
-            |_| unreachable!(),
+        assert_eq!(
+            resolve_binding(
+                Some(&[info.clone(), info]),
+                || unreachable!(),
+                |_| unreachable!(),
+            ),
+            "X 键"
         );
-        assert_eq!(direct.label, "X 键");
-        let fallback = resolve_binding(
-            None,
-            || Some([1, 2, 0, 0, 0, 0, 0, 0]),
-            |_| Some("扳机".into()),
+        assert_eq!(
+            resolve_binding(
+                None,
+                || Some([1, 2, 0, 0, 0, 0, 0, 0]),
+                |_| Some("扳机".into()),
+            ),
+            "扳机"
         );
-        assert_eq!(fallback.label, "扳机");
-    }
-
-    #[test]
-    fn startup_decision_uses_only_confirmed_toggle_states() {
-        use BindingState::*;
-        let named = resolve_binding(None, || Some([1; 8]), |_| Some("未绑定".into()));
-        assert_eq!(named.label, "未绑定");
-        assert_eq!(startup_decision(named.state, Bound), Some(false));
-        for (speak, translate, expected) in [
-            (Unknown, Unknown, None),
-            (Unknown, Bound, None),
-            (Bound, Unknown, None),
-            (Bound, Bound, Some(false)),
-            (Unbound, Unknown, Some(true)),
-            (Unknown, Unbound, Some(true)),
-            (Unbound, Bound, Some(true)),
-            (Bound, Unbound, Some(true)),
-            (Unbound, Unbound, Some(true)),
-        ] {
-            assert_eq!(startup_decision(speak, translate), expected);
-        }
     }
 
     #[test]

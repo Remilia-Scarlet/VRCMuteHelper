@@ -8,6 +8,7 @@ export component VrPage inherits VerticalLayout {
     in property <int> desktop-edit-translate-mode;
     in-out property <bool> steamvr-auto-launch: false;
     in-out property <bool> steamvr-connected: false;
+    in-out property <bool> vr-auto-open-huds: true;
     in-out property <bool> show-binding-help-dialog;
     in property <string> binding-speak: "未连接 SteamVR";
     in property <string> binding-translate: "未连接 SteamVR";
@@ -19,6 +20,7 @@ export component VrPage inherits VerticalLayout {
     callback reset-hud-pose(int);
     callback open-steamvr-bindings;
     callback toggle-steamvr-auto-launch;
+    callback toggle-vr-auto-open-huds;
     callback toggle-vr-keyboard-default-open;
     callback desktop-edit-translate-mode-changed(int);
 
@@ -196,7 +198,7 @@ export component VrPage inherits VerticalLayout {
 
         Text {
             text: root.anchor-mode == 0
-                ? "面板固定在摄像机所在的世界空间中，转头时面板保持在世界中相对固定（打开窗口时自动锚定在当前视野前方）"
+                ? "面板固定在摄像机所在的世界空间中，转头时面板保持在世界中相对固定，打开窗口时自动锚定在当前视野前方。"
                 : "面板固定在头显视野中的相对位置，玩家转头时面板随视野同步移动";
             color: Theme.text-muted;
             font-size: 12px;
@@ -424,6 +426,28 @@ export component VrPage inherits VerticalLayout {
                 text: root.steamvr-connected
                     ? "开启后，启动 SteamVR 时会自动启动 VRCMuteHelper（与 SteamVR 启动叠加界面列表同步）"
                     : "请先启动 SteamVR 后即可在此开启或关闭自动启动";
+                color: Theme.text-muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: #253044;
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+
+            MaterialCheckBox {
+                checked: root.vr-auto-open-huds;
+                label: "启动时自动打开 Speak 窗口和 Translate 窗口";
+                toggled => { root.toggle-vr-auto-open-huds(); }
+            }
+
+            Text {
+                text: "开启后，进入 VR 模式时会自动显示 Speak 与 Translate 窗口；关闭后需通过手柄绑定手动打开。";
                 color: Theme.text-muted;
                 font-size: 12px;
                 wrap: word-wrap;

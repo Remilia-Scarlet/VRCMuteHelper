@@ -14,6 +14,7 @@ export component DesktopPage inherits VerticalLayout {
     in-out property <float> desktop-opacity: 0.90;
     in property <string> desktop-opacity-text: "90%";
     in-out property <bool> desktop-always-on-top: true;
+    in-out property <bool> desktop-auto-open-huds: true;
     in property <int> desktop-edit-translate-mode;
 
     callback toggle-desktop-hud(int);
@@ -22,6 +23,7 @@ export component DesktopPage inherits VerticalLayout {
     callback reset-desktop-hotkeys;
     callback desktop-opacity-changed(float);
     callback toggle-desktop-always-on-top;
+    callback toggle-desktop-auto-open-huds;
     callback desktop-edit-translate-mode-changed(int);
     callback reset-desktop-window(int);
 
@@ -451,6 +453,28 @@ export component DesktopPage inherits VerticalLayout {
             color: Theme.text-muted;
             font-size: 12px;
             wrap: word-wrap;
+        }
+    }
+
+    // Startup Settings GroupBox
+    GroupBox {
+        title: "启动设置";
+
+        VerticalLayout {
+            spacing: 4px;
+
+            MaterialCheckBox {
+                checked: root.desktop-auto-open-huds;
+                label: "启动时自动打开 Speak 窗口和 Translate 窗口";
+                toggled => { root.toggle-desktop-auto-open-huds(); }
+            }
+
+            Text {
+                text: "开启后，进入桌面模式时会自动显示 Speak 与 Translate 悬浮窗；关闭后可通过快捷键或控制台打开。";
+                color: Theme.text-muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
         }
     }
 }
