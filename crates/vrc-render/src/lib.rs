@@ -375,13 +375,20 @@ mod tests {
             "resized settings window must fill entire new viewport cleanly"
         );
 
-        // Switching to Tab 2 ("VR模式设置") and Tab 3 ("桌面模式设置") must redraw cleanly.
+        // Switching to Tab 2 ("VR模式设置"), Tab 3 ("桌面模式设置"), and Tab 4 ("关于") must redraw cleanly.
         settings.ui.set_active_tab(3);
         let tab3_frame = settings
             .surface
             .render_if_needed()
             .expect("switching to Desktop Mode Settings tab should trigger redraw");
         assert_eq!(tab3_frame.len(), 917 * 683 * 4);
+
+        settings.ui.set_active_tab(4);
+        let tab4_frame = settings
+            .surface
+            .render_if_needed()
+            .expect("switching to About tab should trigger redraw");
+        assert_eq!(tab4_frame.len(), 917 * 683 * 4);
     }
 
     #[test]
@@ -781,5 +788,93 @@ mod tests {
         settings.surface.inject_pointer_released(94.0, 688.0);
         assert_eq!(open_hits.get(), 1);
         assert_eq!(drag_hits.get(), 0);
+    }
+
+    #[test]
+    fn settings_about_tab_switches_from_last_sidebar_item_cancels_recording_and_copies_qq_group() {
+        use std::cell::Cell;
+        let _ = VrcSlintPlatform::install();
+
+        let mut settings = SettingsWindowHost::new(840, 720).expect("create SettingsWindowHost");
+        settings.ui.set_active_tab(3);
+        settings.ui.set_desktop_recording_slot(1);
+        let _ = settings.surface.render_if_needed();
+
+        let cancel_slot = Rc::new(Cell::new(99i32));
+        let copy_hits = Rc::new(Cell::new(0u32));
+        let drag_hits = Rc::new(Cell::new(0u32));
+        {
+            let slot = Rc::clone(&cancel_slot);
+            settings.ui.on_start_hotkey_record(move |s| slot.set(s));
+        }
+        {
+            let c = Rc::clone(&copy_hits);
+            settings
+                .ui
+                .on_copy_qq_group_clicked(move || c.set(c.get() + 1));
+        }
+        {
+            let d = Rc::clone(&drag_hits);
+            settings
+                .ui
+                .on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+
+        // Click directly on the 5th sidebar nav item ("关于"):
+        // Tab 1 center is at y = 144px and each SidebarNavItem is 44px tall, so Tab 4 sits at ~276px.
+        settings.surface.inject_pointer_moved(80.0, 276.0);
+        settings.surface.inject_pointer_pressed(80.0, 276.0);
+        settings.surface.inject_pointer_released(80.0, 276.0);
+        assert_eq!(
+            settings.ui.get_active_tab(),
+            4,
+            "clicking last sidebar nav item should directly activate About tab (4)"
+        );
+        assert_eq!(cancel_slot.get(), -1, "switching to About tab must cancel active hotkey recording");
+        assert_eq!(drag_hits.get(), 0, "sidebar nav click must not trigger VR drag");
+
+        let about_frame = settings
+            .surface
+            .render_if_needed()
+            .expect("About tab should render cleanly");
+        assert!(about_frame.iter().any(|&b| b != 0));
+
+        // Click the rendered "复制群号" button on the right side of the card via pointer events
+        // and confirm it fires `copy-qq-group-clicked` without leaking to `drag-surface-pressed`.
+        let mut clicked_copy_btn = false;
+        let mut y = 100.0_f32;
+        while y <= 170.0 && !clicked_copy_btn {
+            let mut x = 680.0_f32;
+            while x <= 770.0 {
+                let before_copy = copy_hits.get();
+                let before_drag = drag_hits.get();
+                settings.surface.inject_pointer_moved(x, y);
+                settings.surface.inject_pointer_pressed(x, y);
+                settings.surface.inject_pointer_released(x, y);
+                if copy_hits.get() > before_copy {
+                    assert_eq!(
+                        drag_hits.get(),
+                        before_drag,
+                        "clicking copy button must not trigger VR drag"
+                    );
+                    clicked_copy_btn = true;
+                    break;
+                }
+                x += 24.0;
+            }
+            y += 14.0;
+        }
+        assert!(clicked_copy_btn, "rendered copy QQ group button should be clickable");
+
+        // Clicking empty space below the About card must still fall through to VR panel drag.
+        let drag_before_empty = drag_hits.get();
+        settings.surface.inject_pointer_moved(500.0, 400.0);
+        settings.surface.inject_pointer_pressed(500.0, 400.0);
+        settings.surface.inject_pointer_released(500.0, 400.0);
+        assert_eq!(
+            drag_hits.get(),
+            drag_before_empty + 1,
+            "empty space on About tab must still allow VR drag-surface-pressed"
+        );
     }
 }

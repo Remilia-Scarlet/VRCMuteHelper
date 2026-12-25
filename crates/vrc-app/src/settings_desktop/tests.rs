@@ -8,7 +8,8 @@ use vrc_core::{
 use vrc_render::{Model, SettingsWindowHost, VrcSlintPlatform};
 
 use super::{
-    audio, bindings, models, usage, ActionQueue, ConfigSave, SettingsAction, SettingsChange,
+    audio, bind_about_callbacks, bindings, models, usage, ActionQueue, ConfigSave, SettingsAction,
+    SettingsChange,
 };
 
 fn offscreen_settings() -> SettingsWindowHost {
@@ -254,4 +255,34 @@ fn unavailable_device_and_blank_process_do_not_corrupt_audio_selection() {
     assert_eq!(config.borrow().audio.microphone_device, "USB Mic");
     ui.invoke_save_audio_clicked();
     assert_eq!(config.borrow().audio, AudioConfig::default());
+}
+
+#[test]
+fn about_tab_copy_qq_group_reports_clipboard_success_and_failure() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    let copied = Rc::new(RefCell::new(Vec::<String>::new()));
+    let should_succeed = Rc::new(std::cell::Cell::new(true));
+
+    bind_about_callbacks(ui, {
+        let copied = Rc::clone(&copied);
+        let should_succeed = Rc::clone(&should_succeed);
+        move |text| {
+            copied.borrow_mut().push(text.to_string());
+            should_succeed.get()
+        }
+    });
+
+    ui.set_active_tab(4);
+    ui.invoke_copy_qq_group_clicked();
+    assert_eq!(copied.borrow().as_slice(), ["1138981290"]);
+    assert_eq!(ui.get_status_banner_level(), 1);
+    assert!(ui.get_status_banner().contains("1138981290"));
+
+    should_succeed.set(false);
+    ui.invoke_copy_qq_group_clicked();
+    assert_eq!(copied.borrow().as_slice(), ["1138981290", "1138981290"]);
+    assert_eq!(ui.get_status_banner_level(), 3);
+    assert!(ui.get_status_banner().contains("失败"));
+    assert!(ui.get_status_banner().contains("1138981290"));
 }

@@ -162,22 +162,22 @@ mod imp {
         }
     }
 
-    pub fn set_text(text: &str) {
+    pub fn try_set_text(text: &str) -> bool {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let Some(byte_len) = wide.len().checked_mul(std::mem::size_of::<u16>()) else {
-            return;
+            return false;
         };
 
         let Some(_clipboard) = ClipboardGuard::open() else {
-            return;
+            return false;
         };
         // SAFETY: Clipboard is open on the current thread.
         if unsafe { EmptyClipboard() }.is_err() {
-            return;
+            return false;
         }
         // SAFETY: Allocates a moveable global memory object of `byte_len` bytes.
         let Ok(hglobal) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }) else {
-            return;
+            return false;
         };
 
         let copied = {
@@ -197,7 +197,7 @@ mod imp {
             unsafe {
                 let _ = GlobalFree(Some(hglobal));
             }
-            return;
+            return false;
         }
 
         // SAFETY: `hglobal` is unlocked and contains a NUL-terminated UTF-16 string.
@@ -207,7 +207,10 @@ mod imp {
             unsafe {
                 let _ = GlobalFree(Some(hglobal));
             }
+            return false;
         }
+
+        true
     }
 }
 
@@ -217,7 +220,9 @@ mod imp {
         None
     }
 
-    pub fn set_text(_text: &str) {}
+    pub fn try_set_text(_text: &str) -> bool {
+        false
+    }
 }
 
 /// Read UTF-16 text from the system clipboard (`CF_UNICODETEXT`).
@@ -225,7 +230,15 @@ pub fn get_text() -> Option<String> {
     imp::get_text()
 }
 
-/// Write UTF-16 text to the system clipboard (`CF_UNICODETEXT`).
+/// Write UTF-16 text to the system clipboard (`CF_UNICODETEXT`), returning whether it succeeded.
+///
+/// Returns `false` if the clipboard cannot be opened (e.g. locked by another process), allocation
+/// fails, or `SetClipboardData` rejects the handle.
+pub fn try_set_text(text: &str) -> bool {
+    imp::try_set_text(text)
+}
+
+/// Write UTF-16 text to the system clipboard (`CF_UNICODETEXT`), ignoring transient failures.
 pub fn set_text(text: &str) {
-    imp::set_text(text);
+    let _ = imp::try_set_text(text);
 }

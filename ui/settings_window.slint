@@ -4,6 +4,7 @@ import { ModelsPage } from "settings/models_page.slint";
 import { AudioPage } from "settings/audio_page.slint";
 import { VrPage } from "settings/vr_page.slint";
 import { DesktopPage } from "settings/desktop_page.slint";
+import { AboutPage } from "settings/about_page.slint";
 import { ApiKeyTutorialDialog } from "settings/api_key_tutorial_dialog.slint";
 import { TranslateModeDialog } from "settings/translate_mode_dialog.slint";
 import { BindingHelpDialog } from "settings/binding_help_dialog.slint";
@@ -26,7 +27,7 @@ export component SettingsWindow inherits Window {
     in property <string> config-path: "";
     in-out property <string> status-banner: "";
     in-out property <int> status-banner-level: 0; // 0=neutral, 1=ok, 3=err
-    in-out property <int> active-tab: 0; // 0=models, 1=audio-vad, 2=vr-mode, 3=desktop-mode
+    in-out property <int> active-tab: 0; // 0=models, 1=audio-vad, 2=vr-mode, 3=desktop-mode, 4=about
 
     // Auto-update badge & download progress dialog
     in property <bool> update-available: false;
@@ -141,6 +142,7 @@ export component SettingsWindow inherits Window {
     callback toggle-desktop-always-on-top <=> desktop-page.toggle-desktop-always-on-top;
     callback desktop-edit-translate-mode-changed(int);
     callback reset-desktop-window <=> desktop-page.reset-desktop-window;
+    callback copy-qq-group-clicked <=> about-page.copy-qq-group-clicked;
     callback close-vr-overlay;
     callback drag-surface-pressed;
     callback update-badge-clicked;
@@ -291,6 +293,18 @@ export component SettingsWindow inherits Window {
                     }
                 }
 
+                SidebarNavItem {
+                    label: "关于";
+                    active: root.active-tab == 4;
+                    clicked => {
+                        if (root.desktop-recording-slot != -1) {
+                            root.start-hotkey-record(-1);
+                        }
+                        root.active-tab = 4;
+                        body-flick.content-y = 0px;
+                    }
+                }
+
                 // Empty flexible space (drags VR overlay when pressed)
                 Rectangle {
                     vertical-stretch: 1;
@@ -389,7 +403,8 @@ export component SettingsWindow inherits Window {
                     text: root.active-tab == 0 ? "模型设置"
                         : root.active-tab == 1 ? "音频设置"
                         : root.active-tab == 2 ? "VR 模式设置"
-                        : "桌面模式设置";
+                        : root.active-tab == 3 ? "桌面模式设置"
+                        : "关于";
                     color: Theme.text-primary;
                     font-size: 22px;
                     font-weight: 700;
@@ -444,7 +459,8 @@ export component SettingsWindow inherits Window {
                     content-height: root.active-tab == 0 ? models-page.preferred-height
                         : root.active-tab == 1 ? audio-page.preferred-height
                         : root.active-tab == 2 ? vr-page.preferred-height
-                        : desktop-page.preferred-height;
+                        : root.active-tab == 3 ? desktop-page.preferred-height
+                        : about-page.preferred-height;
 
                     models-page := ModelsPage {
                         visible: root.active-tab == 0;
@@ -483,6 +499,11 @@ export component SettingsWindow inherits Window {
                         desktop-edit-translate-mode-changed(idx) => { root.desktop-edit-translate-mode-changed(idx); }
                         start-hotkey-record(slot) => { root.start-hotkey-record(slot); }
                     }
+
+                    about-page := AboutPage {
+                        visible: root.active-tab == 4;
+                        width: body-flick.width;
+                    }
                 }
 
                 body-sb := ScrollbarTrack {
@@ -502,6 +523,7 @@ export component SettingsWindow inherits Window {
 
             // Bottom footer action bar
             HorizontalLayout {
+                min-height: 36px;
                 spacing: 10px;
                 alignment: space-between;
 

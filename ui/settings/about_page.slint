@@ -1,0 +1,52 @@
+import { Theme } from "../theme.slint";
+import { GroupBox, ActionButton } from "../components/settings_controls.slint";
+
+export component AboutPage inherits VerticalLayout {
+    callback copy-qq-group-clicked;
+
+    spacing: 14px;
+
+    GroupBox {
+        title: "反馈与交流";
+
+        Rectangle {
+            border-radius: 6px;
+            background: #0d1320;
+            border-width: 1px;
+            border-color: Theme.border-color;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 14px;
+                padding-bottom: 14px;
+                spacing: 12px;
+                alignment: space-between;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "如有使用建议或意见，请加QQ群1138981290~";
+                    color: Theme.text-primary;
+                    font-size: 14px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    ActionButton {
+                        width: 92px;
+                        height: 34px;
+                        label: "复制群号";
+                        base-color: #1c324a;
+                        hover-color: #254466;
+                        label-color: #7dd3fc;
+                        clicked => { root.copy-qq-group-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -24,7 +24,7 @@ tracing.workspace = true
 vrc-audio.workspace = true
 vrc-core.workspace = true
 vrc-openvr.workspace = true
-vrc-platform = { workspace = true, features = ["proxy", "win32-ui"] }
+vrc-platform = { workspace = true, features = ["clipboard", "proxy", "win32-ui"] }
 vrc-render.workspace = true
 vrc-speech.workspace = true
 

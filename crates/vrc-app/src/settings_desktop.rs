@@ -10,7 +10,9 @@ use vrc_core::{
     UsageSnapshot, WindowAnchorMode,
 };
 use vrc_openvr::SteamVrBindingSnapshot;
-use vrc_render::{ComponentHandle, Key, OffscreenSurface, SettingsWindowHost, SharedString};
+use vrc_render::{
+    ComponentHandle, Key, OffscreenSurface, SettingsWindow, SettingsWindowHost, SharedString,
+};
 
 use crate::config_save::ConfigSave;
 use crate::settings_actions::SettingsChange;
@@ -35,6 +37,34 @@ type ActionQueue = Rc<RefCell<Vec<SettingsAction>>>;
 
 const DEFAULT_SETTINGS_W: u32 = 840;
 const DEFAULT_SETTINGS_H: u32 = 720;
+
+/// QQ group number displayed on the About tab for user feedback and suggestions.
+const FEEDBACK_QQ_GROUP: &str = "1138981290";
+
+/// Bind the About tab's copy-QQ-group button using an injectable clipboard writer so tests can
+/// verify both success and failure banner updates without modifying the host clipboard.
+pub(super) fn bind_about_callbacks(
+    ui: &SettingsWindow,
+    copy_text: impl Fn(&str) -> bool + 'static,
+) {
+    let ui_weak = ui.as_weak();
+    ui.on_copy_qq_group_clicked(move || {
+        let copied = copy_text(FEEDBACK_QQ_GROUP);
+        if let Some(ui) = ui_weak.upgrade() {
+            if copied {
+                ui.set_status_banner(
+                    format!("已复制 QQ 群号 {FEEDBACK_QQ_GROUP} 到剪贴板").into(),
+                );
+                ui.set_status_banner_level(1);
+            } else {
+                ui.set_status_banner(
+                    format!("复制 QQ 群号失败，请手动输入 {FEEDBACK_QQ_GROUP}").into(),
+                );
+                ui.set_status_banner_level(3);
+            }
+        }
+    });
+}
 
 /// Actions emitted by the desktop settings window for the main VR / desktop / preview loop to apply live.
 #[derive(Debug, Clone)]
@@ -134,6 +164,7 @@ impl DesktopSettingsHost {
             &speak_visible,
             &translate_visible,
         );
+        bind_about_callbacks(&host.ui, vrc_platform::clipboard::try_set_text);
 
         // Callback: Background empty-space press (used by VR unified click+drag interaction)
         let drag_surface_pressed = Rc::new(Cell::new(false));

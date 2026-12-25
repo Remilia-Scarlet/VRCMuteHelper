@@ -91,6 +91,13 @@ const SCENES: &[SceneSpec] = &[
         description: "控制台 - 桌面模式设置（悬浮窗控制、快捷键、置顶与透明度）",
     },
     SceneSpec {
+        name: "settings_about",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 关于（使用建议与意见反馈 QQ 群）",
+    },
+    SceneSpec {
         name: "settings_usage_dialog",
         group: "settings",
         default_w: 840,
@@ -371,6 +378,11 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             let mut host = build_populated_settings(w, h);
             host.ui.set_active_tab(3);
             host.surface.render_if_needed().expect("render settings_desktop").to_vec()
+        }
+        "settings_about" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(4);
+            host.surface.render_if_needed().expect("render settings_about").to_vec()
         }
         "settings_usage_dialog" => {
             let mut host = build_populated_settings(w, h);
