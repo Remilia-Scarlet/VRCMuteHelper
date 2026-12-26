@@ -5,6 +5,8 @@
 //! preserving headings, nested unordered/ordered lists, bold/italic/strike,
 //! inline code, external links, block quotes, horizontal rules, and code blocks.
 
+use super::max_backtick_run;
+
 #[derive(Debug, Clone, Copy)]
 enum ListKind {
     Unordered,
@@ -103,6 +105,38 @@ pub fn html_to_markdown(html: &str) -> String {
                 continue;
             }
 
+            // Inside `<pre>`, ignore inner HTML tags except `</pre>`, `<br>`, and an
+            // enclosing `</blockquote>` so syntax spans or embedded tags never inject
+            // Markdown markers while malformed unclosed `<pre>` still recovers.
+            if is_in_pre(&inline_stack) && !(is_closing && tag_name == "blockquote") {
+                match (is_closing, tag_name.as_str()) {
+                    (true, "pre") => {
+                        if let Some(frame) =
+                            pop_matching_frame(&mut inline_stack, |k| matches!(k, InlineKind::Pre))
+                        {
+                            let target = current_output_mut(&mut out, &mut inline_stack);
+                            let code = frame.buf.trim_matches(['\r', '\n']);
+                            if !code.is_empty() {
+                                ensure_blank_line(target);
+                                let fence = "`".repeat(max_backtick_run(code).max(2) + 1);
+                                target.push_str(&fence);
+                                target.push('\n');
+                                target.push_str(code);
+                                target.push('\n');
+                                target.push_str(&fence);
+                                target.push_str("\n\n");
+                            }
+                        }
+                    }
+                    (false, "br") => {
+                        let target = current_output_mut(&mut out, &mut inline_stack);
+                        target.push('\n');
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             match (is_closing, tag_name.as_str()) {
                 (false, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
                     let target = current_output_mut(&mut out, &mut inline_stack);
@@ -198,11 +232,8 @@ pub fn html_to_markdown(html: &str) -> String {
                 }
 
                 (false, "br") => {
-                    let in_pre = is_in_pre(&inline_stack);
                     let target = current_output_mut(&mut out, &mut inline_stack);
-                    if in_pre {
-                        target.push('\n');
-                    } else if !target.ends_with('\n') {
+                    if !target.ends_with('\n') {
                         target.push(' ');
                     }
                 }
@@ -214,7 +245,7 @@ pub fn html_to_markdown(html: &str) -> String {
                     li_just_opened = false;
                 }
 
-                (false, "blockquote") => {
+                (false, "blockquote") if !is_self_closing => {
                     in_heading = false;
                     inline_stack.push(InlineFrame {
                         kind: InlineKind::Quote,
@@ -243,31 +274,13 @@ pub fn html_to_markdown(html: &str) -> String {
                     }
                 }
 
-                (false, "pre") => {
+                (false, "pre") if !is_self_closing => {
                     in_heading = false;
                     inline_stack.push(InlineFrame {
                         kind: InlineKind::Pre,
                         buf: String::new(),
                     });
                     li_just_opened = false;
-                }
-                (true, "pre") => {
-                    if let Some(frame) =
-                        pop_matching_frame(&mut inline_stack, |k| matches!(k, InlineKind::Pre))
-                    {
-                        let target = current_output_mut(&mut out, &mut inline_stack);
-                        let code = frame.buf.trim_matches('\n');
-                        if !code.is_empty() {
-                            ensure_blank_line(target);
-                            let fence = "`".repeat(max_backtick_run(code).max(2) + 1);
-                            target.push_str(&fence);
-                            target.push('\n');
-                            target.push_str(code);
-                            target.push('\n');
-                            target.push_str(&fence);
-                            target.push_str("\n\n");
-                        }
-                    }
                 }
 
                 (false, "strong" | "b") if !is_self_closing && !in_heading => {
@@ -375,7 +388,11 @@ pub fn html_to_markdown(html: &str) -> String {
                                 _ => None,
                             };
                             let is_external = href.as_deref().is_some_and(|u| {
-                                u.starts_with("https://") || u.starts_with("http://")
+                                u.len() >= 7
+                                    && (u.get(..8)
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                                        || u.get(..7)
+                                            .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
                             });
                             if is_external && !in_heading {
                                 target.push('[');
@@ -444,23 +461,6 @@ pub fn html_to_markdown(html: &str) -> String {
 
 fn is_in_pre(stack: &[InlineFrame]) -> bool {
     stack.iter().any(|f| matches!(f.kind, InlineKind::Pre))
-}
-
-/// Return the length of the longest contiguous run of `` ` `` characters in `s`.
-fn max_backtick_run(s: &str) -> usize {
-    let mut best = 0usize;
-    let mut cur = 0usize;
-    for b in s.bytes() {
-        if b == b'`' {
-            cur += 1;
-            if cur > best {
-                best = cur;
-            }
-        } else {
-            cur = 0;
-        }
-    }
-    best
 }
 
 fn current_output_mut<'a>(out: &'a mut String, stack: &'a mut [InlineFrame]) -> &'a mut String {
@@ -787,5 +787,20 @@ mod tests {
         assert_eq!(blocks.len(), 2, "{blocks:?}");
         assert_eq!(blocks[0].plain_text, "Use a `` b and `edge`");
         assert_eq!(blocks[1].plain_text, "```\ncode\n```");
+    }
+
+    #[test]
+    fn pre_ignores_embedded_inline_tags_and_handles_crlf_and_uppercase_https_links() {
+        let html = r#"<p><a href="HTTPS://example.com/docs">Docs</a></p><pre><code>\r\n<b>raw</b> <a href="https://example.com">url</a>\r\n</code></pre>"#
+            .replace(r"\r\n", "\r\n");
+        let md = html_to_markdown(&html);
+        assert!(md.contains("[Docs](HTTPS://example.com/docs)"), "{md}");
+        assert!(md.contains("```\nraw url\n```"), "{md}");
+    }
+
+    #[test]
+    fn self_closing_pre_and_blockquote_do_not_leak_block_modes() {
+        let html = "<pre/><blockquote/><p>hello   <strong>world</strong></p>";
+        assert_eq!(html_to_markdown(html), "hello **world**");
     }
 }

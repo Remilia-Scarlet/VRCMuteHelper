@@ -24,10 +24,11 @@ pub(super) fn apply_update_snapshot_to_ui(
     ui.set_update_latest_version(snap.latest_version.as_deref().unwrap_or("").into());
     ui.set_update_progress(snap.progress_ratio());
     ui.set_update_status_text(snap.progress_text().into());
-    let mut cached = rendered_notes.borrow_mut();
-    if cached.as_deref() != Some(snap.release_notes.as_str()) {
-        ui.set_update_release_note_blocks(build_markdown_model(&snap.release_notes));
-        *cached = Some(snap.release_notes.clone());
+    let should_rebuild = rendered_notes.borrow().as_deref() != Some(snap.release_notes.as_str());
+    if should_rebuild {
+        let model = build_markdown_model(&snap.release_notes);
+        *rendered_notes.borrow_mut() = Some(snap.release_notes.clone());
+        ui.set_update_release_note_blocks(model);
     }
     ui.set_update_badge_text("有新版本".into());
 }
