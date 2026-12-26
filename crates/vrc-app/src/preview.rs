@@ -33,7 +33,10 @@ use crate::hud_layout::{
     speak_display_layout, speak_pose_from_cfg, translate_pose_from_cfg,
 };
 #[cfg(windows)]
-use crate::{speak_input::SpeakInput, vr_keyboard::VrKeyboard, HudSignals};
+use crate::{UiSession, speak_input::SpeakInput, vr_keyboard::VrKeyboard};
+#[cfg(windows)]
+use vrc_openvr::IntersectionHit;
+
 /// Sample subtitles cycled when pressing `Space` in preview mode.
 fn extra_sample_subtitles() -> Vec<SubtitleItem> {
     vec![
@@ -72,73 +75,134 @@ fn extra_sample_subtitles() -> Vec<SubtitleItem> {
     ]
 }
 
+/// Drive the headset-free preview with real speech controllers and simulated VR input.
 #[cfg(windows)]
 pub(crate) fn run(
-    mut session: crate::UiSession<'_>,
-    mut speak_pose: WindowPose,
-    mut translate_pose: WindowPose,
+    session: UiSession<'_>,
+    speak_pose: WindowPose,
+    translate_pose: WindowPose,
 ) -> Result<()> {
-    let crate::UiSession {
-        save,
-        ref mut speak_hud,
-        ref mut translate_hud,
-        signals,
-        speak_ctrl,
-        translate_ctrl,
-        ref mut desktop_settings,
-    } = session;
-    let cur_speak_pose = &mut speak_pose;
-    let cur_translate_pose = &mut translate_pose;
-    desktop_settings.set_banner("桌面 3D 预览已联动：调整坐标或保存 Key 将实时生效", 0);
-    let HudSignals {
-        speak_visible,
-        translate_visible,
-        settings_btn_clicked,
-        speak_drag_pressed,
-        translate_drag_pressed,
-        ..
-    } = signals;
-    let title = "VRCMuteHelper 桌面预览 | 左键统一交互（点按钮/拖空白/拉边缩放） · 滚轮远近 · [1]Speak [2]Translate [Space]+字幕 [O]原文 [R]重置";
-    let mut window = win32_host::PreviewWindow::create(1280, 720, title)?;
-    let (init_w, init_h) = window.client_size();
-    let mut compositor = DesktopCompositor::new(init_w, init_h);
+    PreviewLoop::new(session, speak_pose, translate_pose)?.run();
+    Ok(())
+}
 
-    let mut input = SpeakInput::new(speak_hud, speak_ctrl.command_sender(), save);
-    let mut keyboard = VrKeyboard::new(speak_hud);
-    let mut vr_keyboard_open = save.config().windows.vr_keyboard_default_open;
-    let mut applied_speak_vis = *speak_visible.borrow();
-    speak_hud.ui.set_vr_keyboard_open(vr_keyboard_open);
-    let _ = maybe_resize_speak_surface_for_layout(
-        &mut speak_hud.surface,
-        cur_speak_pose,
-        vr_keyboard_open,
-        1,
-    );
+#[cfg(windows)]
+struct PreviewLoop<'a> {
+    pointer: PreviewPointer,
+    keyboard: VrKeyboard,
+    input: SpeakInput,
+    chatbox_preview: ChatboxPreviewHost,
+    compositor: DesktopCompositor,
+    window: win32_host::PreviewWindow,
+    session: UiSession<'a>,
+    speak_pose: WindowPose,
+    translate_pose: WindowPose,
+    vr_keyboard_open: bool,
+    applied_speak_vis: bool,
+    scene_dirty: bool,
+    extra_samples: Vec<SubtitleItem>,
+    next_sample_idx: usize,
+}
 
-    // Ensure both HUD surfaces and the bottom-right VRChat Chatbox simulator render their initial frame.
-    let mut chatbox_preview = ChatboxPreviewHost::new(420, 220)?;
-    chatbox_preview
-        .ui
-        .set_max_chars(save.config().osc.max_chars_per_message as i32);
-    let _ = chatbox_preview.surface.render_if_needed();
-    let _ = speak_hud.surface.render_if_needed();
-    let _ = translate_hud.surface.render_if_needed();
+#[cfg(windows)]
+impl<'a> PreviewLoop<'a> {
+    fn new(
+        mut session: UiSession<'a>,
+        speak_pose: WindowPose,
+        translate_pose: WindowPose,
+    ) -> Result<Self> {
+        let save = session.save;
+        let speak_hud = &mut session.speak_hud;
+        let translate_hud = &mut session.translate_hud;
+        session
+            .desktop_settings
+            .set_banner("桌面 3D 预览已联动：调整坐标或保存 Key 将实时生效", 0);
+        let title = "VRCMuteHelper 桌面预览 | 左键统一交互（点按钮/拖空白/拉边缩放） · 滚轮远近 · [1]Speak [2]Translate [Space]+字幕 [O]原文 [R]重置";
+        let window = win32_host::PreviewWindow::create(1280, 720, title)?;
+        let (init_w, init_h) = window.client_size();
+        let compositor = DesktopCompositor::new(init_w, init_h);
 
-    let mut pointer = PreviewPointer::new();
-    let mut scene_dirty = true;
+        let input = SpeakInput::new(speak_hud, session.speak_ctrl.command_sender(), save);
+        let keyboard = VrKeyboard::new(speak_hud);
+        let vr_keyboard_open = save.config().windows.vr_keyboard_default_open;
+        let applied_speak_vis = *session.signals.speak_visible.borrow();
+        speak_hud.ui.set_vr_keyboard_open(vr_keyboard_open);
+        let _ = maybe_resize_speak_surface_for_layout(
+            &mut speak_hud.surface,
+            &speak_pose,
+            vr_keyboard_open,
+            1,
+        );
 
-    let extra_samples = extra_sample_subtitles();
-    let mut next_sample_idx = 0usize;
+        // Ensure both HUD surfaces and the bottom-right VRChat Chatbox simulator render their initial frame.
+        let mut chatbox_preview = ChatboxPreviewHost::new(420, 220)?;
+        chatbox_preview
+            .ui
+            .set_max_chars(save.config().osc.max_chars_per_message as i32);
+        let _ = chatbox_preview.surface.render_if_needed();
+        let _ = speak_hud.surface.render_if_needed();
+        let _ = translate_hud.surface.render_if_needed();
 
-    info!("Desktop preview mode active (Unified left-click = click/move/resize, Wheel = depth, 1/2/Space/O/R/Esc)");
+        Ok(Self {
+            pointer: PreviewPointer::new(),
+            keyboard,
+            input,
+            chatbox_preview,
+            compositor,
+            window,
+            session,
+            speak_pose,
+            translate_pose,
+            vr_keyboard_open,
+            applied_speak_vis,
+            scene_dirty: true,
+            extra_samples: extra_sample_subtitles(),
+            next_sample_idx: 0,
+        })
+    }
 
-    loop {
-        window.pump_events();
-        if desktop_settings.is_closed() {
-            break;
+    fn run(&mut self) {
+        info!(
+            "Desktop preview mode active (Unified left-click = click/move/resize, Wheel = depth, 1/2/Space/O/R/Esc)"
+        );
+
+        loop {
+            // Preview owns the shared Win32 message pump; Settings consumes its queue only.
+            self.window.pump_events();
+            if self.session.desktop_settings.is_closed()
+                || self.process_settings()
+                || self.window.events().quit
+            {
+                break;
+            }
+            self.process_window_events();
+            let visible = self.visibility();
+            self.poll_sessions(visible);
+            let cursor_hit = self.dispatch_pointer();
+            self.tick_keyboard();
+            self.render(visible, cursor_hit);
+            self.session.save.tick();
+            thread::sleep(Duration::from_millis(16));
         }
-        let mut quit_for_update = false;
-        let settings_actions = desktop_settings.tick(false);
+    }
+
+    fn visibility(&self) -> (bool, bool) {
+        (
+            *self.session.signals.speak_visible.borrow(),
+            *self.session.signals.translate_visible.borrow(),
+        )
+    }
+
+    fn sync_pose_view(&self) {
+        let (speak, translate) = self.visibility();
+        self.session
+            .desktop_settings
+            .sync_pose_view(&self.session.save.config(), speak, translate);
+    }
+
+    /// Stop dispatch immediately when the updater asks the host to exit.
+    fn process_settings(&mut self) -> bool {
+        let settings_actions = self.session.desktop_settings.tick(false);
         for act in settings_actions {
             match act {
                 SettingsAction::AnchorModeChanged(mode) => {
@@ -150,83 +214,53 @@ pub(crate) fn run(
                             "已切换为「相对头显画面固定」（VR 中面板将随头显视野移动）"
                         }
                     };
-                    desktop_settings.set_banner(msg, 1);
-                    scene_dirty = true;
+                    self.session.desktop_settings.set_banner(msg, 1);
+                    self.scene_dirty = true;
                 }
                 SettingsAction::RecenterWorldAnchor => {
-                    desktop_settings.set_banner("桌面预览视角已居中", 1);
-                    scene_dirty = true;
+                    self.session
+                        .desktop_settings
+                        .set_banner("桌面预览视角已居中", 1);
+                    self.scene_dirty = true;
                 }
-                SettingsAction::ResetPose(hud) => {
-                    pointer.cancel_hud(hud);
-                    desktop_settings.reset_vr_pose(hud);
-                    {
-                        let cfg = save.config();
-                        match hud {
-                            HudKind::Speak => {
-                                *cur_speak_pose = speak_pose_from_cfg(&cfg);
-                                maybe_resize_speak_surface_for_layout(
-                                    &mut speak_hud.surface,
-                                    cur_speak_pose,
-                                    vr_keyboard_open,
-                                    1,
-                                );
-                            }
-                            HudKind::Translate => {
-                                *cur_translate_pose = translate_pose_from_cfg(&cfg);
-                                maybe_resize_surface_for_pose(
-                                    &mut translate_hud.surface,
-                                    cur_translate_pose,
-                                    1,
-                                );
-                            }
-                            HudKind::Settings => {}
-                        }
-                    }
-                    desktop_settings.sync_pose_view(
-                        &save.config(),
-                        *speak_visible.borrow(),
-                        *translate_visible.borrow(),
-                    );
-                    desktop_settings.persist_and_report("已重置所选 VR 窗口坐标并生效");
-                    scene_dirty = true;
-                }
+                SettingsAction::ResetPose(hud) => self.reset_pose(hud),
                 SettingsAction::OpenSteamVrBindings => {
-                    desktop_settings.set_banner(
+                    self.session.desktop_settings.set_banner(
                         "桌面预览模式未连接 SteamVR，请启动 SteamVR 后打开绑定页面",
                         0,
                     );
                 }
                 SettingsAction::ToggleSteamVrAutoLaunch => {
-                    desktop_settings.set_banner(
+                    self.session.desktop_settings.set_banner(
                         "桌面预览模式未连接 SteamVR，请启动 SteamVR 后设置自动启动",
                         0,
                     );
                 }
                 SettingsAction::Change(change) => {
-                    change.apply(speak_ctrl, translate_ctrl, translate_hud, desktop_settings);
-                    scene_dirty = true;
+                    change.apply(
+                        self.session.speak_ctrl,
+                        self.session.translate_ctrl,
+                        &self.session.translate_hud,
+                        &self.session.desktop_settings,
+                    );
+                    self.scene_dirty = true;
                 }
                 SettingsAction::ToggleDesktopHud(hud) => {
                     match hud {
                         HudKind::Speak => {
-                            let mut v = speak_visible.borrow_mut();
+                            let mut v = self.session.signals.speak_visible.borrow_mut();
                             *v = !*v;
                         }
                         HudKind::Translate => {
-                            let mut v = translate_visible.borrow_mut();
+                            let mut v = self.session.signals.translate_visible.borrow_mut();
                             *v = !*v;
                         }
                         HudKind::Settings => {
-                            desktop_settings.bring_to_front();
+                            self.session.desktop_settings.bring_to_front();
                         }
                     }
-                    scene_dirty = true;
-                    desktop_settings.sync_pose_view(
-                        &save.config(),
-                        *speak_visible.borrow(),
-                        *translate_visible.borrow(),
-                    );
+                    self.scene_dirty = true;
+                    self.sync_pose_view();
                 }
                 SettingsAction::DesktopHotkeyRecordingChanged(_)
                 | SettingsAction::DesktopHotkeysChanged
@@ -234,14 +268,18 @@ pub(crate) fn run(
                 | SettingsAction::DesktopAlwaysOnTopChanged(_) => {}
 
                 SettingsAction::DesktopEditTranslateModeChanged(mode) => {
-                    crate::settings_actions::apply_edit_mode(mode, speak_ctrl, desktop_settings)
+                    crate::settings_actions::apply_edit_mode(
+                        mode,
+                        self.session.speak_ctrl,
+                        &self.session.desktop_settings,
+                    )
                 }
                 SettingsAction::VrKeyboardDefaultOpenChanged(enabled) => {
-                    if *speak_visible.borrow() {
-                        vr_keyboard_open = enabled;
-                        scene_dirty = true;
+                    if *self.session.signals.speak_visible.borrow() {
+                        self.vr_keyboard_open = enabled;
+                        self.scene_dirty = true;
                     }
-                    desktop_settings.set_banner(
+                    self.session.desktop_settings.set_banner(
                         if enabled {
                             "已开启：打开 Speak 窗口时默认展开 VR 虚拟键盘"
                         } else {
@@ -251,260 +289,323 @@ pub(crate) fn run(
                     );
                 }
                 SettingsAction::ResetDesktopWindow(hud) => {
-                    desktop_settings.reset_inactive_desktop_window(hud);
+                    self.session
+                        .desktop_settings
+                        .reset_inactive_desktop_window(hud);
                 }
                 SettingsAction::CloseVrOverlay => {}
                 SettingsAction::QuitForUpdate => {
                     info!("Exiting preview mode to apply downloaded update");
-                    quit_for_update = true;
-                    break;
+                    return true;
                 }
             }
         }
-        if quit_for_update {
-            break;
+        if self.session.signals.settings_btn_clicked.take() {
+            self.session.desktop_settings.bring_to_front();
         }
+        false
+    }
 
-        if *settings_btn_clicked.borrow() {
-            *settings_btn_clicked.borrow_mut() = false;
-            desktop_settings.bring_to_front();
+    fn reset_pose(&mut self, hud: HudKind) {
+        self.pointer.cancel_hud(hud);
+        self.session.desktop_settings.reset_vr_pose(hud);
+        {
+            let cfg = self.session.save.config();
+            match hud {
+                HudKind::Speak => {
+                    self.speak_pose = speak_pose_from_cfg(&cfg);
+                    maybe_resize_speak_surface_for_layout(
+                        &mut self.session.speak_hud.surface,
+                        &self.speak_pose,
+                        self.vr_keyboard_open,
+                        1,
+                    );
+                }
+                HudKind::Translate => {
+                    self.translate_pose = translate_pose_from_cfg(&cfg);
+                    maybe_resize_surface_for_pose(
+                        &mut self.session.translate_hud.surface,
+                        &self.translate_pose,
+                        1,
+                    );
+                }
+                HudKind::Settings => {}
+            }
         }
+        self.sync_pose_view();
+        self.session
+            .desktop_settings
+            .persist_and_report("已重置所选 VR 窗口坐标并生效");
+        self.scene_dirty = true;
+    }
 
-        let ev = window.events();
-        if ev.quit {
-            break;
-        }
-
+    fn process_window_events(&mut self) {
+        let ev = self.window.events();
         if let Some((w, h)) = ev.resized.take() {
-            compositor.resize(w, h);
-            scene_dirty = true;
+            self.compositor.resize(w, h);
+            self.scene_dirty = true;
         }
 
-        if ev.toggle_speak {
-            ev.toggle_speak = false;
-            let visible = !*speak_visible.borrow();
-            *speak_visible.borrow_mut() = visible;
+        if std::mem::take(&mut ev.toggle_speak) {
+            let visible = !*self.session.signals.speak_visible.borrow();
+            *self.session.signals.speak_visible.borrow_mut() = visible;
             if !visible {
-                pointer.cancel_hud(HudKind::Speak);
+                self.pointer.cancel_hud(HudKind::Speak);
             }
-            scene_dirty = true;
+            self.scene_dirty = true;
             info!(visible, "Preview toggled Speak HUD");
-            desktop_settings.sync_pose_view(&save.config(), visible, *translate_visible.borrow());
+            self.session.desktop_settings.sync_pose_view(
+                &self.session.save.config(),
+                visible,
+                *self.session.signals.translate_visible.borrow(),
+            );
         }
-        if ev.toggle_translate {
-            ev.toggle_translate = false;
-            let visible = !*translate_visible.borrow();
-            *translate_visible.borrow_mut() = visible;
+        if std::mem::take(&mut ev.toggle_translate) {
+            let visible = !*self.session.signals.translate_visible.borrow();
+            *self.session.signals.translate_visible.borrow_mut() = visible;
             if !visible {
-                pointer.cancel_hud(HudKind::Translate);
+                self.pointer.cancel_hud(HudKind::Translate);
             }
-            scene_dirty = true;
+            self.scene_dirty = true;
             info!(visible, "Preview toggled Translate HUD");
-            desktop_settings.sync_pose_view(&save.config(), *speak_visible.borrow(), visible);
+            self.session.desktop_settings.sync_pose_view(
+                &self.session.save.config(),
+                *self.session.signals.speak_visible.borrow(),
+                visible,
+            );
         }
-        if ev.push_subtitle {
-            ev.push_subtitle = false;
-            let item = extra_samples[next_sample_idx % extra_samples.len()].clone();
-            next_sample_idx += 1;
-            let max_items = save.config().windows.translate.max_visible_lines.max(2);
-            translate_ctrl.push_preview_sample(item, max_items);
-            scene_dirty = true;
+        if std::mem::take(&mut ev.push_subtitle) {
+            let item = self.extra_samples[self.next_sample_idx % self.extra_samples.len()].clone();
+            self.next_sample_idx += 1;
+            let max_items = self
+                .session
+                .save
+                .config()
+                .windows
+                .translate
+                .max_visible_lines
+                .max(2);
+            self.session
+                .translate_ctrl
+                .push_preview_sample(item, max_items);
+            self.scene_dirty = true;
             info!("Preview appended sample subtitle");
         }
-        if ev.toggle_original {
-            ev.toggle_original = false;
-            let next = !translate_hud.ui.get_show_original();
-            translate_hud.ui.set_show_original(next);
-            save.edit(|cfg| cfg.translate_provider.show_original_text = next);
-            scene_dirty = true;
+        if std::mem::take(&mut ev.toggle_original) {
+            let next = !self.session.translate_hud.ui.get_show_original();
+            self.session.translate_hud.ui.set_show_original(next);
+            self.session
+                .save
+                .edit(|cfg| cfg.translate_provider.show_original_text = next);
+            self.scene_dirty = true;
             info!(
                 show_original = next,
                 "Preview toggled original text visibility"
             );
         }
 
-        if ev.reset_poses {
-            ev.reset_poses = false;
-            pointer.cancel_all();
-            let def = AppConfig::default();
-            *cur_speak_pose = speak_pose_from_cfg(&def);
-            *cur_translate_pose = translate_pose_from_cfg(&def);
-            save.edit(|cfg| {
-                apply_pose_to_cfg(cfg, HudKind::Speak, *cur_speak_pose);
-                apply_pose_to_cfg(cfg, HudKind::Translate, *cur_translate_pose);
-            });
-            maybe_resize_speak_surface_for_layout(
-                &mut speak_hud.surface,
-                cur_speak_pose,
-                vr_keyboard_open,
-                1,
-            );
-            maybe_resize_surface_for_pose(&mut translate_hud.surface, cur_translate_pose, 1);
-            *speak_visible.borrow_mut() = true;
-            *translate_visible.borrow_mut() = true;
-
-            desktop_settings.sync_pose_view(
-                &save.config(),
-                *speak_visible.borrow(),
-                *translate_visible.borrow(),
-            );
-            scene_dirty = true;
-            info!("Preview reset Speak & Translate HUD poses to defaults");
+        if std::mem::take(&mut ev.reset_poses) {
+            self.reset_poses();
         }
+        self.scene_dirty |= std::mem::take(&mut self.window.events().needs_repaint);
+    }
 
-        let pointer_samples = ev.pointer.take_frame();
-        if ev.needs_repaint {
-            ev.needs_repaint = false;
-            scene_dirty = true;
-        }
-        let cur_speak = *speak_visible.borrow();
-        let cur_translate = *translate_visible.borrow();
+    fn reset_poses(&mut self) {
+        self.pointer.cancel_all();
+        let def = AppConfig::default();
+        self.speak_pose = speak_pose_from_cfg(&def);
+        self.translate_pose = translate_pose_from_cfg(&def);
+        self.session.save.edit(|cfg| {
+            apply_pose_to_cfg(cfg, HudKind::Speak, self.speak_pose);
+            apply_pose_to_cfg(cfg, HudKind::Translate, self.translate_pose);
+        });
+        maybe_resize_speak_surface_for_layout(
+            &mut self.session.speak_hud.surface,
+            &self.speak_pose,
+            self.vr_keyboard_open,
+            1,
+        );
+        maybe_resize_surface_for_pose(
+            &mut self.session.translate_hud.surface,
+            &self.translate_pose,
+            1,
+        );
+        *self.session.signals.speak_visible.borrow_mut() = true;
+        *self.session.signals.translate_visible.borrow_mut() = true;
 
-        if cur_speak != applied_speak_vis {
-            applied_speak_vis = cur_speak;
+        self.sync_pose_view();
+        self.scene_dirty = true;
+        info!("Preview reset Speak & Translate HUD poses to defaults");
+    }
+
+    fn poll_sessions(&mut self, (cur_speak, cur_translate): (bool, bool)) {
+        if cur_speak != self.applied_speak_vis {
+            self.applied_speak_vis = cur_speak;
             if cur_speak {
-                vr_keyboard_open = save.config().windows.vr_keyboard_default_open;
-                speak_hud.ui.set_vr_keyboard_open(vr_keyboard_open);
-                input.reset(speak_hud);
-                speak_hud.surface.inject_window_active(true);
+                self.vr_keyboard_open = self.session.save.config().windows.vr_keyboard_default_open;
+                self.session
+                    .speak_hud
+                    .ui
+                    .set_vr_keyboard_open(self.vr_keyboard_open);
+                self.input.reset(&self.session.speak_hud);
+                self.session.speak_hud.surface.inject_window_active(true);
                 let _ = maybe_resize_speak_surface_for_layout(
-                    &mut speak_hud.surface,
-                    cur_speak_pose,
-                    vr_keyboard_open,
+                    &mut self.session.speak_hud.surface,
+                    &self.speak_pose,
+                    self.vr_keyboard_open,
                     1,
                 );
             } else {
-                pointer.cancel_hud(HudKind::Speak);
-                keyboard.hide(speak_hud, &mut input);
+                self.pointer.cancel_hud(HudKind::Speak);
+                self.keyboard.hide(&self.session.speak_hud, &mut self.input);
             }
-            scene_dirty = true;
+            self.scene_dirty = true;
         }
-        scene_dirty |= keyboard.poll_speech(
-            speak_hud,
-            &mut input,
-            speak_ctrl,
+        self.scene_dirty |= self.keyboard.poll_speech(
+            &self.session.speak_hud,
+            &mut self.input,
+            self.session.speak_ctrl,
             cur_speak,
-            vr_keyboard_open,
+            self.vr_keyboard_open,
         );
-        if let Some(sent_text) = speak_ctrl.take_chatbox_sent() {
+        if let Some(sent_text) = self.session.speak_ctrl.take_chatbox_sent() {
             let count = sent_text.chars().count() as i32;
-            chatbox_preview.ui.set_message_text(sent_text.into());
-            chatbox_preview.ui.set_char_count(count);
-            chatbox_preview.ui.set_typing(false);
-            scene_dirty = true;
+            self.chatbox_preview.ui.set_message_text(sent_text.into());
+            self.chatbox_preview.ui.set_char_count(count);
+            self.chatbox_preview.ui.set_typing(false);
+            self.scene_dirty = true;
         }
-        if let Some(typing) = speak_ctrl.take_chatbox_typing() {
-            chatbox_preview.ui.set_typing(typing);
-            scene_dirty = true;
+        if let Some(typing) = self.session.speak_ctrl.take_chatbox_typing() {
+            self.chatbox_preview.ui.set_typing(typing);
+            self.scene_dirty = true;
         }
-        if let Some(snap) = speak_ctrl.take_usage_update() {
-            desktop_settings.update_usage(&snap);
-        }
-
-        translate_ctrl.set_listening(cur_translate);
-        if translate_ctrl.poll_ui(translate_hud) {
-            scene_dirty = true;
-        }
-        if let Some(snap) = translate_ctrl.take_usage_update() {
-            desktop_settings.update_usage(&snap);
+        if let Some(snap) = self.session.speak_ctrl.take_usage_update() {
+            self.session.desktop_settings.update_usage(&snap);
         }
 
+        self.session.translate_ctrl.set_listening(cur_translate);
+        self.scene_dirty |= self
+            .session
+            .translate_ctrl
+            .poll_ui(&self.session.translate_hud);
+        if let Some(snap) = self.session.translate_ctrl.take_usage_update() {
+            self.session.desktop_settings.update_usage(&snap);
+        }
+    }
+
+    /// Dispatch every edge in order; only the last sample supplies the cursor for this frame.
+    fn dispatch_pointer(&mut self) -> Option<IntersectionHit> {
+        let pointer_samples = self.window.events().pointer.take_frame();
         let mut cursor = CursorShape::Arrow;
         let mut cursor_hit = None;
         let mut huds = PreviewHuds {
-            editor: &mut input,
-            keyboard_open: vr_keyboard_open,
-            speak: speak_hud,
-            translate: translate_hud,
-            speak_pose: cur_speak_pose,
-            translate_pose: cur_translate_pose,
-            speak_visible: &speak_visible,
-            translate_visible: &translate_visible,
-            speak_drag_pressed: &speak_drag_pressed,
-            translate_drag_pressed: &translate_drag_pressed,
+            editor: &mut self.input,
+            keyboard_open: self.vr_keyboard_open,
+            speak: &mut self.session.speak_hud,
+            translate: &mut self.session.translate_hud,
+            speak_pose: &mut self.speak_pose,
+            translate_pose: &mut self.translate_pose,
+            speak_visible: &self.session.signals.speak_visible,
+            translate_visible: &self.session.signals.translate_visible,
+            speak_drag_pressed: &self.session.signals.speak_drag_pressed,
+            translate_drag_pressed: &self.session.signals.translate_drag_pressed,
         };
         for sample in pointer_samples {
-            let result = pointer.dispatch(sample, &compositor, &mut huds);
+            let result = self.pointer.dispatch(sample, &self.compositor, &mut huds);
             if let Some((hud, pose)) = result.committed_pose {
-                save.edit(|cfg| apply_pose_to_cfg(cfg, hud, pose));
-                desktop_settings.sync_pose_view(
-                    &save.config(),
-                    *speak_visible.borrow(),
-                    *translate_visible.borrow(),
+                self.session
+                    .save
+                    .edit(|cfg| apply_pose_to_cfg(cfg, hud, pose));
+                self.session.desktop_settings.sync_pose_view(
+                    &self.session.save.config(),
+                    *self.session.signals.speak_visible.borrow(),
+                    *self.session.signals.translate_visible.borrow(),
                 );
             }
-            scene_dirty |= result.dirty;
+            self.scene_dirty |= result.dirty;
             cursor = result.cursor;
             cursor_hit = result.cursor_hit;
         }
-        window.set_cursor_shape(cursor);
+        self.window.set_cursor_shape(cursor);
+        cursor_hit
+    }
 
-        if keyboard.tick(
-            speak_hud,
-            &mut input,
-            *speak_visible.borrow(),
-            &mut vr_keyboard_open,
+    fn tick_keyboard(&mut self) {
+        if self.keyboard.tick(
+            &self.session.speak_hud,
+            &mut self.input,
+            *self.session.signals.speak_visible.borrow(),
+            &mut self.vr_keyboard_open,
         ) {
             maybe_resize_speak_surface_for_layout(
-                &mut speak_hud.surface,
-                cur_speak_pose,
-                vr_keyboard_open,
+                &mut self.session.speak_hud.surface,
+                &self.speak_pose,
+                self.vr_keyboard_open,
                 1,
             );
-            scene_dirty = true;
+            self.scene_dirty = true;
         }
-        window.events().ime_focus_passthrough = keyboard.wants_focus();
-        // Re-render Slint surfaces if dirty
-        if speak_hud.surface.render_if_needed().is_some() {
-            scene_dirty = true;
-        }
-        if translate_hud.surface.render_if_needed().is_some() {
-            scene_dirty = true;
-        }
-        if chatbox_preview.surface.render_if_needed().is_some() {
-            scene_dirty = true;
+        self.window.events().ime_focus_passthrough = self.keyboard.wants_focus();
+    }
+
+    fn render(&mut self, previous: (bool, bool), cursor_hit: Option<IntersectionHit>) {
+        // Always poll each surface, even if a previous one already dirtied the scene.
+        for surface in [
+            &mut self.session.speak_hud.surface,
+            &mut self.session.translate_hud.surface,
+            &mut self.chatbox_preview.surface,
+        ] {
+            self.scene_dirty |= surface.render_if_needed().is_some();
         }
 
         // Visibility may have just changed inside a Slint close-button callback
-        let speak_now = *speak_visible.borrow();
-        let translate_now = *translate_visible.borrow();
-        if speak_now != cur_speak || translate_now != cur_translate {
-            speak_ctrl.set_listening(speak_now, speak_hud);
-            translate_ctrl.set_listening(translate_now);
-            desktop_settings.sync_pose_view(&save.config(), speak_now, translate_now);
-            scene_dirty = true;
+        let (speak_now, translate_now) = self.visibility();
+        if (speak_now, translate_now) != previous {
+            self.session
+                .speak_ctrl
+                .set_listening(speak_now, &self.session.speak_hud);
+            self.session.translate_ctrl.set_listening(translate_now);
+            self.session.desktop_settings.sync_pose_view(
+                &self.session.save.config(),
+                speak_now,
+                translate_now,
+            );
+            self.scene_dirty = true;
         }
 
-        if scene_dirty {
-            scene_dirty = false;
+        if self.scene_dirty {
+            self.scene_dirty = false;
             let (speak_opacity, translate_opacity) = {
-                let cfg = save.config();
+                let cfg = self.session.save.config();
                 (cfg.windows.speak.opacity, cfg.windows.translate.opacity)
             };
 
-            let (_, speak_display_pose) = speak_display_layout(cur_speak_pose, vr_keyboard_open);
-            compositor.render_scene(
-                speak_now.then_some((&speak_display_pose, &speak_hud.surface, speak_opacity)),
+            let (_, speak_display_pose) =
+                speak_display_layout(&self.speak_pose, self.vr_keyboard_open);
+            self.compositor.render_scene(
+                speak_now.then_some((
+                    &speak_display_pose,
+                    &self.session.speak_hud.surface,
+                    speak_opacity,
+                )),
                 translate_now.then_some((
-                    &*cur_translate_pose,
-                    &translate_hud.surface,
+                    &self.translate_pose,
+                    &self.session.translate_hud.surface,
                     translate_opacity,
                 )),
                 cursor_hit.as_ref(),
             );
-            let cb_x = compositor.width() as i32 - chatbox_preview.surface.width() as i32 - 20;
-            let cb_y = compositor.height() as i32 - chatbox_preview.surface.height() as i32 - 20;
-            compositor.blit_screen_overlay(&chatbox_preview.surface, cb_x, cb_y);
-            window.present_bgra(
-                compositor.width(),
-                compositor.height(),
-                compositor.frame_bgra(),
+            let cb_x =
+                self.compositor.width() as i32 - self.chatbox_preview.surface.width() as i32 - 20;
+            let cb_y =
+                self.compositor.height() as i32 - self.chatbox_preview.surface.height() as i32 - 20;
+            self.compositor
+                .blit_screen_overlay(&self.chatbox_preview.surface, cb_x, cb_y);
+            self.window.present_bgra(
+                self.compositor.width(),
+                self.compositor.height(),
+                self.compositor.frame_bgra(),
             );
         }
-
-        save.tick();
-        thread::sleep(Duration::from_millis(16));
     }
-
-    Ok(())
 }
