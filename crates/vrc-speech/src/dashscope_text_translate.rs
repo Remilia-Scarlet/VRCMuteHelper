@@ -14,6 +14,7 @@ use vrc_core::{
     TranslateProviderConfig,
 };
 
+use crate::transport::wait_cancelled;
 use crate::{is_fatal_dashscope_error_code, SpeechError, SttTokenUsage, TextTranslationProvider};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -610,20 +611,6 @@ fn classify_translate_http_error(status_code: u16, err_body: &str) -> SpeechErro
         };
     }
     SpeechError::Connection(format!("HTTP_{status_code}: {message}"))
-}
-
-/// Wait until the cancellation watch channel explicitly transitions to `true`.
-/// If the sender is dropped while `false`, pend forever instead of spuriously cancelling.
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
-        return;
-    }
-    while cancel.changed().await.is_ok() {
-        if *cancel.borrow() {
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
 }
 
 /// Parse one trimmed SSE line; returns `true` if `data: [DONE]` was received.

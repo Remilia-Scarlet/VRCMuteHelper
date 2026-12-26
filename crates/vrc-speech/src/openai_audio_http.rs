@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::transport::wait_cancelled;
 use crate::{
     SpeechError, SpeechToTextProvider, SttAudioInput, SttEvent, SttProviderEvent, SttTokenUsage,
 };
@@ -176,18 +177,6 @@ pub fn parse_transcription_response(body: &str) -> Result<(String, Option<SttTok
     }
     // Some lightweight relays return plain text directly.
     Ok((trimmed.to_string(), None))
-}
-
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
-        return;
-    }
-    while cancel.changed().await.is_ok() {
-        if *cancel.borrow() {
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
 }
 
 #[async_trait]

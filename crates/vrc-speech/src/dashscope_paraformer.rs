@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 use vrc_core::SpeakProviderConfig;
 
+use crate::transport::{best_effort_close, send_ws_cancellable, wait_cancelled};
 use crate::{
     is_fatal_dashscope_error_code, SpeechError, SpeechToTextProvider, SttAudioInput, SttEvent,
     SttProviderEvent, SttTokenUsage,
@@ -271,19 +272,6 @@ fn classify_task_failed(code: String, message: String) -> SpeechError {
     } else {
         SpeechError::TaskFailed { code, message }
     }
-}
-
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
-        return;
-    }
-    while cancel.changed().await.is_ok() {
-        if *cancel.borrow() {
-            return;
-        }
-    }
-    // Sender dropped without setting `true` (e.g. graceful idle-sleep finish): do NOT hard-cancel.
-    std::future::pending::<()>().await
 }
 
 #[async_trait]
@@ -687,36 +675,10 @@ fn enqueue_prestart(buf: &mut VecDeque<Vec<u8>>, total_bytes: &mut usize, bytes:
     }
 }
 
-/// Send one WebSocket frame while remaining immediately abortable on cancellation.
-async fn send_ws_cancellable<S>(
-    ws_write: &mut S,
-    msg: Message,
-    cancel: &mut watch::Receiver<bool>,
-) -> Result<(), SpeechError>
-where
-    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    if *cancel.borrow() {
-        return Err(SpeechError::Cancelled);
-    }
-    tokio::select! {
-        biased;
-        _ = wait_cancelled(cancel) => Err(SpeechError::Cancelled),
-        res = ws_write.send(msg) => res.map_err(|e| SpeechError::Connection(e.to_string())),
-    }
-}
-
-/// Attempt a bounded WebSocket close handshake so half-open sockets cannot stall cancellation.
-async fn best_effort_close<S>(ws_write: &mut S)
-where
-    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    let _ = tokio::time::timeout(Duration::from_millis(100), ws_write.close()).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_hdr_async;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};

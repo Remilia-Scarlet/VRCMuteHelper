@@ -10,6 +10,7 @@
 //! - [`openai_audio_http`]: Utterance-segmented HTTP multipart `/audio/transcriptions` adapter.
 //! - [`probe`]: Provider connectivity testing and remote `/models` discovery.
 //! - [`proxy`]: Per-endpoint system proxy routing (direct for domestic official APIs).
+//! - `transport`: Explicit cancellation, interruptible WebSocket writes and bounded shutdown.
 
 pub mod dashscope_live_translate;
 pub mod dashscope_paraformer;
@@ -19,6 +20,7 @@ pub mod factory;
 pub mod openai_audio_http;
 pub mod probe;
 pub mod proxy;
+mod transport;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

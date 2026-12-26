@@ -2,11 +2,13 @@
 //!
 //! Streams raw 16 kHz / 16-bit / Mono Little-Endian PCM binary frames over WebSocket with
 //! `Authorization: Token <API_KEY>` and emits incremental interim & final [`SttEvent`] updates.
+//! Graceful finish shares a 2.5 s budget across control writes and final replies. Explicit
+//! cancellation skips interim promotion; socket cleanup is bounded separately.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -16,6 +18,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, info, warn};
 use vrc_core::DEEPGRAM_LISTEN_WS_URL;
 
+use crate::transport::{best_effort_close, send_ws_cancellable, wait_cancelled};
 use crate::{SpeechError, SpeechToTextProvider, SttAudioInput, SttEvent, SttProviderEvent};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -270,18 +273,6 @@ async fn flush_pending_interim(
     }
 }
 
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
-        return;
-    }
-    while cancel.changed().await.is_ok() {
-        if *cancel.borrow() {
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
-}
-
 #[async_trait]
 impl SpeechToTextProvider for DeepgramAsrProvider {
     async fn run_session(
@@ -355,14 +346,16 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
         let _ = event_tx.send(SttProviderEvent::Connected).await;
 
         let (mut ws_write, mut ws_read) = ws_stream.split();
-        let mut finishing = false;
         let mut finish_deadline: Option<Instant> = None;
         let mut sentence_seq: u64 = 1;
         let mut current_seq_emitted = false;
         let mut last_interim_text = String::new();
         let mut keepalive_deadline = Instant::now() + KEEPALIVE_INTERVAL;
 
-        loop {
+        // Only graceful exits break to the shared finalizer. Hard cancellation and
+        // errors must not promote an interrupted interim into a sendable sentence.
+        'stream: loop {
+            let finishing = finish_deadline.is_some();
             let finish_timeout = async {
                 match finish_deadline {
                     Some(dl) => tokio::time::sleep_until(dl).await,
@@ -380,54 +373,45 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
             tokio::select! {
                 biased;
                 _ = wait_cancelled(&mut cancel) => {
-                    let _ = ws_write.close().await;
+                    best_effort_close(&mut ws_write).await;
                     return Err(SpeechError::Cancelled);
                 }
                 _ = finish_timeout => {
                     debug!("Deepgram finish wait timeout reached; completing session cleanly");
-                    let _ = ws_write.close().await;
-                    flush_pending_interim(
-                        &event_tx,
-                        &mut sentence_seq,
-                        &mut current_seq_emitted,
-                        &mut last_interim_text,
-                    )
-                    .await;
-                    let _ = event_tx.send(SttProviderEvent::Finished).await;
-                    return Ok(());
+                    break;
                 }
                 _ = keepalive_sleep => {
                     keepalive_deadline = Instant::now() + KEEPALIVE_INTERVAL;
-                    let _ = ws_write.send(Message::Text(KEEPALIVE_JSON.into())).await;
+                    let _ = send_ws_cancellable(&mut ws_write, Message::Text(KEEPALIVE_JSON.into()), &mut cancel).await;
                 }
                 maybe_input = audio_rx.recv(), if !finishing => {
                     match maybe_input {
                         Some(SttAudioInput::PcmBytes(pcm)) => {
                             if !pcm.is_empty() {
                                 keepalive_deadline = Instant::now() + KEEPALIVE_INTERVAL;
-                                if let Err(e) = ws_write.send(Message::Binary(pcm.into())).await {
-                                    let err = SpeechError::Connection(format!("Deepgram send audio failed: {e}"));
-                                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                                    return Err(err);
+                                match send_ws_cancellable(&mut ws_write, Message::Binary(pcm.into()), &mut cancel).await {
+                                    Ok(()) => {}
+                                    Err(SpeechError::Cancelled) => continue,
+                                    Err(SpeechError::Connection(e)) => {
+                                        let err = SpeechError::Connection(format!("Deepgram send audio failed: {e}"));
+                                        let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+                                        return Err(err);
+                                    }
+                                    Err(other) => return Err(other),
                                 }
                             }
                         }
                         Some(SttAudioInput::Finish) | None => {
-                            finishing = true;
-                            finish_deadline = Some(Instant::now() + FINISH_WAIT_TIMEOUT);
-                            let send_fin = ws_write.send(Message::Text(FINALIZE_JSON.into())).await;
-                            let send_close =
-                                ws_write.send(Message::Text(CLOSE_STREAM_JSON.into())).await;
-                            if send_fin.is_err() || send_close.is_err() {
-                                flush_pending_interim(
-                                    &event_tx,
-                                    &mut sentence_seq,
-                                    &mut current_seq_emitted,
-                                    &mut last_interim_text,
-                                )
-                                .await;
-                                let _ = event_tx.send(SttProviderEvent::Finished).await;
-                                return Ok(());
+                            let deadline = Instant::now() + FINISH_WAIT_TIMEOUT;
+                            finish_deadline = Some(deadline);
+                            // Backpressure during either write counts against the same finish budget.
+                            for frame in [FINALIZE_JSON, CLOSE_STREAM_JSON] {
+                                let send = send_ws_cancellable(&mut ws_write, Message::Text(frame.into()), &mut cancel);
+                                match tokio::time::timeout_at(deadline, send).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(SpeechError::Cancelled)) => continue 'stream,
+                                    _ => break 'stream,
+                                }
                             }
                         }
                     }
@@ -469,16 +453,7 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
                                 }
                                 DeepgramServerEvent::Metadata => {
                                     if finishing {
-                                        let _ = ws_write.close().await;
-                                        flush_pending_interim(
-                                            &event_tx,
-                                            &mut sentence_seq,
-                                            &mut current_seq_emitted,
-                                            &mut last_interim_text,
-                                        )
-                                        .await;
-                                        let _ = event_tx.send(SttProviderEvent::Finished).await;
-                                        return Ok(());
+                                        break;
                                     }
                                 }
                                 DeepgramServerEvent::Error { code, message } => {
@@ -490,19 +465,16 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
-                            let _ = ws_write.send(Message::Pong(payload)).await;
+                            let pong = send_ws_cancellable(&mut ws_write, Message::Pong(payload), &mut cancel);
+                            if let Some(deadline) = finish_deadline {
+                                let _ = tokio::time::timeout_at(deadline, pong).await;
+                            } else {
+                                let _ = pong.await;
+                            }
                         }
                         Some(Ok(Message::Close(_))) | None => {
                             if finishing {
-                                flush_pending_interim(
-                                    &event_tx,
-                                    &mut sentence_seq,
-                                    &mut current_seq_emitted,
-                                    &mut last_interim_text,
-                                )
-                                .await;
-                                let _ = event_tx.send(SttProviderEvent::Finished).await;
-                                return Ok(());
+                                break;
                             }
                             let err = SpeechError::Connection(
                                 "Deepgram WebSocket closed unexpectedly".to_string(),
@@ -513,15 +485,7 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
                         Some(Ok(_)) => {}
                         Some(Err(ws_err)) => {
                             if finishing {
-                                flush_pending_interim(
-                                    &event_tx,
-                                    &mut sentence_seq,
-                                    &mut current_seq_emitted,
-                                    &mut last_interim_text,
-                                )
-                                .await;
-                                let _ = event_tx.send(SttProviderEvent::Finished).await;
-                                return Ok(());
+                                break;
                             }
                             let err = SpeechError::Connection(format!("Deepgram WS read error: {ws_err}"));
                             let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
@@ -531,12 +495,27 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
                 }
             }
         }
+
+        best_effort_close(&mut ws_write).await;
+        if *cancel.borrow() {
+            return Err(SpeechError::Cancelled);
+        }
+        flush_pending_interim(
+            &event_tx,
+            &mut sentence_seq,
+            &mut current_seq_emitted,
+            &mut last_interim_text,
+        )
+        .await;
+        let _ = event_tx.send(SttProviderEvent::Finished).await;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_hdr_async;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -636,15 +615,30 @@ mod tests {
 
     #[tokio::test]
     async fn finishing_metadata_without_final_flushes_pending_interim_transcript() {
-        check_metadata_without_final(false).await;
+        check_pending_interim(End::Metadata).await;
     }
 
     #[tokio::test]
     async fn finishing_metadata_without_final_clears_retracted_interim() {
-        check_metadata_without_final(true).await;
+        check_pending_interim(End::Retracted).await;
     }
 
-    async fn check_metadata_without_final(retract: bool) {
+    #[tokio::test]
+    async fn cancellation_does_not_promote_an_interim_or_emit_finished() {
+        tokio::time::timeout(Duration::from_secs(5), check_pending_interim(End::Cancel))
+            .await
+            .expect("cancellation must not wait for a server final");
+    }
+
+    #[derive(Clone, Copy)]
+    enum End {
+        Metadata,
+        Retracted,
+        Cancel,
+    }
+
+    async fn check_pending_interim(end: End) {
+        let retract = matches!(end, End::Retracted);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -689,7 +683,7 @@ mod tests {
 
         let (audio_tx, audio_rx) = mpsc::channel(8);
         let (event_tx, mut event_rx) = mpsc::channel(8);
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let runner = tokio::spawn(async move {
             provider.run_session(audio_rx, event_tx, cancel_rx).await
         });
@@ -705,6 +699,15 @@ mod tests {
             other => panic!("expected interim transcript, got {other:?}"),
         };
 
+        if matches!(end, End::Cancel) {
+            cancel_tx.send(true).unwrap();
+            assert!(matches!(runner.await.unwrap(), Err(SpeechError::Cancelled)));
+            assert!(event_rx.recv().await.is_none());
+            server.await.unwrap();
+            return;
+        }
+        // Releasing the sender without signalling must still allow a graceful final.
+        drop(cancel_tx);
         audio_tx.send(SttAudioInput::Finish).await.unwrap();
         match event_rx.recv().await {
             Some(SttProviderEvent::Transcript(ev)) => {

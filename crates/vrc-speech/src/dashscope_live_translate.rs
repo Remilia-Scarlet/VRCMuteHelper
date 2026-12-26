@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -22,6 +22,7 @@ use tracing::{debug, info};
 use uuid::Uuid;
 use vrc_core::TranslateProviderConfig;
 
+use crate::transport::{best_effort_close, send_ws_cancellable, wait_cancelled};
 use crate::{
     LiveTranslateProvider, SpeechError, TranslateAudioInput, TranslateEvent,
     TranslateProviderEvent, TranslateTokenUsage,
@@ -1084,50 +1085,10 @@ fn classify_realtime_error(code: String, message: String) -> SpeechError {
     }
 }
 
-/// Wait until the cancellation watch channel becomes `true`.
-/// If the sender is dropped while still `false`, pend forever so callers are not falsely cancelled.
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
-        return;
-    }
-    while cancel.changed().await.is_ok() {
-        if *cancel.borrow() {
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
-}
-
-/// Send one WebSocket frame while remaining immediately abortable on cancellation.
-async fn send_ws_cancellable<S>(
-    ws_write: &mut S,
-    msg: Message,
-    cancel: &mut watch::Receiver<bool>,
-) -> Result<(), SpeechError>
-where
-    S: SinkExt<Message, Error = WsError> + Unpin,
-{
-    if *cancel.borrow() {
-        return Err(SpeechError::Cancelled);
-    }
-    tokio::select! {
-        biased;
-        _ = wait_cancelled(cancel) => Err(SpeechError::Cancelled),
-        res = ws_write.send(msg) => res.map_err(|e| SpeechError::Connection(e.to_string())),
-    }
-}
-
-/// Attempt a bounded WebSocket close handshake so half-open sockets cannot stall cancellation.
-async fn best_effort_close<S>(ws_write: &mut S)
-where
-    S: SinkExt<Message, Error = WsError> + Unpin,
-{
-    let _ = tokio::time::timeout(Duration::from_millis(100), ws_write.close()).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
 
