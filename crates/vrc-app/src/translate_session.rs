@@ -57,6 +57,8 @@ pub enum TranslateCommand {
     },
     UpdateModels {
         translate: TranslateProviderConfig,
+        /// Refresh labels for future requests without retiring the active stream.
+        billing_only: bool,
         live: Option<ResolvedModel>,
         cascade_asr: Option<ResolvedModel>,
         cascade_translate: Option<ResolvedModel>,
@@ -510,6 +512,7 @@ impl TranslateSessionManager {
             }
             TranslateCommand::UpdateModels {
                 translate,
+                billing_only,
                 live,
                 cascade_asr,
                 cascade_translate,
@@ -539,6 +542,10 @@ impl TranslateSessionManager {
                     cascade_asr.as_ref(),
                     cascade_translate.as_ref(),
                 );
+                // Running streams and translation tasks own their original billing labels.
+                if billing_only {
+                    return;
+                }
                 self.fatal_error_latched = false;
                 self.reset_capture_gate();
                 if self.listening {

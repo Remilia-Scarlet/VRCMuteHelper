@@ -1,6 +1,7 @@
 //! Command dispatch and configuration reloads for the single Speak event loop.
 
 use super::{SpeakCommand, SpeakSessionManager};
+use crate::settings_actions::ModelChange;
 use tracing::info;
 use vrc_core::{AudioConfig, DesktopEditTranslateMode, ResolvedModel, SpeakProviderConfig};
 use vrc_speech::build_stt_provider;
@@ -54,10 +55,12 @@ impl SpeakSessionManager {
             }
             Some(SpeakCommand::UpdateModels {
                 speak,
+                asr_change,
+                mt_change,
                 asr,
                 translate,
             }) => {
-                self.handle_update_models(speak, asr, translate);
+                self.handle_update_models(speak, asr_change, mt_change, asr, translate);
             }
             Some(SpeakCommand::UpdateAudioConfig(new_audio)) => {
                 self.handle_update_audio_config(new_audio);
@@ -136,24 +139,40 @@ impl SpeakSessionManager {
     fn handle_update_models(
         &mut self,
         new_cfg: SpeakProviderConfig,
+        asr_change: ModelChange,
+        mt_change: ModelChange,
         asr: Option<ResolvedModel>,
         translate: Option<ResolvedModel>,
     ) {
-        self.update_policy(|cfg| *cfg = new_cfg);
-        let billing_model = asr
-            .as_ref()
-            .map(ResolvedModel::billing_key)
-            .unwrap_or_else(|| self.policy.config().model.clone());
-        let provider = build_stt_provider(asr.as_ref(), self.policy.config());
-        self.recognition.replace_provider(provider, billing_model);
-        let changed = self.translations.replace_model(translate.as_ref());
-        self.finish_provider_reload(changed);
-    }
-
-    fn finish_provider_reload(&mut self, translate_model_changed: bool) {
-        self.translations.error = None;
-        self.reset_recognition();
-        if translate_model_changed {
+        // HUD commands own language and privacy toggles; an older queued settings snapshot
+        // must not undo a toggle made between saving and dispatching the model edit.
+        self.update_policy(|cfg| {
+            cfg.model = new_cfg.model;
+            cfg.provider = new_cfg.provider;
+            cfg.api_key = new_cfg.api_key;
+            cfg.base_url = new_cfg.base_url;
+            cfg.translate_model = new_cfg.translate_model;
+            cfg.translate_base_url = new_cfg.translate_base_url;
+        });
+        if asr_change != ModelChange::Unchanged {
+            let billing_model = asr
+                .as_ref()
+                .map(ResolvedModel::billing_key)
+                .unwrap_or_else(|| self.policy.config().model.clone());
+            let provider = build_stt_provider(asr.as_ref(), self.policy.config());
+            self.recognition.replace_provider(provider, billing_model);
+        }
+        if mt_change != ModelChange::Unchanged {
+            self.translations.replace_model(translate.as_ref());
+        }
+        if asr_change == ModelChange::Reload {
+            self.retire_recognition();
+            self.capture.reset_generation();
+            self.sync_typing_indicator();
+        }
+        if mt_change == ModelChange::Reload {
+            self.translations.error = None;
+            self.translations.cancel_previews();
             // Invalidate cached translations from the old model so subsequent previews/sends
             // re-translate with the newly selected model.
             self.manual.invalidate();
@@ -165,6 +184,7 @@ impl SpeakSessionManager {
                             "已切换翻译模型，发送时将重新翻译".to_string(),
                         );
                     } else {
+                        self.emit_manual_translation_preview(String::new());
                         self.trigger_manual_draft_translation_preview();
                     }
                 } else {
@@ -174,14 +194,15 @@ impl SpeakSessionManager {
                 self.emit_transcript();
             }
         }
-        if self.capture.listening() && self.capture.running() {
+        if (asr_change == ModelChange::Reload || mt_change == ModelChange::Reload)
+            && self.capture.running()
+            && !self.recognition.speech_open()
+            && !self.recognition.retry().is_fatal()
+            && !self.limit_reached
+        {
             self.emit_status("待命", 0, false);
         }
-        info!(
-            base_url = %self.policy.config().base_url,
-            translate_model = %self.policy.config().translate_model,
-            "Hot-reloaded Speak provider configuration"
-        );
+        info!(?asr_change, ?mt_change, "Applied Speak model changes");
     }
 
     fn handle_update_audio_config(&mut self, new_audio: AudioConfig) {
@@ -197,8 +218,10 @@ impl SpeakSessionManager {
             return;
         }
 
-        // Reopen microphone stream cleanly with the newly selected device & VAD parameters.
-        self.reset_recognition();
+        // Reopening drops the old audio receiver. Pending text translations and typing
+        // belong to the editor, not the device being replaced.
+        self.retire_recognition();
+        self.sync_typing_indicator();
         self.open_mic();
     }
 }

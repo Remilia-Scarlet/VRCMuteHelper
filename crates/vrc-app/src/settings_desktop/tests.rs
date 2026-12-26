@@ -211,6 +211,7 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
         speak,
         translate,
         banner_message,
+        ..
     })) = acts.last()
     else {
         panic!("expected final auto-saved ModelsSaved action");
@@ -614,7 +615,7 @@ fn audio_edits_survive_refresh_and_stay_private_until_audio_save() {
     };
     assert_eq!(config.borrow().audio, expected);
     let actions = actions.borrow();
-    let [_, SettingsAction::Change(SettingsChange::AudioSaved { audio })] = actions.as_slice()
+    let [_, SettingsAction::Change(SettingsChange::AudioSaved { audio, .. })] = actions.as_slice()
     else {
         panic!("expected one audio save after model save");
     };

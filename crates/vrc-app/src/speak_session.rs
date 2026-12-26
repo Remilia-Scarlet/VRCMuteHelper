@@ -110,6 +110,8 @@ pub enum SpeakCommand {
     SendManualDraft(String),
     UpdateModels {
         speak: SpeakProviderConfig,
+        asr_change: crate::settings_actions::ModelChange,
+        mt_change: crate::settings_actions::ModelChange,
         asr: Option<ResolvedModel>,
         translate: Option<ResolvedModel>,
     },
@@ -164,8 +166,8 @@ pub enum SpeakUiUpdate {
     UsageUpdated(UsageSnapshot),
 }
 
-/// Single writer for Speak. Only recognition and previews follow `generation`;
-/// confirmed sends are owned by Outbox and usage is always attributed at source.
+/// Single writer for Speak. Recognition follows `generation`; previews validate their
+/// original registration across input-only reloads. Outbox owns confirmed sends.
 pub struct SpeakSessionManager {
     generation: u64,
     cmd_rx: mpsc::UnboundedReceiver<SpeakCommand>,
@@ -311,16 +313,23 @@ impl SpeakSessionManager {
         }
     }
 
-    /// Retire old recognition and preview events without cancelling confirmed sends.
-    fn advance_generation(&mut self) {
+    /// Drop queued voice chunks and retire ASR streams. A model-only ASR change keeps
+    /// registered translations of already captured text alive across this boundary.
+    fn retire_recognition(&mut self) {
         self.generation = self.generation.saturating_add(1);
         let _ = self
             .ui_tx
             .send(SpeakUiUpdate::GenerationAdvanced(self.generation));
 
         self.recognition.cancel_all();
+        self.manual.clear_partials();
+    }
+
+    /// Retire old recognition and preview events without cancelling confirmed sends.
+    fn advance_generation(&mut self) {
+        self.retire_recognition();
         self.translations.cancel_previews();
-        self.manual.reset_transient();
+        self.manual.cancel_preview();
     }
 
     /// Reset a live input gate, including the OSC typing indicator. Starting a stopped

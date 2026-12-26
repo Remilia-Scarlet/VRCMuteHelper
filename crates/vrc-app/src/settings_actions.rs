@@ -2,8 +2,8 @@
 
 use tokio::sync::mpsc::UnboundedSender;
 use vrc_core::{
-    AudioConfig, DesktopEditTranslateMode, ModelRegistry, SpeakProviderConfig,
-    TranslateProviderConfig,
+    AppConfig, AudioConfig, DesktopEditTranslateMode, ModelProtocol, ModelRegistry, ResolvedModel,
+    SpeakProviderConfig, TranslateCaptureMode, TranslateMode, TranslateProviderConfig,
 };
 use vrc_render::TranslateHudHost;
 
@@ -35,6 +35,95 @@ pub(crate) fn apply_edit_mode(
     settings.set_banner(message, 1);
 }
 
+/// Ordered by impact so a cascade applies the stronger of its ASR and MT changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ModelChange {
+    Unchanged,
+    /// Only future requests need the new third-party billing label.
+    Billing,
+    Reload,
+}
+
+/// Compare invocation parameters, ignoring catalog labels, descriptions and legacy mirrors.
+fn model_change(old: Option<ResolvedModel>, new: Option<ResolvedModel>) -> ModelChange {
+    use ModelChange::*;
+    match (old, new) {
+        (None, None) => Unchanged,
+        (Some(a), Some(b))
+            if a.ref_id == b.ref_id
+                && a.provider_preset == b.provider_preset
+                && a.protocol == b.protocol
+                && a.model_name == b.model_name
+                && a.endpoint_url == b.endpoint_url
+                && a.api_key == b.api_key
+                && a.provider_enabled == b.provider_enabled
+                && a.is_ready == b.is_ready
+                && (a.protocol != ModelProtocol::OpenAiChat
+                    || a.disable_thinking == b.disable_thinking) =>
+        {
+            if a.billing_key() == b.billing_key() {
+                Unchanged
+            } else {
+                Billing
+            }
+        }
+        _ => Reload,
+    }
+}
+
+/// Snapshot only the selected models before a registry transaction. Mode switches always
+/// resolve the entire destination pipeline, including edits made while it was inactive.
+pub(crate) struct ActiveModels {
+    asr: Option<ResolvedModel>,
+    mt: Option<ResolvedModel>,
+    incoming: (Option<ResolvedModel>, Option<ResolvedModel>),
+    mode: TranslateMode,
+}
+
+impl ActiveModels {
+    /// Resolve the two outgoing slots and only the current incoming pipeline.
+    pub(crate) fn capture(cfg: &AppConfig) -> Self {
+        let models = &cfg.models;
+        let mode = cfg.translate_provider.mode;
+        Self {
+            asr: models.active_speak_asr(),
+            mt: models.active_speak_translate(),
+            incoming: match mode {
+                TranslateMode::LiveTranslate => (models.active_translate_live(), None),
+                TranslateMode::CascadeAsrMt => (
+                    models.active_translate_cascade_asr(),
+                    models.active_translate_cascade_translate(),
+                ),
+            },
+            mode,
+        }
+    }
+
+    /// Compute the delta at commit time, before another queued UI edit can change the config.
+    pub(crate) fn saved(
+        self,
+        cfg: &AppConfig,
+        banner_message: Option<&'static str>,
+    ) -> SettingsChange {
+        let next = Self::capture(cfg);
+        let incoming = if self.mode != next.mode {
+            ModelChange::Reload
+        } else {
+            model_change(self.incoming.0, next.incoming.0)
+                .max(model_change(self.incoming.1, next.incoming.1))
+        };
+        SettingsChange::ModelsSaved {
+            models: cfg.models.clone(),
+            speak: cfg.speak_provider.clone(),
+            translate: cfg.translate_provider.clone(),
+            asr_change: model_change(self.asr, next.asr),
+            mt_change: model_change(self.mt, next.mt),
+            incoming,
+            banner_message,
+        }
+    }
+}
+
 /// Actions with identical semantics in VR, desktop and preview.
 #[derive(Debug, Clone)]
 pub(crate) enum SettingsChange {
@@ -42,6 +131,9 @@ pub(crate) enum SettingsChange {
         models: ModelRegistry,
         speak: SpeakProviderConfig,
         translate: TranslateProviderConfig,
+        asr_change: ModelChange,
+        mt_change: ModelChange,
+        incoming: ModelChange,
         /// Optional main-window bottom status banner text shown after persistence succeeds.
         /// Modal edits pass `None` so they persist & hot-reload without overwriting unsaved
         /// main-page draft reminders.
@@ -49,6 +141,8 @@ pub(crate) enum SettingsChange {
     },
     AudioSaved {
         audio: AudioConfig,
+        microphone: bool,
+        loopback: bool,
     },
     ResetUsage,
     SaveConfigNow,
@@ -62,6 +156,30 @@ struct Effect {
 }
 
 impl SettingsChange {
+    /// VAD is shared. An inactive loopback source is persisted now and used on mode switch.
+    pub(crate) fn audio_saved(old: &AudioConfig, audio: AudioConfig) -> Self {
+        let vad = old.local_vad_enabled != audio.local_vad_enabled
+            || old.vad_sensitivity != audio.vad_sensitivity
+            || old.vad_silence_threshold_ms != audio.vad_silence_threshold_ms
+            || old.pre_roll_ms != audio.pre_roll_ms;
+        let microphone = vad || old.microphone_device != audio.microphone_device;
+        let loopback = vad
+            || old.translate_capture_mode != audio.translate_capture_mode
+            || match audio.translate_capture_mode {
+                TranslateCaptureMode::ProcessLoopback => {
+                    old.target_process_name != audio.target_process_name
+                }
+                TranslateCaptureMode::PlaybackDevice => {
+                    old.fallback_playback_device != audio.fallback_playback_device
+                }
+            };
+        Self::AudioSaved {
+            audio,
+            microphone,
+            loopback,
+        }
+    }
+
     fn dispatch(
         self,
         speak_tx: &UnboundedSender<SpeakCommand>,
@@ -78,28 +196,52 @@ impl SettingsChange {
                 models,
                 speak,
                 translate,
+                asr_change,
+                mt_change,
+                incoming,
                 banner_message,
             } => {
                 effect.show_original = Some(translate.show_original_text);
-                let stt = speak_tx.send(SpeakCommand::UpdateModels {
-                    speak,
-                    asr: models.active_speak_asr(),
-                    translate: models.active_speak_translate(),
-                });
-                let tr = translate_tx.send(TranslateCommand::UpdateModels {
-                    translate,
-                    live: models.active_translate_live(),
-                    cascade_asr: models.active_translate_cascade_asr(),
-                    cascade_translate: models.active_translate_cascade_translate(),
-                });
-                effect.delivered = stt.is_ok() && tr.is_ok();
+                if asr_change != ModelChange::Unchanged || mt_change != ModelChange::Unchanged {
+                    effect.delivered = speak_tx
+                        .send(SpeakCommand::UpdateModels {
+                            speak,
+                            asr_change,
+                            mt_change,
+                            asr: models.active_speak_asr(),
+                            translate: models.active_speak_translate(),
+                        })
+                        .is_ok();
+                }
+                if incoming != ModelChange::Unchanged {
+                    effect.delivered &= translate_tx
+                        .send(TranslateCommand::UpdateModels {
+                            translate,
+                            billing_only: incoming == ModelChange::Billing,
+                            live: models.active_translate_live(),
+                            cascade_asr: models.active_translate_cascade_asr(),
+                            cascade_translate: models.active_translate_cascade_translate(),
+                        })
+                        .is_ok();
+                }
                 effect.persist = true;
                 effect.banner_message = banner_message;
             }
-            Self::AudioSaved { audio } => {
-                let stt = speak_tx.send(SpeakCommand::UpdateAudioConfig(audio.clone()));
-                let tr = translate_tx.send(TranslateCommand::UpdateAudioConfig(audio));
-                effect.delivered = stt.is_ok() && tr.is_ok();
+            Self::AudioSaved {
+                audio,
+                microphone,
+                loopback,
+            } => {
+                if microphone {
+                    effect.delivered = speak_tx
+                        .send(SpeakCommand::UpdateAudioConfig(audio.clone()))
+                        .is_ok();
+                }
+                if loopback {
+                    effect.delivered &= translate_tx
+                        .send(TranslateCommand::UpdateAudioConfig(audio))
+                        .is_ok();
+                }
                 effect.persist = true;
                 effect.banner_message = Some("音频设置已保存");
             }
@@ -151,23 +293,13 @@ mod tests {
     fn model_change_preserves_hud_preference_and_sends_one_command_per_session() {
         let (s, mut sr) = unbounded_channel();
         let (t, mut tr) = unbounded_channel();
-        let mut models = ModelRegistry::default();
-        if let Some(b) = models.bailian_mut() {
-            b.api_key = "test".into();
-        }
-        let effect = SettingsChange::ModelsSaved {
-            models,
-            speak: SpeakProviderConfig {
-                api_key: "test".into(),
-                ..Default::default()
-            },
-            translate: TranslateProviderConfig {
-                show_original_text: false,
-                ..Default::default()
-            },
-            banner_message: Some("模型与翻译配置已保存并下发"),
-        }
-        .dispatch(&s, &t);
+        let mut cfg = AppConfig::default();
+        let before = ActiveModels::capture(&cfg);
+        cfg.models.bailian_mut().unwrap().api_key = "test".into();
+        cfg.translate_provider.show_original_text = false;
+        let effect = before
+            .saved(&cfg, Some("模型与翻译配置已保存并下发"))
+            .dispatch(&s, &t);
         assert!(effect.delivered && effect.persist && effect.banner_message.is_some());
         assert_eq!(effect.show_original, Some(false));
         assert!(matches!(
@@ -181,15 +313,118 @@ mod tests {
         assert!(sr.is_empty() && tr.is_empty());
 
         // Modal edits persist and hot-reload without overwriting the main-page bottom banner.
-        let modal_effect = SettingsChange::ModelsSaved {
-            models: ModelRegistry::default(),
-            speak: SpeakProviderConfig::default(),
-            translate: TranslateProviderConfig::default(),
-            banner_message: None,
-        }
-        .dispatch(&s, &t);
+        let before = ActiveModels::capture(&cfg);
+        cfg.models.bailian_mut().unwrap().models[0].display_name = "alias".into();
+        let modal_effect = before.saved(&cfg, None).dispatch(&s, &t);
         assert!(modal_effect.delivered && modal_effect.persist);
         assert!(modal_effect.banner_message.is_none());
+        assert!(sr.is_empty() && tr.is_empty());
+    }
+
+    #[test]
+    fn catalog_edits_and_inactive_modes_wait_until_selected() {
+        let (s, sr) = unbounded_channel();
+        let (t, mut tr) = unbounded_channel();
+        let mut cfg = AppConfig::default();
+        let before = ActiveModels::capture(&cfg);
+        let id = cfg
+            .models
+            .add_provider(vrc_core::ProviderPreset::DeepSeek)
+            .unwrap();
+        cfg.models.translate_live_ref = None;
+        let effect = before.saved(&cfg, None).dispatch(&s, &t);
+        assert!(effect.persist && effect.delivered && sr.is_empty() && tr.is_empty());
+
+        let before = ActiveModels::capture(&cfg);
+        cfg.translate_provider.mode = TranslateMode::LiveTranslate;
+        before.saved(&cfg, None).dispatch(&s, &t);
+        assert!(matches!(
+            tr.try_recv(),
+            Ok(TranslateCommand::UpdateModels {
+                live: None,
+                billing_only: false,
+                ..
+            })
+        ));
+        assert!(sr.is_empty());
+
+        let before = ActiveModels::capture(&cfg);
+        cfg.models.translate_cascade_translate_ref = None;
+        cfg.models.remove_provider(&id).unwrap();
+        before.saved(&cfg, None).dispatch(&s, &t);
+        assert!(sr.is_empty() && tr.is_empty());
+    }
+
+    #[test]
+    fn selected_provider_key_rotation_rename_and_deletion_have_distinct_effects() {
+        use ModelChange::*;
+        let (s, mut sr) = unbounded_channel();
+        let (t, tr) = unbounded_channel();
+        let mut cfg = AppConfig::default();
+        let id = cfg
+            .models
+            .add_provider(vrc_core::ProviderPreset::DeepSeek)
+            .unwrap();
+        cfg.models.provider_mut(&id).unwrap().api_key = "first".into();
+        cfg.models.speak_translate_ref = Some(format!("{id}::deepseek-flash"));
+        let before = ActiveModels::capture(&cfg);
+        cfg.models.provider_mut(&id).unwrap().api_key = "second".into();
+        let rotated = before.saved(&cfg, None);
+        let before = ActiveModels::capture(&cfg);
+        cfg.models.provider_mut(&id).unwrap().name = "renamed".into();
+        let renamed = before.saved(&cfg, None);
+        let before = ActiveModels::capture(&cfg);
+        cfg.models.remove_provider(&id).unwrap();
+        let deleted = before.saved(&cfg, None);
+        for (change, expected, key) in [
+            (rotated, Reload, Some("second")),
+            (renamed, Billing, Some("second")),
+            (deleted, Reload, None),
+        ] {
+            change.dispatch(&s, &t);
+            let SpeakCommand::UpdateModels {
+                asr_change: Unchanged,
+                mt_change,
+                translate,
+                ..
+            } = sr.try_recv().unwrap()
+            else {
+                panic!("only Speak MT should change")
+            };
+            assert_eq!(mt_change, expected);
+            assert_eq!(translate.as_ref().map(|m| m.api_key.as_str()), key);
+            assert!(sr.is_empty() && tr.is_empty());
+        }
+    }
+
+    #[test]
+    fn audio_routes_shared_vad_and_only_the_selected_source() {
+        let (s, mut sr) = unbounded_channel();
+        let (t, mut tr) = unbounded_channel();
+        let mut old = AudioConfig::default();
+        let mut check = |next: &AudioConfig, mic, loopback| {
+            let effect = SettingsChange::audio_saved(&old, next.clone()).dispatch(&s, &t);
+            assert!(effect.delivered && effect.persist);
+            assert_eq!(sr.try_recv().is_ok(), mic);
+            assert_eq!(tr.try_recv().is_ok(), loopback);
+            old = next.clone();
+        };
+        let mut next = AudioConfig::default();
+        check(&next, false, false);
+        next.microphone_device = "USB".into();
+        check(&next, true, false);
+        next.fallback_playback_device = "headset".into();
+        check(&next, false, false);
+        next.target_process_name = "player.exe".into();
+        check(&next, false, true);
+        next.translate_capture_mode = TranslateCaptureMode::PlaybackDevice;
+        check(&next, false, true);
+        next.target_process_name = "game.exe".into();
+        check(&next, false, false);
+        next.fallback_playback_device = "speakers".into();
+        check(&next, false, true);
+        next.vad_sensitivity = 0.75;
+        check(&next, true, true);
     }
 
     #[test]
@@ -197,10 +432,10 @@ mod tests {
         let (s, sr) = unbounded_channel();
         let (t, mut tr) = unbounded_channel();
         drop(sr);
-        let effect = SettingsChange::AudioSaved {
-            audio: AudioConfig::default(),
-        }
-        .dispatch(&s, &t);
+        let old = AudioConfig::default();
+        let mut audio = old.clone();
+        audio.pre_roll_ms += 25;
+        let effect = SettingsChange::audio_saved(&old, audio).dispatch(&s, &t);
         assert!(!effect.delivered);
         assert!(matches!(
             tr.try_recv(),

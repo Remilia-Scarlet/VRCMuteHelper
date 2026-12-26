@@ -5,9 +5,8 @@ use std::rc::Rc;
 use vrc_core::{ModelEditError, ModelRegistry, TranslateMode};
 use vrc_render::{ComponentHandle, SettingsWindow, Weak};
 
-use super::{
-    ActionQueue, ConfigSave, ProbeSlot, SettingsAction, SettingsChange, drafts::ManagerDrafts,
-};
+use super::{ActionQueue, ConfigSave, ProbeSlot, SettingsAction, drafts::ManagerDrafts};
+use crate::settings_actions::ActiveModels;
 
 /// Clones refer to one window's pending drafts and probe, without keeping the window alive.
 #[derive(Clone)]
@@ -59,9 +58,10 @@ impl Context {
         banner: Option<&'static str>,
         edit: impl FnOnce(&mut ModelRegistry) -> Result<T, ModelEditError>,
     ) -> Result<(T, bool), ModelEditError> {
+        let before = ActiveModels::capture(&self.save.config());
         let (value, changed) = self.save.edit_models(edit)?;
         if changed {
-            self.publish(banner);
+            self.publish(before, banner);
         }
         Ok((value, changed))
     }
@@ -71,21 +71,17 @@ impl Context {
         if self.save.config().translate_provider.mode == mode {
             return false;
         }
+        let before = ActiveModels::capture(&self.save.config());
         self.save.edit(|cfg| cfg.set_translate_mode(mode));
-        self.publish(None);
+        self.publish(before, None);
         true
     }
 
-    fn publish(&self, banner_message: Option<&'static str>) {
-        let cfg = self.save.config();
+    fn publish(&self, before: ActiveModels, banner_message: Option<&'static str>) {
+        let change = before.saved(&self.save.config(), banner_message);
         self.actions
             .borrow_mut()
-            .push(SettingsAction::Change(SettingsChange::ModelsSaved {
-                models: cfg.models.clone(),
-                speak: cfg.speak_provider.clone(),
-                translate: cfg.translate_provider.clone(),
-                banner_message,
-            }));
+            .push(SettingsAction::Change(change));
     }
 
     pub(super) fn show_banner_error(ui: &SettingsWindow, err: &ModelEditError) {

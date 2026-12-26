@@ -11,7 +11,7 @@ mod probe;
 mod provider;
 mod quickstart;
 
-use super::{ActionQueue, ConfigSave, SettingsAction, SettingsChange};
+use super::{ActionQueue, ConfigSave, SettingsAction};
 use context::Context;
 #[cfg(test)]
 pub(super) use probe::inject_probe_result_for_test;

@@ -925,6 +925,7 @@ async fn desktop_manual_mode_auto_debounce_and_cached_send_reuse_translations() 
     // Simulate translation outcome completing for latest job
     mgr.manual.started(JobId(42));
     mgr.translations.simulate_preview(
+        mgr.generation,
         JobId(42),
         TranslationPurpose::ManualPreview,
         watch::channel(false).0,

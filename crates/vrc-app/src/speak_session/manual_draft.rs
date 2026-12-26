@@ -54,9 +54,9 @@ pub(super) struct ManualDraft {
 }
 
 impl ManualDraft {
-    pub(super) fn reset_transient(&mut self) {
+    /// Retired ASR streams cannot finalize their partials; existing text previews stay valid.
+    pub(super) fn clear_partials(&mut self) {
         self.partials.clear();
-        self.cancel_preview();
     }
 
     pub(super) fn invalidate(&mut self) {

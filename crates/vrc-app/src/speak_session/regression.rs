@@ -1,5 +1,6 @@
 use super::tests::drain_sent;
 use super::*;
+use crate::settings_actions::ModelChange;
 
 struct TestProvider;
 
@@ -162,6 +163,7 @@ fn language_refresh_keeps_sticky_error_and_cancelling_last_preview_restores_idle
     mgr.manual.replace("草稿".into());
     mgr.manual.started(JobId(7));
     mgr.translations.simulate_preview(
+        mgr.generation,
         JobId(7),
         TranslationPurpose::ManualPreview,
         watch::channel(false).0,
@@ -836,8 +838,12 @@ fn editing_cancels_preview_but_preserves_confirmed_translation() {
     let (confirmed, confirmed_rx) = watch::channel(false);
     let (preview, preview_rx) = watch::channel(false);
     mgr.outbox.reserve(JobId(1), true, confirmed);
-    mgr.translations
-        .simulate_preview(JobId(2), TranslationPurpose::ManualPreview, preview);
+    mgr.translations.simulate_preview(
+        mgr.generation,
+        JobId(2),
+        TranslationPurpose::ManualPreview,
+        preview,
+    );
     mgr.manual.started(JobId(2));
     mgr.handle_sync_manual_draft("新内容".into(), false, true);
     assert!(*preview_rx.borrow());
@@ -897,6 +903,56 @@ fn failed_batch_preserves_completed_lines_for_retry() {
 }
 
 #[tokio::test]
+async fn asr_change_retires_old_stream_but_accepts_pending_draft_translation() {
+    let (mut mgr, _, _) = manager();
+    mgr.policy.auto_send = false;
+    mgr.policy.manual_edit_mode = true;
+    mgr.update_policy(|cfg| {
+        cfg.translate_en = true;
+        cfg.send_translation_only = true;
+    });
+    mgr.handle_audio_event(AudioEvent::SpeechStart);
+    let stream = mgr.recognition.active().unwrap();
+    let session_id = stream.session_id;
+    let cancelled = stream.cancel_tx.subscribe();
+    let generation = mgr.generation;
+    mgr.manual.replace("你好".into());
+    let job_id = mgr.translations.allocate();
+    mgr.manual.started(job_id);
+    let (tx, preview_cancelled) = watch::channel(false);
+    mgr.translations
+        .simulate_preview(generation, job_id, TranslationPurpose::ManualPreview, tx);
+    mgr.handle_command(Some(SpeakCommand::UpdateModels {
+        speak: Default::default(),
+        asr_change: ModelChange::Reload,
+        mt_change: ModelChange::Unchanged,
+        asr: None,
+        translate: None,
+    }));
+    assert!(*cancelled.borrow() && !*preview_cancelled.borrow());
+    assert!(mgr.generation > generation);
+    assert!(mgr.policy.translation_only());
+    mgr.handle_stt_event(
+        generation,
+        session_id,
+        SttProviderEvent::Error(vrc_speech::SpeechError::MissingApiKey),
+    );
+    assert!(!mgr.recognition.retry().is_fatal());
+    mgr.handle_translate_outcome(SpeakTranslateOutcome {
+        generation,
+        job_id,
+        purpose: TranslationPurpose::ManualPreview,
+        group: vec![ChatboxUtterance::new("你好", &[("en", "hello".into())])],
+        usage: vec![],
+        last_error: None,
+    });
+    assert_eq!(
+        mgr.manual.confirmation("你好", &mgr.policy).translations,
+        [("en", "hello".to_string())]
+    );
+}
+
+#[tokio::test]
 async fn late_usage_is_billed_to_session_start_model() {
     let (mut mgr, _, _) = manager();
     let path = std::env::temp_dir().join(format!("speak-late-usage-{}.json", std::process::id()));
@@ -906,6 +962,8 @@ async fn late_usage_is_billed_to_session_start_model() {
         .replace_provider(Arc::new(TestProvider), "old-model".into());
     mgr.spawn_stt_session();
     mgr.handle_command(Some(SpeakCommand::UpdateModels {
+        asr_change: ModelChange::Reload,
+        mt_change: ModelChange::Unchanged,
         speak: Default::default(),
         asr: None,
         translate: None,
@@ -930,6 +988,8 @@ fn translation_failed_clears_on_config_reload_empty_draft_and_policy_change() {
     while ui.try_recv().is_ok() {}
 
     mgr.handle_command(Some(SpeakCommand::UpdateModels {
+        asr_change: ModelChange::Unchanged,
+        mt_change: ModelChange::Reload,
         asr: None,
         translate: None,
         speak: SpeakProviderConfig {
@@ -1229,6 +1289,8 @@ fn hot_swapping_translate_model_invalidates_stale_cached_translations() {
     registry.bailian_mut().unwrap().api_key = "test-key".into();
     let mut model = registry.active_speak_translate().unwrap();
     mgr.handle_command(Some(SpeakCommand::UpdateModels {
+        asr_change: ModelChange::Reload,
+        mt_change: ModelChange::Reload,
         speak: Default::default(),
         asr: registry.active_speak_asr(),
         translate: Some(model.clone()),
@@ -1256,12 +1318,35 @@ fn hot_swapping_translate_model_invalidates_stale_cached_translations() {
     });
 
     let cfg = mgr.policy.config().clone();
+    let (cancel, cancelled) = watch::channel(false);
+    mgr.translations.simulate_preview(
+        mgr.generation,
+        JobId(100),
+        TranslationPurpose::ManualPreview,
+        cancel,
+    );
+    mgr.recognition.begin_speech();
+    mgr.recognition.simulate_finishing(88);
+    mgr.handle_set_draft_typing(true);
+    let typing = mgr.draft_typing_deadline;
+    let generation = mgr.generation;
     model.endpoint_url = "https://example.invalid/v1/chat/completions".into();
     mgr.handle_command(Some(SpeakCommand::UpdateModels {
+        asr_change: ModelChange::Unchanged,
+        mt_change: ModelChange::Reload,
         speak: cfg,
         asr: registry.active_speak_asr(),
         translate: Some(model),
     }));
+    assert!(*cancelled.borrow());
+    assert_eq!(mgr.generation, generation);
+    assert!(mgr.recognition.speech_open());
+    assert_eq!(mgr.draft_typing_deadline, typing);
+    assert_eq!(
+        mgr.recognition
+            .observe(88, &SttProviderEvent::Finished, false),
+        recognition::SessionRole::Finishing
+    );
     assert!(
         matches!(mgr.manual.render(&mgr.policy,mgr.generation,String::new()),SpeakUiUpdate::ManualTranslationPreview{translation_text,..} if translation_text.is_empty())
     );
@@ -1612,6 +1697,7 @@ fn translation_error_surfaces_in_speak_hud_when_send_translation_only_is_off() {
     let preview_job = mgr.translations.allocate();
     mgr.manual.started(preview_job);
     mgr.translations.simulate_preview(
+        mgr.generation,
         preview_job,
         TranslationPurpose::ManualPreview,
         watch::channel(false).0,
@@ -1667,6 +1753,7 @@ fn translation_error_surfaces_in_speak_hud_when_send_translation_only_is_off() {
     });
     let vr_job = mgr.translations.allocate();
     mgr.translations.simulate_preview(
+        mgr.generation,
         vr_job,
         TranslationPurpose::UtterancePreview(utt_id),
         watch::channel(false).0,

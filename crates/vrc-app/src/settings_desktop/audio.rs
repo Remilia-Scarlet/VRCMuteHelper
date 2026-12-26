@@ -204,9 +204,10 @@ pub(super) fn bind(
             return;
         };
         let audio = draft.borrow().snapshot(&ui);
-        save.edit(|cfg| cfg.audio = audio.clone());
+        let change = SettingsChange::audio_saved(&save.config().audio, audio.clone());
+        save.edit(|cfg| cfg.audio = audio);
         actions
             .borrow_mut()
-            .push(SettingsAction::Change(SettingsChange::AudioSaved { audio }));
+            .push(SettingsAction::Change(change));
     });
 }

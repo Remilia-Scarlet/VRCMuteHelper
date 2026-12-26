@@ -109,6 +109,36 @@ fn send(m: &mut TranslateSessionManager, session_id: u64, event: Event) {
 }
 
 #[test]
+fn billing_rename_preserves_stream_but_key_rotation_resets_it() {
+    let mut m = manager(TranslateMode::CascadeAsrMt);
+    let mut cfg = vrc_core::AppConfig::default();
+    let id = cfg.models.add_provider(vrc_core::ProviderPreset::Groq).unwrap();
+    cfg.models.provider_mut(&id).unwrap().api_key = "old".into();
+    cfg.models.translate_cascade_asr_ref = Some(format!("{id}::whisper-large-v3-turbo"));
+    let (cancel, rx) = watch::channel(false);
+    m.finishing.insert(7, cancel);
+    let generation = m.generation;
+    for billing_only in [true, false] {
+        let provider = cfg.models.provider_mut(&id).unwrap();
+        if billing_only {
+            provider.name = "renamed".into();
+        } else {
+            provider.api_key = "new".into();
+        }
+        m.handle_command(TranslateCommand::UpdateModels {
+            translate: cfg.translate_provider.clone(),
+            billing_only,
+            live: cfg.models.active_translate_live(),
+            cascade_asr: cfg.models.active_translate_cascade_asr(),
+            cascade_translate: cfg.models.active_translate_cascade_translate(),
+        });
+        assert!(m.cascade_asr_billing_model.starts_with("[renamed]"));
+        assert_eq!(*rx.borrow(), !billing_only);
+        assert_eq!(m.generation == generation, billing_only);
+    }
+}
+
+#[test]
 fn loopback_errors_clear_old_labels_but_keep_a_queued_reattachment() {
     let mut m = manager(TranslateMode::LiveTranslate);
     let (tx, mut ui) = mpsc::unbounded_channel();

@@ -28,6 +28,7 @@ pub(super) enum TranslationPurpose {
 
 struct PendingPreview {
     id: JobId,
+    generation: u64,
     purpose: TranslationPurpose,
     languages: Vec<&'static str>,
     cancel: watch::Sender<bool>,
@@ -45,7 +46,6 @@ pub(super) struct SpeakTranslateOutcome {
 
 pub(super) struct TranslationJobs {
     translator: Option<DashScopeTextTranslator>,
-    fingerprint: String,
     next_id: u64,
     previews: Vec<PendingPreview>,
     tx: mpsc::UnboundedSender<SpeakTranslateOutcome>,
@@ -58,7 +58,6 @@ impl TranslationJobs {
         let (tx, results) = mpsc::unbounded_channel();
         Self {
             translator: None,
-            fingerprint: String::new(),
             next_id: 1,
             previews: Vec::new(),
             tx,
@@ -67,28 +66,9 @@ impl TranslationJobs {
         }
     }
 
-    fn resolved_translate_fingerprint(translate: Option<&ResolvedModel>) -> String {
-        translate
-            .map(|m| {
-                format!(
-                    "{}|{}|{}|{}|{}|{}",
-                    m.ref_id,
-                    m.endpoint_url,
-                    m.model_name,
-                    m.protocol.as_id(),
-                    m.disable_thinking,
-                    m.is_ready
-                )
-            })
-            .unwrap_or_default()
-    }
-
-    pub(super) fn replace_model(&mut self, model: Option<&ResolvedModel>) -> bool {
-        let next = Self::resolved_translate_fingerprint(model);
+    /// Install the client for future requests. Existing confirmations own their client.
+    pub(super) fn replace_model(&mut self, model: Option<&ResolvedModel>) {
         self.translator = build_text_translator(model, "en").map(|a| (*a).clone());
-        let changed = self.fingerprint != next;
-        self.fingerprint = next;
-        changed
     }
 
     pub(super) fn available(&self) -> bool {
@@ -105,12 +85,14 @@ impl TranslationJobs {
     #[cfg(test)]
     pub(super) fn simulate_preview(
         &mut self,
+        generation: u64,
         id: JobId,
         purpose: TranslationPurpose,
         cancel: watch::Sender<bool>,
     ) {
         self.previews.push(PendingPreview {
             id,
+            generation,
             purpose,
             languages: vec![],
             cancel,
@@ -142,9 +124,14 @@ impl TranslationJobs {
         pending
     }
 
-    /// Only a live registration may apply a result, even within the same STT generation.
-    pub(super) fn complete_preview(&mut self, id: JobId) -> bool {
-        let Some(index) = self.previews.iter().position(|job| job.id == id) else {
+    /// Check the generation at registration, not the current ASR epoch: an ASR-only
+    /// switch preserves these jobs. Clear, close and MT changes remove registrations.
+    pub(super) fn complete_preview(&mut self, id: JobId, generation: u64) -> bool {
+        let Some(index) = self
+            .previews
+            .iter()
+            .position(|job| job.id == id && job.generation == generation)
+        else {
             return false;
         };
         self.previews.swap_remove(index);
@@ -183,6 +170,7 @@ impl TranslationJobs {
         } else {
             self.previews.push(PendingPreview {
                 id: job_id,
+                generation,
                 purpose,
                 languages: lang_codes.clone(),
                 cancel,
@@ -290,17 +278,19 @@ mod tests {
         let mut jobs = TranslationJobs::new();
         let first = jobs.allocate();
         let (tx, rx) = watch::channel(false);
-        jobs.simulate_preview(first, TranslationPurpose::ManualPreview, tx);
+        jobs.simulate_preview(0, first, TranslationPurpose::ManualPreview, tx);
         jobs.cancel_previews();
         assert!(*rx.borrow());
         let next = jobs.allocate();
         jobs.simulate_preview(
+            0,
             next,
             TranslationPurpose::ManualPreview,
             watch::channel(false).0,
         );
-        assert!(!jobs.complete_preview(first));
-        assert!(jobs.complete_preview(next));
-        assert!(!jobs.complete_preview(next));
+        assert!(!jobs.complete_preview(first, 0));
+        assert!(!jobs.complete_preview(next, 1));
+        assert!(jobs.complete_preview(next, 0));
+        assert!(!jobs.complete_preview(next, 0));
     }
 }

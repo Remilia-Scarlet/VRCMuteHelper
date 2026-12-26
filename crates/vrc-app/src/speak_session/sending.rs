@@ -203,8 +203,9 @@ impl SpeakSessionManager {
             self.usage.record_token_usage_for_model(usage, &model);
         }
         if !matches!(outcome.purpose, TranslationPurpose::ConfirmedSend(_))
-            && (outcome.generation != self.generation
-                || !self.translations.complete_preview(outcome.job_id))
+            && !self
+                .translations
+                .complete_preview(outcome.job_id, outcome.generation)
         {
             return;
         }
