@@ -1,3 +1,5 @@
+//! SteamVR Input handle resolution and per-frame left/right controller polling.
+
 use glam::Vec3;
 use tracing::debug;
 use vrc_platform::openvr::{

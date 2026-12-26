@@ -1,3 +1,5 @@
+//! Plan A Realtime LiveTranslate session management, silence commit padding, and idle finish timer.
+
 use std::sync::Arc;
 use std::time::Duration;
 

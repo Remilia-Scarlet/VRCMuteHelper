@@ -1,3 +1,5 @@
+//! Shared HUD identifiers, 3D pose descriptors, and cross-module application events.
+
 use serde::{Deserialize, Serialize};
 
 /// Identifies which VR HUD overlay an event belongs to.

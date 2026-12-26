@@ -1,4 +1,12 @@
 //! Audio capture, resampling, waveform metering, and local neural VAD pipeline.
+//!
+//! Isolates non-`Send` WASAPI/`cpal` capture streams onto dedicated OS threads and feeds
+//! downstream async speech sessions with uniform 16 kHz / 16-bit / Mono PCM frames:
+//! - [`mic`]: Microphone capture handle (`cpal`) and device enumeration.
+//! - [`loopback`]: Target process-tree WASAPI loopback (default `VRChat.exe`) and explicit
+//!   playback device loopback supervisor.
+//! - [`resampler`]: Multi-channel to mono downmixing, `rubato` FFT resampling, and dB metering.
+//! - [`vad`]: Pure-Rust `earshot` neural VAD with Pre-roll and Hangover gating.
 
 mod cpal_input;
 pub mod loopback;
@@ -19,13 +27,16 @@ pub use mic::{list_input_devices, start_mic_capture, start_tagged_mic_capture, M
 pub use resampler::{frame_level_normalized, pcm16_rms, MonoResampler};
 pub use vad::{EarshotVad, VadEngine, VadGate};
 
-/// Standard audio format required by downstream speech/translation providers.
+/// Standard target sample rate (`16 kHz`) required by downstream speech/translation providers.
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
+/// Standard target channel count (`1`, mono).
 pub const TARGET_CHANNELS: u16 = 1;
 /// Native frame size for `earshot` neural VAD: 256 samples = 16 ms @ 16 kHz.
 pub const VAD_FRAME_SAMPLES: usize = 256;
+/// Duration of one [`VAD_FRAME_SAMPLES`] frame in milliseconds (`16 ms`).
 pub const VAD_FRAME_MS: u64 = 16;
 
+/// Errors returned while locating audio devices, initializing resamplers, or starting capture streams.
 #[derive(Debug, Error)]
 pub enum AudioError {
     #[error("no available microphone input device found")]

@@ -1,3 +1,13 @@
+//! Speak channel background orchestration: microphone capture, streaming STT, draft translation, and OSC delivery.
+//!
+//! Splits responsibilities into cohesive submodules:
+//! - `controller`: Main-thread [`SpeakController`] handle, command queue, and HUD state application.
+//! - `chatbox`: 10-second two-sentence per-language merging (`ChatboxHistoryMerger`) and configurable max-char truncation (default 144).
+//! - `draft_translation`: Manual-edit debounced preview translation and send-time multi-language translation.
+//! - `osc_sender`: Rate-limited UDP OSC delivery task and `/chatbox/typing` coordination.
+//! - `transcript`: Committed/partial sentence accumulation (`SpeakTranscriptBuffer`).
+//! - `waveform`: 14-bar rolling audio meter ring buffer (`WaveformRing`).
+
 mod chatbox;
 mod controller;
 mod draft_translation;

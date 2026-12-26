@@ -1,3 +1,8 @@
+//! Thread-safe, atomically persisted shared usage store (`SharedUsageStore`) backed by `usage.json`.
+//!
+//! Guards against overwriting corrupted or unreadable history files: if startup load fails,
+//! counters continue accumulating in memory while writes return errors until repaired and reopened.
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,6 +53,7 @@ impl UsageStats {
         })
     }
 
+    /// Atomically persist `self` to `path`, refusing to overwrite if an existing file is unreadable or corrupt.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         // Direct users may have received the display fallback from `load_or_default`.
         Self::try_load(path)?;
@@ -125,6 +131,7 @@ impl SharedUsageStore {
         }
     }
 
+    /// Return a monotonic-revision snapshot of current session and persisted usage, rolling over dates if needed.
     pub fn snapshot(&self) -> UsageSnapshot {
         let mut guard = self.inner.lock().expect("usage store lock");
         if guard.usage.stats.rollover_for_current_date_changed() {
@@ -133,6 +140,7 @@ impl SharedUsageStore {
         guard.usage.clone()
     }
 
+    /// Record text/ASR token usage for `model` at the current UTC time and atomically flush `usage.json`.
     pub fn record_tokens(
         &self,
         input_tokens: u64,
@@ -147,6 +155,7 @@ impl SharedUsageStore {
         ))
     }
 
+    /// Record multimodal (audio/text) token usage for `model` and atomically flush `usage.json`.
     pub fn record_detailed_tokens(
         &self,
         audio_input_tokens: u64,
@@ -179,6 +188,7 @@ impl SharedUsageStore {
         Ok(guard.usage.clone())
     }
 
+    /// Clear all session, daily, monthly, and total counters and atomically persist the empty ledger.
     pub fn reset_all(&self) -> Result<UsageSnapshot, ConfigError> {
         let mut guard = self.inner.lock().expect("usage store lock");
         let cleared = UsageSnapshot {

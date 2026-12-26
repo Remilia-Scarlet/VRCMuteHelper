@@ -89,6 +89,7 @@ pub struct ImeHostWindow {
 }
 
 impl ImeHostWindow {
+    /// Create the 1x1 off-screen Win32 IME host window on the UI STA thread.
     pub fn create() -> Result<Self> {
         // SAFETY: Retrieving the current executable's module handle.
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
@@ -191,6 +192,7 @@ impl ImeHostWindow {
         (events, update)
     }
 
+    /// Abort any active IMM32 composition string without committing it.
     pub fn cancel_composition(&self) {
         let Some(hwnd) = self.window.live_hwnd() else {
             return;
@@ -205,6 +207,7 @@ impl ImeHostWindow {
         }
     }
 
+    /// Force-commit any active IMM32 composition string.
     pub fn complete_composition(&self) {
         let Some(hwnd) = self.window.live_hwnd() else {
             return;
@@ -219,6 +222,7 @@ impl ImeHostWindow {
         }
     }
 
+    /// Hide the off-screen IME host window, restore `WS_EX_NOACTIVATE`, and return foreground focus.
     pub fn hide_and_restore(&mut self) {
         if let Some(hwnd) = self.window.live_hwnd() {
             // SAFETY: `hwnd` is guaranteed live and no `RefCell` borrow is held.
@@ -231,6 +235,7 @@ impl ImeHostWindow {
         self.restore_prev_foreground();
     }
 
+    /// Return `true` when this IME host window currently owns Win32 foreground focus.
     pub fn is_foreground(&self) -> bool {
         let Some(hwnd) = self.window.live_hwnd() else {
             return false;
@@ -239,6 +244,7 @@ impl ImeHostWindow {
         unsafe { GetForegroundWindow() == hwnd }
     }
 
+    /// Pump queued messages for both this host window and the thread's default IMM32 window.
     pub fn pump_window_messages(&mut self) {
         self.pump_ime_messages();
     }
@@ -257,6 +263,7 @@ impl ImeHostWindow {
         }
     }
 
+    /// Snapshot the current foreground window (e.g. `VRChat.exe`) so focus can be restored later.
     pub fn capture_prev_foreground(&mut self) {
         // SAFETY: Reading foreground window handle.
         let fg = unsafe { GetForegroundWindow() };
@@ -265,6 +272,7 @@ impl ImeHostWindow {
         }
     }
 
+    /// Temporarily activate and focus the off-screen IME host window so `SendInput` reaches its IME.
     pub fn acquire_focus(&mut self) {
         let Some(hwnd) = self.window.live_hwnd() else {
             return;

@@ -1,3 +1,5 @@
+//! Target process-tree WASAPI loopback worker (default `VRChat.exe`) with 50 ms silence pump.
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

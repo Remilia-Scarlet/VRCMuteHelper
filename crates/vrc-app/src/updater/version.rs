@@ -1,3 +1,6 @@
+//! Release version tag normalization and semantic version comparison (`major.minor.patch` + pre-release).
+
+/// Strip surrounding whitespace and a leading `v` / `V` prefix from a release tag.
 pub fn normalize_version(raw: &str) -> String {
     raw.trim().trim_start_matches(['v', 'V']).to_string()
 }
@@ -25,6 +28,8 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
     Some((major, minor, patch, has_prerelease))
 }
 
+/// Return `true` if `latest` represents a strictly newer SemVer release than `current`
+/// (including graduating from a pre-release to the matching stable version).
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     let Some((c_maj, c_min, c_pat, c_pre)) = parse_semver(current) else {
         return false;

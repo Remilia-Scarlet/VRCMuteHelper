@@ -12,7 +12,9 @@ use libloading::Library;
 use super::d3d11::D3d11Uploader;
 
 const VR_APPLICATION_OVERLAY: i32 = 2;
+/// OpenVR `ETrackingUniverseOrigin::TrackingUniverseStanding` (`1`).
 pub const TRACKING_UNIVERSE_STANDING: i32 = 1;
+/// OpenVR `k_unTrackedDeviceIndex_Hmd` (`0`).
 pub const TRACKED_DEVICE_INDEX_HMD: u32 = 0;
 /// OpenVR `VROverlayFlags_IsPremultiplied` (`1 << 21 = 2097152`): tells the compositor that
 /// submitted RGBA textures already have RGB premultiplied by alpha.
@@ -29,17 +31,26 @@ const FNTABLE_IVROVERLAY: &[u8] = b"FnTable:IVROverlay_028\0";
 /// `IVRInput_010` has a frozen 32-slot FnTable layout supported across SteamVR 1.x and 2.x.
 const FNTABLE_IVRINPUT: &[u8] = b"FnTable:IVRInput_010\0";
 
+/// Bitmask flag for `IVRInput::GetOriginLocalizedName` requesting hand label (`VRInputString_Hand`).
 pub const VR_INPUT_STRING_HAND: i32 = 1 << 0;
+/// Bitmask flag for `IVRInput::GetOriginLocalizedName` requesting input source label (`VRInputString_InputSource`).
 pub const VR_INPUT_STRING_INPUT_SOURCE: i32 = 1 << 2;
 
+/// Opaque OpenVR overlay handle (`VROverlayHandle_t`).
 pub type VROverlayHandle_t = u64;
+/// Opaque OpenVR action set handle (`VRActionSetHandle_t`).
 pub type VRActionSetHandle_t = u64;
+/// Opaque OpenVR action handle (`VRActionHandle_t`).
 pub type VRActionHandle_t = u64;
+/// Opaque OpenVR input source/origin handle (`VRInputValueHandle_t`).
 pub type VRInputValueHandle_t = u64;
 
+/// Failure reasons returned when connecting to SteamVR via [`OpenVrApi::init`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenVrInitError {
+    /// `vrserver.exe` was not detected running, so `openvr_api.dll` was not initialized.
     NotRunning,
+    /// Loading `openvr_api.dll`, initializing the overlay session, or querying FnTables failed.
     InitFailed(String),
 }
 
@@ -425,24 +436,28 @@ impl OpenVrApi {
         })
     }
 
+    /// Register an OpenVR `.vrmanifest` file with SteamVR (`IVRApplications::AddApplicationManifest`).
     pub fn add_application_manifest(&self, path: &str, temporary: bool) -> Result<i32, String> {
         let c_path = to_cstring(path)?;
         // SAFETY: Session keeps `self.applications` alive; `c_path` is NUL-terminated.
         Ok(unsafe { ((*self.applications).AddApplicationManifest)(c_path.as_ptr(), temporary) })
     }
 
+    /// Associate `pid` with the registered application key `app_key` (`IVRApplications::IdentifyApplication`).
     pub fn identify_application(&self, pid: u32, app_key: &str) -> Result<i32, String> {
         let c_app_key = to_cstring(app_key)?;
         // SAFETY: Session keeps `self.applications` alive; `c_app_key` is NUL-terminated.
         Ok(unsafe { ((*self.applications).IdentifyApplication)(pid, c_app_key.as_ptr()) })
     }
 
+    /// Register the SteamVR Input action manifest JSON path (`IVRInput::SetActionManifestPath`).
     pub fn set_action_manifest_path(&self, path: &str) -> Result<i32, String> {
         let c_path = to_cstring(path)?;
         // SAFETY: Session keeps `self.input` alive; `c_path` is NUL-terminated.
         Ok(unsafe { ((*self.input).SetActionManifestPath)(c_path.as_ptr()) })
     }
 
+    /// Query whether SteamVR auto-launches `app_key` on startup (`IVRApplications::GetApplicationAutoLaunch`).
     pub fn get_application_auto_launch(&self, app_key: &str) -> bool {
         let Ok(c_app_key) = to_cstring(app_key) else {
             return false;
@@ -451,6 +466,7 @@ impl OpenVrApi {
         unsafe { ((*self.applications).GetApplicationAutoLaunch)(c_app_key.as_ptr()) != 0 }
     }
 
+    /// Enable or disable SteamVR auto-launch for `app_key` (`IVRApplications::SetApplicationAutoLaunch`).
     pub fn set_application_auto_launch(&self, app_key: &str, enabled: bool) -> Result<i32, String> {
         let c_app_key = to_cstring(app_key)?;
         // SAFETY: Session keeps `self.applications` alive; `c_app_key` is NUL-terminated.
@@ -459,6 +475,7 @@ impl OpenVrApi {
         })
     }
 
+    /// Look up the handle for an action set path such as `"/actions/main"`.
     pub fn get_action_set_handle(&self, path: &str) -> Result<VRActionSetHandle_t, String> {
         let c = to_cstring(path)?;
         let mut handle = 0;
@@ -470,6 +487,7 @@ impl OpenVrApi {
         Ok(handle)
     }
 
+    /// Look up the handle for an individual action path such as `"/actions/main/in/UiClick"`.
     pub fn get_action_handle(&self, path: &str) -> Result<VRActionHandle_t, String> {
         let c = to_cstring(path)?;
         let mut handle = 0;
@@ -481,6 +499,7 @@ impl OpenVrApi {
         Ok(handle)
     }
 
+    /// Look up the handle for an input source path such as `"/user/hand/right"`.
     pub fn get_input_source_handle(&self, path: &str) -> Result<VRInputValueHandle_t, String> {
         let c = to_cstring(path)?;
         let mut handle = 0;
@@ -492,6 +511,7 @@ impl OpenVrApi {
         Ok(handle)
     }
 
+    /// Poll SteamVR Input state for `action_set` (`IVRInput::UpdateActionState`); returns `EVRInputError` (`0` = ok).
     pub fn update_action_state(&self, action_set: VRActionSetHandle_t) -> i32 {
         let mut active_set = VRActiveActionSet_t {
             ulActionSet: action_set,
@@ -510,6 +530,7 @@ impl OpenVrApi {
         }
     }
 
+    /// Read boolean action state for `action`, optionally restricted to a single input source (`restrict = 0` for any).
     pub fn get_digital_action_data(
         &self,
         action: VRActionHandle_t,
@@ -532,6 +553,7 @@ impl OpenVrApi {
         }
     }
 
+    /// Read 2D analog action state (e.g. thumbstick scroll) for `action`, optionally restricted to `restrict`.
     pub fn get_analog_action_data(
         &self,
         action: VRActionHandle_t,
@@ -554,6 +576,7 @@ impl OpenVrApi {
         }
     }
 
+    /// Read predicted next-frame 6DoF pose for `action` in tracking universe `origin`.
     pub fn get_pose_action_data_for_next_frame(
         &self,
         action: VRActionHandle_t,
@@ -578,6 +601,7 @@ impl OpenVrApi {
         }
     }
 
+    /// Open SteamVR's controller binding UI in the VR dashboard (or on desktop when `show_on_desktop` is `true`).
     pub fn open_binding_ui(
         &self,
         app_key: Option<&str>,
@@ -596,6 +620,7 @@ impl OpenVrApi {
         Ok(unsafe { ((*self.input).OpenBindingUI)(ptr, action_set, device, show_on_desktop) })
     }
 
+    /// Query up to 8 structured controller binding entries for `action` (`IVRInput::GetActionBindingInfo`).
     pub fn get_action_binding_info(&self, action: VRActionHandle_t) -> Option<Vec<InputBindingInfo>> {
         let mut infos = [InputBindingInfo_t::default(); 8];
         let mut returned: u32 = 0;
@@ -625,6 +650,7 @@ impl OpenVrApi {
         )
     }
 
+    /// Query up to 8 raw input origin handles bound to `action` in `action_set` (`IVRInput::GetActionOrigins`).
     pub fn get_action_origins(
         &self,
         action_set: VRActionSetHandle_t,
@@ -643,6 +669,7 @@ impl OpenVrApi {
         (rc == 0).then_some(origins)
     }
 
+    /// Fetch the localized SteamVR display name for `origin` filtered by `bitmask`.
     pub fn get_origin_localized_name(
         &self,
         origin: VRInputValueHandle_t,
@@ -661,6 +688,7 @@ impl OpenVrApi {
         (rc == 0).then(|| bytes_cstr_to_string(&buf).trim().to_owned())
     }
 
+    /// Query the current HMD 3x4 tracking matrix in universe `origin`, returning `None` if pose is invalid.
     pub fn get_hmd_pose(&self, origin: i32) -> Option<[[f32; 4]; 3]> {
         let mut hmd_pose = TrackedDevicePose_t::default();
         // SAFETY: Session keeps `self.system` alive; `hmd_pose` is writable for count 1.
@@ -670,6 +698,7 @@ impl OpenVrApi {
         (hmd_pose.bPoseIsValid != 0).then_some(hmd_pose.mDeviceToAbsoluteTracking.m)
     }
 
+    /// Drain pending OpenVR system events and return `true` (acknowledging exit) if `VREvent_Quit` arrived.
     pub fn poll_quit_event(&self) -> bool {
         let mut event = VREvent_t::default();
         let size = size_of::<VREvent_t>() as u32;
@@ -687,6 +716,7 @@ impl OpenVrApi {
         quit
     }
 
+    /// Create a hidden OpenVR overlay with unique `key`, display `name`, and compositing `sort_order`.
     pub fn create_overlay(
         &self,
         key: &str,
@@ -713,16 +743,19 @@ impl OpenVrApi {
         Ok(handle)
     }
 
+    /// Show an overlay (`IVROverlay::ShowOverlay`), returning raw `EVROverlayError` (`0` = ok).
     pub fn show_overlay(&self, handle: VROverlayHandle_t) -> i32 {
         // SAFETY: Session keeps `self.overlay` alive.
         unsafe { ((*self.overlay).ShowOverlay)(handle) }
     }
 
+    /// Hide an overlay (`IVROverlay::HideOverlay`), returning raw `EVROverlayError` (`0` = ok).
     pub fn hide_overlay(&self, handle: VROverlayHandle_t) -> i32 {
         // SAFETY: Session keeps `self.overlay` alive.
         unsafe { ((*self.overlay).HideOverlay)(handle) }
     }
 
+    /// Position `handle` relative to tracked device `device_index` (e.g. HMD `0`).
     pub fn set_overlay_transform_tracked_device_relative(
         &self,
         handle: VROverlayHandle_t,
@@ -736,6 +769,7 @@ impl OpenVrApi {
         }
     }
 
+    /// Position `handle` in absolute world tracking space `origin`.
     pub fn set_overlay_transform_absolute(
         &self,
         handle: VROverlayHandle_t,
@@ -747,6 +781,7 @@ impl OpenVrApi {
         unsafe { ((*self.overlay).SetOverlayTransformAbsolute)(handle, origin, &raw) }
     }
 
+    /// Set the physical width of `handle` in meters (height derives from texture aspect ratio).
     pub fn set_overlay_width_in_meters(&self, handle: VROverlayHandle_t, width_meters: f32) -> i32 {
         // SAFETY: Session keeps `self.overlay` alive.
         unsafe { ((*self.overlay).SetOverlayWidthInMeters)(handle, width_meters) }
@@ -766,21 +801,25 @@ impl OpenVrApi {
         unsafe { ((*self.overlay).SetOverlayFlag)(handle, flag, enabled) }
     }
 
+    /// Set overall overlay alpha multiplier (`0.0..=1.0`).
     pub fn set_overlay_alpha(&self, handle: VROverlayHandle_t, alpha: f32) -> i32 {
         // SAFETY: Session keeps `self.overlay` alive.
         unsafe { ((*self.overlay).SetOverlayAlpha)(handle, alpha) }
     }
 
+    /// Detach any previously submitted texture from `handle`.
     pub fn clear_overlay_texture(&self, handle: VROverlayHandle_t) -> i32 {
         // SAFETY: Session keeps `self.overlay` alive.
         unsafe { ((*self.overlay).ClearOverlayTexture)(handle) }
     }
 
+    /// Destroy an overlay handle (`IVROverlay::DestroyOverlay`).
     pub fn destroy_overlay(&self, handle: VROverlayHandle_t) -> i32 {
         // SAFETY: Session keeps `self.overlay` alive.
         unsafe { ((*self.overlay).DestroyOverlay)(handle) }
     }
 
+    /// Submit a one-shot CPU RGBA8 buffer via `IVROverlay::SetOverlayRaw` (used for static cursor dot).
     pub fn set_overlay_raw(
         &self,
         handle: VROverlayHandle_t,
@@ -810,6 +849,7 @@ impl OpenVrApi {
         })
     }
 
+    /// Copy premultiplied RGBA8 pixels into D3D11 slot `slot_index` and submit via `SetOverlayTexture`.
     #[cfg(windows)]
     pub fn upload_overlay_texture_d3d11(
         &self,

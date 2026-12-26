@@ -1,3 +1,8 @@
+//! Streaming text translation client (`TextTranslationProvider`) for OpenAI Chat SSE and Bailian `qwen-mt-*`.
+//!
+//! Also provides lightweight source-language heuristics (including Mandarin vs. Cantonese checks)
+//! so Mandarin speech can skip unnecessary text translation in cascade mode.
+
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -291,6 +296,7 @@ impl TextTranslationProvider for DashScopeTextTranslator {
 }
 
 impl DashScopeTextTranslator {
+    /// Construct a cascade text translator from legacy [`TranslateProviderConfig`] fields.
     pub fn from_config(
         cfg: &TranslateProviderConfig,
         fallback_speak_api_key: &str,
@@ -306,6 +312,7 @@ impl DashScopeTextTranslator {
         )
     }
 
+    /// Construct an outbound Speak text translator from legacy [`SpeakProviderConfig`] fields.
     pub fn from_speak_config(cfg: &SpeakProviderConfig) -> Result<Self, SpeechError> {
         let api_key = cfg.resolve_api_key().ok_or(SpeechError::MissingApiKey)?;
         Self::new(
@@ -339,6 +346,7 @@ impl DashScopeTextTranslator {
         )
     }
 
+    /// Construct a text translator from an explicit `base_url`, `api_key`, `model`, and `target_language`.
     pub fn new(
         base_url: &str,
         api_key: String,

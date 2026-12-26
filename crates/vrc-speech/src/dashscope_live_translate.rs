@@ -1,3 +1,9 @@
+//! Aliyun Bailian Realtime LiveTranslate WebSocket client (`LiveTranslateProvider`) and event parser.
+//!
+//! Streams 16 kHz PCM16 audio as Base64 `input_audio_buffer.append` messages, enforces text-only
+//! output modalities, correlates source transcripts with translated deltas per utterance/speaker
+//! (`S1`, `S2`, ...), and deduplicates cumulative session token usage into per-turn deltas.
+
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
@@ -94,6 +100,7 @@ pub fn build_audio_append_json(pcm_bytes: &[u8]) -> String {
     .to_string()
 }
 
+/// Build a Realtime `input_audio_buffer.commit` client event JSON string.
 pub fn build_audio_commit_json() -> String {
     json!({
         "event_id": format!("evt_{}", Uuid::new_v4().simple()),
@@ -102,6 +109,7 @@ pub fn build_audio_commit_json() -> String {
     .to_string()
 }
 
+/// Build a Realtime `session.finish` client event JSON string to gracefully close the stream.
 pub fn build_session_finish_json() -> String {
     json!({
         "event_id": format!("evt_{}", Uuid::new_v4().simple()),
@@ -208,6 +216,7 @@ pub struct LiveTranslateParser {
 }
 
 impl LiveTranslateParser {
+    /// Create a fresh stateful parser for a single Realtime WebSocket session.
     pub fn new() -> Self {
         Self::default()
     }
@@ -629,6 +638,7 @@ impl LiveTranslateParser {
     }
 }
 
+/// Parsed server-sent events from DashScope Realtime LiveTranslate WebSocket frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveTranslateServerEvent {
     SessionCreated,
@@ -647,6 +657,7 @@ pub struct DashScopeLiveTranslateProvider {
 }
 
 impl DashScopeLiveTranslateProvider {
+    /// Create a Realtime LiveTranslate provider using `config` and an optional fallback API key.
     pub fn new(config: TranslateProviderConfig, fallback_speak_api_key: String) -> Self {
         Self {
             config,

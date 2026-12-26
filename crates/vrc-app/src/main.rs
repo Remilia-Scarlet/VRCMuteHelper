@@ -1,3 +1,18 @@
+//! `VRCMuteHelper` executable entry point and composition root.
+//!
+//! Initializes logging, configuration, the single-process Slint software platform, shared Tokio
+//! runtime, and token usage ledger, then dispatches [`UiSession`] to one of three host loops:
+//! - [`vr_mode`]: SteamVR Overlay loop (default when `vrserver.exe` is running).
+//! - [`desktop_mode`]: Transparent always-on-top desktop layered overlays + global hotkeys.
+//! - [`preview`]: Headless-friendly interactive 3D desktop preview (`--preview` / `--desktop`).
+//!
+//! Key supporting subsystems:
+//! - [`desktop_overlay`] / [`hud_layout`] / [`hud_callbacks`]: Desktop layered overlay host, HUD sizing, and shared Slint callbacks.
+//! - [`speak_session`] / [`translate_session`]: Async Speak and Translate audio/AI pipelines.
+//! - [`speak_editor`] / [`speak_input`] / [`vr_keyboard`] / [`vr_ime_bridge`]: Draft editing and VR IME.
+//! - [`settings_desktop`] / [`settings_actions`] / [`config_save`]: Shared Settings UI and debounced persistence.
+//! - [`updater`]: Background GitHub Releases update checker, downloader, and restart applier.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config_save;

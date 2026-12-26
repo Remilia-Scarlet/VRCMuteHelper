@@ -1,3 +1,5 @@
+//! Dirty-region Slint rasterization and OpenVR overlay transform/texture submission.
+
 use super::VrLoop;
 use crate::hud_layout::speak_display_layout;
 use glam::Mat4;

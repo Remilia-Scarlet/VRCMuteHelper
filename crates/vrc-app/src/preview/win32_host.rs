@@ -1,3 +1,5 @@
+//! Win32 preview window adapter wrapping [`PreviewHostWindow`] for event pumping and BGRA presentation.
+
 use anyhow::Result;
 use vrc_platform::win32::preview_window::{
     PreviewCursorShape, PreviewHostWindow, PreviewRawEvent,

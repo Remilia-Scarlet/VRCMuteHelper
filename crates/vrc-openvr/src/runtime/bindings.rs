@@ -1,3 +1,5 @@
+//! SteamVR controller binding inspection, formatting, and dashboard binding UI launch.
+
 use super::SteamVrRuntime;
 use crate::{OpenVrError, OVERLAY_APP_KEY};
 use vrc_platform::openvr::{
@@ -22,6 +24,7 @@ pub struct SteamVrBindingSnapshot {
 }
 
 impl SteamVrBindingSnapshot {
+    /// Placeholder snapshot displayed in Settings when SteamVR is not connected.
     pub fn disconnected() -> Self {
         let msg = "未连接 SteamVR".to_string();
         Self {

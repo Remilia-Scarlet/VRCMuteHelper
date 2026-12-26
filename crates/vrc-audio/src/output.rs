@@ -1,3 +1,5 @@
+//! Bounded async event delivery and segment-boundary resynchronization (`SpeechStart`/`SpeechEnd`).
+
 use std::collections::VecDeque;
 
 use tokio::sync::mpsc::{self, error::TrySendError};

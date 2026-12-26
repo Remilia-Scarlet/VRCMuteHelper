@@ -1,3 +1,8 @@
+//! Shared token usage and Bailian CNY cost accounting persisted in `usage.json`.
+//!
+//! Submodules separate data models (`ledger`), official Bailian rate tables and Beijing
+//! off-peak pricing (`pricing`), and thread-safe atomic persistence (`store`).
+
 mod ledger;
 mod pricing;
 mod store;

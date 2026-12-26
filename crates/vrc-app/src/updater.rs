@@ -1,3 +1,9 @@
+//! Background GitHub Releases update checker, downloader, package extractor, and restart applier.
+//!
+//! Submodules separate release discovery (`release`), semantic version comparison (`version`),
+//! proxy-aware HTTP client setup (`proxy`), zip/exe download staging (`download`), and detached
+//! PowerShell self-replacement (`powershell`).
+
 mod download;
 mod powershell;
 mod proxy;
@@ -16,9 +22,12 @@ use proxy::build_updater_http_client;
 use release::{fetch_latest_release, select_release_asset};
 pub use version::{is_newer_version, normalize_version};
 
+/// Compile-time application version injected by `build.rs` (from `VRCMUTEHELPER_VERSION` or workspace `Cargo.toml`).
 pub const CURRENT_VERSION: &str = env!("APP_VERSION");
+/// Public GitHub Releases fallback URL opened when the user chooses manual download.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases";
 
+/// Lifecycle phase of the background auto-updater state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateStage {
     Idle,
@@ -31,6 +40,7 @@ pub enum UpdateStage {
     Failed,
 }
 
+/// Verified downloaded update artifact staged in a temporary directory awaiting restart.
 #[derive(Debug, Clone)]
 pub enum PreparedPayload {
     /// Directory containing `VRCMuteHelper.exe` (and optional `assets/`).
@@ -39,6 +49,7 @@ pub enum PreparedPayload {
     SingleExe(PathBuf),
 }
 
+/// Immutable UI-facing snapshot of updater stage, release metadata, and download progress.
 #[derive(Debug, Clone)]
 pub struct UpdateSnapshot {
     pub stage: UpdateStage,
@@ -71,6 +82,7 @@ impl UpdateSnapshot {
         }
     }
 
+    /// Returns `true` when a newer release was discovered and is downloading, extracting, ready, applying, or failed.
     pub fn has_new_version(&self) -> bool {
         self.latest_version.is_some()
             && matches!(
@@ -83,6 +95,7 @@ impl UpdateSnapshot {
             )
     }
 
+    /// Normalized progress bar fill ratio in `0.0..=1.0` for the update dialog.
     pub fn progress_ratio(&self) -> f32 {
         match self.stage {
             UpdateStage::Ready | UpdateStage::Applying | UpdateStage::Extracting => 1.0,
@@ -96,6 +109,7 @@ impl UpdateSnapshot {
         }
     }
 
+    /// Localized Chinese status line summarizing current download, extraction, readiness, or error state.
     pub fn progress_text(&self) -> String {
         match self.stage {
             UpdateStage::Downloading => {
@@ -124,6 +138,7 @@ impl UpdateSnapshot {
     }
 }
 
+/// Background thread handle polling GitHub Releases and staging verified updates.
 pub struct UpdateController {
     state: Arc<Mutex<UpdateSnapshot>>,
     retry_tx: Sender<()>,
@@ -165,6 +180,7 @@ impl UpdateController {
         Self { state, retry_tx }
     }
 
+    /// Return a cloned [`UpdateSnapshot`] reflecting the latest updater progress.
     pub fn snapshot(&self) -> UpdateSnapshot {
         self.state
             .lock()
@@ -172,6 +188,7 @@ impl UpdateController {
             .unwrap_or_else(|_| UpdateSnapshot::new())
     }
 
+    /// Trigger a fresh check/download attempt when not already downloading, extracting, or applying.
     pub fn retry_download(&self) {
         if let Ok(mut g) = self.state.lock() {
             if matches!(

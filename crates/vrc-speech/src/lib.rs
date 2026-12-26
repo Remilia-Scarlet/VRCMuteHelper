@@ -1,4 +1,15 @@
 //! Speech-to-text and live translation provider traits and cloud/local adapters.
+//!
+//! Exposes three async provider traits ([`SpeechToTextProvider`], [`LiveTranslateProvider`],
+//! [`TextTranslationProvider`]) plus factory construction and multi-provider adapters:
+//! - [`factory`]: Resolves configured [`vrc_core::ResolvedModel`] entries into concrete providers.
+//! - [`dashscope_paraformer`]: Aliyun Bailian duplex streaming ASR WebSocket adapter.
+//! - [`dashscope_live_translate`]: Aliyun Bailian Realtime simultaneous translation adapter.
+//! - [`dashscope_text_translate`]: OpenAI-compatible SSE & Bailian `qwen-mt-*` text translator.
+//! - [`deepgram_asr`]: Deepgram native streaming ASR WebSocket adapter.
+//! - [`openai_audio_http`]: Utterance-segmented HTTP multipart `/audio/transcriptions` adapter.
+//! - [`probe`]: Provider connectivity testing and remote `/models` discovery.
+//! - [`proxy`]: Per-endpoint system proxy routing (direct for domestic official APIs).
 
 pub mod dashscope_live_translate;
 pub mod dashscope_paraformer;
@@ -70,10 +81,12 @@ pub struct SttTokenUsage {
 }
 
 impl SttTokenUsage {
+    /// Combined input and output token count (saturating on overflow).
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
 
+    /// Returns `true` when both input and output token counts are zero.
     pub fn is_empty(&self) -> bool {
         self.input_tokens == 0 && self.output_tokens == 0
     }
@@ -94,6 +107,7 @@ pub enum SttProviderEvent {
     Error(SpeechError),
 }
 
+/// Errors returned by speech recognition, live translation, and text translation providers.
 #[derive(Debug, Clone, Error)]
 pub enum SpeechError {
     #[error("missing API key for the selected model provider")]
@@ -292,6 +306,7 @@ pub struct TranslateTokenUsage {
 }
 
 impl TranslateTokenUsage {
+    /// Sum of all audio and text input/output token counts (saturating on overflow).
     pub fn total_tokens(&self) -> u64 {
         self.audio_input_tokens
             .saturating_add(self.text_input_tokens)
@@ -299,6 +314,7 @@ impl TranslateTokenUsage {
             .saturating_add(self.audio_output_tokens)
     }
 
+    /// Returns `true` when all multimodal token counters are zero.
     pub fn is_empty(&self) -> bool {
         self.total_tokens() == 0
     }
@@ -352,11 +368,13 @@ pub struct AudioUsageTracker {
 }
 
 impl AudioUsageTracker {
+    /// Add `bytes` of streamed PCM audio to the atomic byte counter.
     pub fn record_bytes(&self, bytes: usize) {
         self.streamed_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
+    /// Total number of PCM bytes recorded so far.
     pub fn total_bytes(&self) -> u64 {
         self.streamed_bytes.load(Ordering::Relaxed)
     }

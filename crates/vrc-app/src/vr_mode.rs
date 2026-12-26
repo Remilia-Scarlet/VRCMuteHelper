@@ -1,3 +1,10 @@
+//! SteamVR Overlay event loop managing 3D HUD poses, controller ray interaction, and VR Settings.
+//!
+//! Splits per-frame work across three internal submodules:
+//! - `interaction`: Controller ray intersection, cursor placement, Slint pointer/scroll injection, and move/resize.
+//! - `settings`: In-VR Settings overlay panel synchronization and desktop console action dispatch.
+//! - `upload`: Dirty-region software rendering and D3D11 OpenVR overlay texture upload.
+
 mod interaction;
 #[cfg(windows)]
 mod settings;

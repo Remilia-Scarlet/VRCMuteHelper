@@ -1,3 +1,5 @@
+//! VR controller ray intersection, cursor overlay positioning, Slint event injection, and drag/resize handling.
+
 use super::upload::apply_hud_transform;
 use super::VrLoop;
 use crate::hud_layout::{

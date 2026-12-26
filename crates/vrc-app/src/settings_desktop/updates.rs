@@ -1,3 +1,5 @@
+//! Settings Update banner and release-notes Markdown dialog state synchronization.
+
 use std::cell::RefCell;
 use std::rc::Rc;
 

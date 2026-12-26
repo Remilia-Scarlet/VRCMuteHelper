@@ -1,3 +1,8 @@
+//! Aliyun Bailian (DashScope) duplex streaming ASR WebSocket provider (`SpeechToTextProvider`).
+//!
+//! Handles `run-task` / `task-started` handshake, pre-ready PCM buffering (capped at ~10 s),
+//! `finish-task` graceful finalization, heartbeat filtering, and per-task token usage deltas.
+
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -222,6 +227,7 @@ pub struct DashScopeParaformerProvider {
 }
 
 impl DashScopeParaformerProvider {
+    /// Create a DashScope streaming ASR provider from `config`.
     pub fn new(config: SpeakProviderConfig) -> Self {
         Self { config }
     }

@@ -1,3 +1,11 @@
+//! Interactive 3D desktop preview host (`--preview` / `--desktop`) for headset-free development.
+//!
+//! Shares the real Speak/Translate sessions, `InteractionController`, virtual keyboard/IME bridge,
+//! and Settings window while rendering perspective-projected HUD quads onto a Win32 window:
+//! - `compositor`: Pure-CPU bilinear perspective compositor producing BGRA frames.
+//! - `win32_host`: Native Win32 preview window and message pump.
+//! - `input` / `pointer`: Ordered pointer queue and mouse-to-VR-ray interaction mapping.
+
 mod compositor;
 #[cfg(any(windows, test))]
 mod input;

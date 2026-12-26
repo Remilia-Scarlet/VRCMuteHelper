@@ -24,6 +24,7 @@ use super::common::{
     to_wide, OwnedWindow, WM_MOUSELEAVE,
 };
 
+/// Pointer, keyboard, resize, and focus events emitted by [`NativeSettingsWindow`].
 #[derive(Debug, Clone)]
 pub enum SettingsInputEvent {
     Resized(u32, u32),
@@ -91,6 +92,7 @@ fn decode_wm_char(pending_high_surrogate: &mut Option<u16>, code: u32) -> Option
     }
 }
 
+/// Native Win32 control window hosting the software-rendered Slint settings UI.
 pub struct NativeSettingsWindow {
     window: OwnedWindow<SettingsWndState>,
     bgra_buf: Vec<u8>,

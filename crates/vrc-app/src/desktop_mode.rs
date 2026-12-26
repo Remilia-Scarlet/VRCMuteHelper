@@ -1,3 +1,9 @@
+//! VRChat Desktop Mode event loop hosting transparent layered overlays and global hotkeys.
+//!
+//! Runs whenever SteamVR is not active (or `--desktop-overlay` is passed), driving the Speak
+//! and Translate [`LayeredHudWindow`]s, global/contextual hotkeys, click-through locking,
+//! inline IME editing, and the shared desktop Settings console.
+
 use crate::desktop_overlay::{
     resolve_desktop_rect, DesktopHotkeyEvent, GlobalHotkeyHost, LayeredHudWindow,
 };

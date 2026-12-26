@@ -1,3 +1,5 @@
+//! Local pure-Rust neural voice activity detector (`earshot`) and Pre-roll/Hangover gate.
+
 use std::collections::VecDeque;
 
 use vrc_core::AudioConfig;
@@ -25,6 +27,7 @@ pub struct EarshotVad {
 }
 
 impl EarshotVad {
+    /// Create a fresh `earshot` neural VAD detector instance.
     pub fn new() -> Self {
         Self {
             detector: earshot::Detector::default(),
@@ -76,6 +79,7 @@ pub struct VadGate<E: VadEngine> {
 }
 
 impl<E: VadEngine> VadGate<E> {
+    /// Construct a VAD gate from `engine` and `cfg` (deriving threshold, Pre-roll, and Hangover frame counts).
     pub fn new(engine: E, cfg: &AudioConfig) -> Self {
         let threshold = (1.0 - cfg.vad_sensitivity).clamp(0.15, 0.85);
         let pre_roll_frames =

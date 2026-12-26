@@ -23,6 +23,7 @@ use super::common::{
     dispatch_wnd_proc, present_bgra_to_hwnd, to_wide, OwnedWindow, WM_MOUSELEAVE,
 };
 
+/// Win32 cursor shape displayed inside the 3D desktop preview window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewCursorShape {
     Arrow,
@@ -33,6 +34,7 @@ pub enum PreviewCursorShape {
     SizeAll,
 }
 
+/// Raw pointer, resize, and keyboard shortcut events emitted by [`PreviewHostWindow`].
 #[derive(Debug, Clone, Copy)]
 pub enum PreviewRawEvent {
     Quit,
@@ -88,6 +90,7 @@ impl PreviewWndState {
     }
 }
 
+/// Native Win32 window hosting the interactive 3D desktop preview compositor.
 pub struct PreviewHostWindow {
     window: OwnedWindow<PreviewWndState>,
 }

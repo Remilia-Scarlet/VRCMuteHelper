@@ -1,3 +1,5 @@
+//! Pure-CPU bilinear perspective compositor projecting offscreen HUD surfaces into a 3D preview frame.
+
 use glam::{Mat4, Vec3};
 use vrc_core::{HudKind, WindowPose};
 use vrc_openvr::math::{intersect_hud_quad, matrix34_to_mat4, pose_to_hmd_matrix34};

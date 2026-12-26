@@ -1,3 +1,9 @@
+//! Persistent application configuration (`config.json`), defaults, and legacy migrations.
+//!
+//! Configuration is stored under `%AppData%\VRCMuteHelper\config.json` (or beside the executable
+//! in portable mode) and written atomically via `.json.tmp` rename. Unknown or missing fields fall
+//! back to sensible defaults via `#[serde(default)]` for forward/backward compatibility.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +16,7 @@ use crate::models::ModelRegistry;
 const DEFAULT_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
 const DEFAULT_LIVE_TRANSLATE_MODEL: &str = "qwen3.8-livetranslate-flash-realtime";
 
+/// Errors returned when locating, reading, parsing, serializing, or atomically saving `config.json` / `usage.json`.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to determine config directory")]
@@ -36,6 +43,7 @@ pub enum ConfigError {
     Serialize(#[from] serde_json::Error),
 }
 
+/// Root application configuration persisted in `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -62,6 +70,7 @@ impl Default for AppConfig {
     }
 }
 
+/// VRChat OSC delivery, auto-send, character limit, and rate-limiting settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OscConfig {
@@ -86,13 +95,17 @@ impl Default for OscConfig {
     }
 }
 
+/// Audio source strategy used by the Translate channel to capture other players' speech.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TranslateCaptureMode {
+    /// Capture only the configured target process tree (default `VRChat.exe`) via WASAPI process loopback.
     ProcessLoopback,
+    /// Capture full system mix from a playback output device via `cpal` loopback.
     PlaybackDevice,
 }
 
+/// Microphone, loopback capture, and local neural VAD gating settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AudioConfig {
@@ -121,6 +134,7 @@ impl Default for AudioConfig {
     }
 }
 
+/// Speak-channel STT, outbound multi-language translation toggles, and legacy Bailian endpoint fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SpeakProviderConfig {
@@ -167,6 +181,7 @@ impl SpeakProviderConfig {
     }
 }
 
+/// Pipeline strategy for translating incoming speech on the Translate HUD.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TranslateMode {
@@ -184,6 +199,7 @@ impl Default for TranslateMode {
     }
 }
 
+/// Translate-channel mode selection, subtitle display toggles, and legacy Bailian endpoint fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TranslateProviderConfig {
@@ -239,6 +255,7 @@ impl TranslateProviderConfig {
     }
 }
 
+/// Reference frame used to anchor VR HUD overlays in SteamVR.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowAnchorMode {
@@ -254,6 +271,7 @@ impl Default for WindowAnchorMode {
     }
 }
 
+/// VR overlay anchor mode, startup behavior, and per-window 3D pose settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WindowsConfig {
@@ -308,6 +326,7 @@ impl Default for SettingsVrWindowConfig {
     }
 }
 
+/// Persisted VR 3D pose, opacity, font size, and lock state for the Speak HUD.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SpeakWindowConfig {
@@ -340,6 +359,7 @@ impl Default for SpeakWindowConfig {
     }
 }
 
+/// Persisted VR 3D pose, opacity, line limit, font size, and lock state for the Translate HUD.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TranslateWindowConfig {
@@ -395,6 +415,7 @@ impl Default for DesktopWindowRect {
 }
 
 impl DesktopWindowRect {
+    /// Default desktop floating geometry for the Speak overlay (`700x290`, auto-positioned).
     pub fn speak_default() -> Self {
         Self {
             x: None,
@@ -405,6 +426,7 @@ impl DesktopWindowRect {
         }
     }
 
+    /// Default desktop floating geometry for the Translate overlay (`760x360`, auto-positioned).
     pub fn translate_default() -> Self {
         Self {
             x: None,

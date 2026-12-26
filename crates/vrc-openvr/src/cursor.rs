@@ -1,3 +1,5 @@
+//! Procedural 32x32 anti-aliased laser cursor sprite uploaded once to `vrcmutehelper.cursor`.
+
 /// Pixel dimensions of the shared VR laser cursor overlay (`vrcmutehelper.cursor`).
 pub const CURSOR_SIZE_PX: u32 = 32;
 /// Physical diameter of the cursor overlay in meters (1.6 cm).

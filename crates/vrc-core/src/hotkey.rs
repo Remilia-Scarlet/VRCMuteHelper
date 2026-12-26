@@ -1,3 +1,10 @@
+//! Desktop global and contextual keyboard shortcut parsing, validation, and UI formatting.
+//!
+//! Global hotkeys require at least one modifier for regular keys (to avoid hijacking VRChat
+//! typing or movement), while function keys (`F1`–`F12`) and navigation keys may be bound bare.
+//! Contextual hotkeys (active only when editing Speak drafts in manual desktop mode) additionally
+//! allow bare `Enter`, `Backspace`, and `Delete`.
+
 use std::fmt;
 
 /// Parsed keyboard shortcut usable with Win32 `RegisterHotKey`.
@@ -204,6 +211,7 @@ pub fn format_hotkey_button_badge(raw: &str) -> String {
     }
 }
 
+/// Returns `true` if `vk` is a Windows modifier virtual-key code (`Shift`, `Ctrl`, `Alt`, or `Win`).
 pub fn is_modifier_vk(vk: u32) -> bool {
     matches!(
         vk,
@@ -264,6 +272,9 @@ fn parse_vk_token(token: &str) -> Option<u32> {
     }
 }
 
+/// Convert a supported Windows virtual-key code (`vk`) into its canonical config/UI key label.
+///
+/// Returns `None` for unsupported or modifier-only virtual keys.
 pub fn vk_to_label(vk: u32) -> Option<String> {
     match vk {
         0x30..=0x39 | 0x41..=0x5A => Some((vk as u8 as char).to_string()),

@@ -197,6 +197,7 @@ impl ProcessLoopbackStream {
         })
     }
 
+    /// Start the underlying WASAPI capture stream (`IAudioClient::Start`).
     pub fn start(&mut self) -> Result<(), String> {
         // SAFETY: `audio_client` is initialized with an event handle attached.
         unsafe { self.audio_client.Start() }

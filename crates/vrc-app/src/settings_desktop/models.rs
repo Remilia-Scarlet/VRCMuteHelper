@@ -1,3 +1,5 @@
+//! Settings Models tab & Model Manager dialog: multi-provider CRUD, quickstart, and live connection probes.
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;

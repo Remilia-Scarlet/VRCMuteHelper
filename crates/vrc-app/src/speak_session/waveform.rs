@@ -1,3 +1,5 @@
+//! 14-bar rolling microphone level ring buffer (`WaveformRing`) with silence-settled dirty gating.
+
 /// Number of vertical bars displayed in the Speak HUD header waveform visualizer.
 pub const WAVEFORM_BAR_COUNT: usize = 14;
 

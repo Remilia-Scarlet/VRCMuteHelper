@@ -1,3 +1,5 @@
+//! Runtime `.vrmanifest` generation, SteamVR application identification, and auto-launch sync.
+
 use super::SteamVrRuntime;
 use crate::{OpenVrError, OVERLAY_APP_KEY};
 use std::path::{Path, PathBuf};

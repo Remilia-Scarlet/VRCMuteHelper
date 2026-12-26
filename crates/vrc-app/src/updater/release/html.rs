@@ -1,3 +1,5 @@
+//! HTML fallback scraper for GitHub Releases when the REST API is rate-limited.
+
 use vrc_core::markdown::html_to_markdown;
 
 use super::GitHubAsset;

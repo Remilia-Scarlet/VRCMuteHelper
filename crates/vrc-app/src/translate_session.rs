@@ -1,3 +1,12 @@
+//! Translate channel background orchestration: loopback capture, dual-mode translation, and subtitle state.
+//!
+//! Splits responsibilities into cohesive submodules:
+//! - `controller`: Main-thread [`TranslateController`] handle, command queue, and HUD `VecModel` sync.
+//! - `provider`: Unified provider construction and event normalization for hot-reloadable sessions.
+//! - `live`: Plan A end-to-end Realtime LiveTranslate session lifecycle and idle timeout handling.
+//! - `cascade`: Plan B cascade ASR + streaming text translation with Mandarin skip heuristic.
+//! - `subtitle`: Rolling speaker-attributed subtitle buffer (`SubtitleBuffer`) and speaker color palette.
+
 mod cascade;
 mod controller;
 mod live;

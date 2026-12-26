@@ -1,3 +1,5 @@
+//! Unified per-stream frame processing pipeline (resampling, local VAD gating, and ~20 Hz level metering).
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 

@@ -1,3 +1,5 @@
+//! Shared Slint callback wiring for Speak and Translate HUDs across VR, Desktop, and Preview hosts.
+
 use crate::config_save::ConfigSave;
 use crate::speak_session::{SpeakCommand, SpeakController, SpeakTranslateTargets};
 use crate::translate_session::{TranslateCommand, TranslateController};

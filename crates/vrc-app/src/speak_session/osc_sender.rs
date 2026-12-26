@@ -1,3 +1,5 @@
+//! Rate-limited async OSC UDP delivery queue and `/chatbox/typing` indicator management.
+
 use std::collections::VecDeque;
 
 use tokio::sync::{mpsc, watch};

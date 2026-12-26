@@ -1,3 +1,15 @@
+//! Shared pure-Rust domain layer for VRCMuteHelper.
+//!
+//! Contains all OS- and UI-agnostic models and utilities shared across workspace crates:
+//! - [`config`]: Persistent application settings (`config.json`) with atomic write and defaults.
+//! - [`models`]: Multi-provider model registry, wire protocol metadata, and endpoint resolution.
+//! - [`usage`]: Shared token/CNY cost ledger (`usage.json`) with daily/monthly rollover.
+//! - [`events`]: Cross-layer application events and 3D HUD pose descriptors.
+//! - [`hotkey`]: Parsing, validation, and formatting for Windows global/contextual hotkeys.
+//! - [`osc`]: VRChat UDP OSC client (`/chatbox/input`, `/chatbox/typing`) and packet encoders.
+//! - [`markdown`]: Lightweight CommonMark/GFM subset parser for release notes and help dialogs.
+//! - [`logging`]: Console + daily rotating log file + optional `--debug` tracing setup.
+
 pub mod config;
 pub mod events;
 pub mod hotkey;

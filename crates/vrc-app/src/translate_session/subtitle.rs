@@ -1,3 +1,5 @@
+//! Rolling speaker-attributed subtitle buffer (`SubtitleBuffer`), speaker palette, and Slint item conversion.
+
 use vrc_render::{Color, SubtitleItem};
 use vrc_speech::{looks_like_mandarin_chinese, TranslateEvent};
 

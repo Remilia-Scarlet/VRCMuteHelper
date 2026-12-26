@@ -1,3 +1,5 @@
+//! Single-process Slint [`Platform`] adapter using `MinimalSoftwareWindow` and Windows clipboard.
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -18,6 +20,7 @@ pub struct VrcSlintPlatform {
 }
 
 impl VrcSlintPlatform {
+    /// Create a new platform instance anchored to `Instant::now()` for Slint animations/timers.
     pub fn new() -> Self {
         Self {
             start_time: Instant::now(),

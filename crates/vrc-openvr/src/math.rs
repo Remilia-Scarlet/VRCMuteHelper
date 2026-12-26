@@ -1,3 +1,5 @@
+//! 3D pose transforms, roll-free world anchoring, ergonomic pose clamping, and ray-quad intersection.
+
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use vrc_core::{HudKind, WindowPose};
 
@@ -10,9 +12,13 @@ pub struct Matrix34 {
     pub m: [[f32; 4]; 3],
 }
 
+/// Minimum physical HUD width in meters (`15 cm`).
 pub const MIN_WIDTH_METERS: f32 = 0.15;
+/// Maximum physical HUD width in meters (`90 cm`).
 pub const MAX_WIDTH_METERS: f32 = 0.90;
+/// Minimum clamped HUD width-to-height aspect ratio (`1.0`).
 pub const MIN_ASPECT_RATIO: f32 = 1.0;
+/// Maximum clamped HUD width-to-height aspect ratio (`3.5`).
 pub const MAX_ASPECT_RATIO: f32 = 3.5;
 
 /// Clamp HUD width and aspect ratio to safe ergonomic bounds.
@@ -84,6 +90,7 @@ pub fn cursor_matrix34(world_point: Vec3, world_normal: Vec3) -> Matrix34 {
     mat4_to_matrix34(Mat4::from_rotation_translation(rotation, pos))
 }
 
+/// Convert a column-major `glam::Mat4` affine transform into OpenVR's row-major 3x4 [`Matrix34`].
 pub fn mat4_to_matrix34(mat: Mat4) -> Matrix34 {
     let cols = mat.to_cols_array_2d();
     Matrix34 {

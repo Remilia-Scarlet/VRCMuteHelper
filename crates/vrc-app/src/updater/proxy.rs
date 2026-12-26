@@ -1,3 +1,5 @@
+//! Proxy-aware HTTP client builder for GitHub Releases queries and asset downloads.
+
 use std::time::Duration;
 
 use anyhow::{Context, Result};

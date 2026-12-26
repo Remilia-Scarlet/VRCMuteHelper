@@ -1,3 +1,5 @@
+//! Settings Audio & VAD tab UI population, device refresh, and callback bindings.
+
 use std::cell::RefCell;
 use std::rc::Rc;
 

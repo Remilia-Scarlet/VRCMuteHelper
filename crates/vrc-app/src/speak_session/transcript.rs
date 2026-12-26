@@ -1,3 +1,5 @@
+//! Per-session partial and committed sentence transcript buffer (`SpeakTranscriptBuffer`).
+
 use vrc_speech::SttEvent;
 
 /// Combines committed final sentences with per-session currently streaming partial sentences.

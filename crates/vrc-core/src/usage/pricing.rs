@@ -1,3 +1,5 @@
+//! Official Aliyun Bailian (Beijing) token pricing tables, off-peak rules, and UI formatters.
+
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
 
 const OFF_PEAK_SUFFIX: &str = " (闲时)";

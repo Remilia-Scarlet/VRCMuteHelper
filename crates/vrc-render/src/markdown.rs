@@ -1,6 +1,6 @@
 //! Slint UI adapter for [`vrc_core::markdown`].
 //!
-//! Converts structured [`MarkdownBlock`] / [`InlineNode`] trees produced by
+//! Converts structured [`vrc_core::markdown::MarkdownBlock`] / [`InlineNode`] trees produced by
 //! `vrc_core::markdown::parse_markdown` into Slint [`MarkdownBlockItem`] models
 //! consumed by `ui/components/markdown_view.slint` (`MarkdownView`).
 

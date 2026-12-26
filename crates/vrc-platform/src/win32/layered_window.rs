@@ -41,6 +41,7 @@ use super::common::{
     OwnedWindow, WM_MOUSELEAVE,
 };
 
+/// Win32 cursor shape displayed over a desktop layered HUD overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayeredCursorKind {
     Arrow,
@@ -69,6 +70,7 @@ pub enum OverlayTextEvent {
     EditorPointerDown,
 }
 
+/// Pointer and keyboard/IME events emitted by a [`NativeLayeredWindow`].
 #[derive(Debug, Clone)]
 pub enum LayeredWindowEvent {
     MouseMoved(f32, f32),

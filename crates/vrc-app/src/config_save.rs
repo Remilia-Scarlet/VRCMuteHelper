@@ -1,3 +1,5 @@
+//! Shared debounced `config.json` persistence coordinator with retry-on-failure and exit flush.
+
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -18,6 +20,7 @@ pub(crate) struct ConfigSave {
 }
 
 impl ConfigSave {
+    /// Create a debounced saver wrapping the shared in-memory `config` and target `path`.
     pub fn new(config: Rc<RefCell<AppConfig>>, path: PathBuf) -> Self {
         Self {
             config,
@@ -26,10 +29,12 @@ impl ConfigSave {
         }
     }
 
+    /// Destination filesystem path of `config.json`.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// Borrow the current in-memory [`AppConfig`] immutably.
     pub fn config(&self) -> std::cell::Ref<'_, AppConfig> {
         self.config.borrow()
     }
@@ -41,10 +46,12 @@ impl ConfigSave {
         value
     }
 
+    /// Mark configuration dirty and push the save deadline forward by the debounce window (`500 ms`).
     pub fn mark_dirty(&self) {
         self.deadline.set(Some(Instant::now() + DEBOUNCE));
     }
 
+    /// Poll the pending deadline from the UI loop and flush to disk once expired.
     pub fn tick(&self) {
         if self.deadline.get().is_some_and(|at| Instant::now() >= at) {
             if let Err(err) = self.save_now() {
@@ -53,6 +60,7 @@ impl ConfigSave {
         }
     }
 
+    /// Immediately write pending dirty changes if a save is scheduled.
     pub fn flush(&self) -> Result<(), ConfigError> {
         if self.deadline.get().is_some() {
             self.save_now()?;
@@ -60,6 +68,7 @@ impl ConfigSave {
         Ok(())
     }
 
+    /// Unconditionally serialize and atomically save `config.json`, scheduling retry (`5 s`) on error.
     pub fn save_now(&self) -> Result<(), ConfigError> {
         let result = self.config.borrow().save(self.path());
         self.deadline
@@ -67,6 +76,7 @@ impl ConfigSave {
         result
     }
 
+    /// Return an RAII guard that calls [`Self::flush`] when dropped at UI loop exit.
     pub fn flush_on_exit(&self) -> FlushOnExit<'_> {
         FlushOnExit(self)
     }

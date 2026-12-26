@@ -1,3 +1,5 @@
+//! Settings token usage summary bar and per-model breakdown dialog state synchronization.
+
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;

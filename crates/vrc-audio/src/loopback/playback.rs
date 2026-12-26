@@ -1,3 +1,5 @@
+//! Explicit playback-device system-mix loopback capture via `cpal` + silence pump.
+
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 

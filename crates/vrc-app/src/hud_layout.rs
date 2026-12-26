@@ -1,3 +1,5 @@
+//! HUD pixel-size derivation, VR keyboard drawer top-edge anchoring, and pose config synchronization.
+
 use std::time::Duration;
 use tracing::debug;
 use vrc_core::{AppConfig, HudKind, WindowPose};

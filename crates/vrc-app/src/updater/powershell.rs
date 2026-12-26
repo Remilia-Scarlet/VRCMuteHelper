@@ -1,3 +1,5 @@
+//! Detached PowerShell helper that waits for process exit, replaces files, and relaunches `VRCMuteHelper.exe`.
+
 use std::path::Path;
 use std::process::{Command, Stdio};
 

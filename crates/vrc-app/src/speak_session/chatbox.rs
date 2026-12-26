@@ -1,3 +1,5 @@
+//! Chatbox multi-language formatting, 10-second two-sentence merging (`ChatboxHistoryMerger`), and configurable max-char truncation (default 144).
+
 use std::time::Duration;
 
 use tokio::time::Instant;

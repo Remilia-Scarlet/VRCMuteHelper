@@ -1,3 +1,5 @@
+//! Main-thread [`TranslateController`] handle bridging UI commands and `TranslateHud` subtitle updates.
+
 use std::rc::Rc;
 
 use tokio::runtime::Handle as TokioHandle;

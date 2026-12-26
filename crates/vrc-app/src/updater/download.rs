@@ -1,3 +1,5 @@
+//! Streaming release archive/executable download, zip path-traversal validation, and payload staging.
+
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 

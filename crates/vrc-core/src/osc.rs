@@ -1,3 +1,8 @@
+//! VRChat OSC UDP client and packet encoders for `/chatbox/input` and `/chatbox/typing`.
+//!
+//! Sends fire-and-forget UDP packets to VRChat's local OSC receiver (default `127.0.0.1:9000`),
+//! enforces Unicode character chunking, and tracks send cooldown intervals.
+
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
@@ -7,6 +12,7 @@ use tracing::debug;
 
 use crate::config::OscConfig;
 
+/// Errors produced while binding the UDP socket, encoding an OSC packet, or transmitting datagrams.
 #[derive(Debug, Error)]
 pub enum OscError {
     #[error("failed to bind local UDP socket: {0}")]
@@ -29,6 +35,7 @@ pub struct OscClient {
 }
 
 impl OscClient {
+    /// Bind an ephemeral local UDP socket configured to send OSC packets to `config.host:config.port`.
     pub fn new(config: OscConfig) -> Result<Self, OscError> {
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(OscError::Bind)?;
         Ok(Self {
@@ -38,6 +45,7 @@ impl OscClient {
         })
     }
 
+    /// Formatted `"host:port"` destination string for VRChat's OSC receiver.
     pub fn target_addr(&self) -> String {
         format!("{}:{}", self.config.host, self.config.port)
     }
@@ -106,6 +114,7 @@ impl OscClient {
     }
 }
 
+/// Encode a VRChat `/chatbox/input` OSC UDP packet with `(text, immediate)` arguments.
 pub fn encode_chatbox_input(text: &str, immediate: bool) -> Result<Vec<u8>, OscError> {
     let msg = OscPacket::Message(OscMessage {
         addr: "/chatbox/input".to_string(),
@@ -114,6 +123,7 @@ pub fn encode_chatbox_input(text: &str, immediate: bool) -> Result<Vec<u8>, OscE
     Ok(encoder::encode(&msg)?)
 }
 
+/// Encode a VRChat `/chatbox/typing` OSC UDP packet with a single boolean typing flag.
 pub fn encode_chatbox_typing(typing: bool) -> Result<Vec<u8>, OscError> {
     let msg = OscPacket::Message(OscMessage {
         addr: "/chatbox/typing".to_string(),

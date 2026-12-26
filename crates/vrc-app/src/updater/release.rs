@@ -1,3 +1,5 @@
+//! GitHub Releases API discovery, HTML fallback parsing, and Windows release asset selection.
+
 mod html;
 
 use anyhow::{anyhow, Context, Result};

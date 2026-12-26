@@ -24,6 +24,7 @@ struct TextureSlot {
     height: u32,
 }
 
+/// Minimal D3D11 device/context holding persistent `ID3D11Texture2D` upload slots for OpenVR overlays.
 pub struct D3d11Uploader {
     device: ID3D11Device,
     context: ID3D11DeviceContext,

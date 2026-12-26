@@ -1,3 +1,5 @@
+//! Unified Translate provider construction, hot-reload resolution, and stream event normalization.
+
 use std::future::Future;
 use std::sync::Arc;
 

@@ -1,3 +1,9 @@
+//! Three-state VR HUD interaction controller (`Idle`, `Moving`, `Resizing`) and hit-zone classifier.
+//!
+//! Coordinates unified single-button (`UiClick`) pointer interaction across Speak, Translate,
+//! and Settings overlays: border hits resize (preserving aspect on corners and on Settings),
+//! empty-surface hits move at fixed distance, and control hits forward cleanly to Slint.
+
 use glam::{Mat4, Vec3};
 use vrc_core::{HudKind, WindowPose};
 
@@ -14,6 +20,7 @@ pub const RESIZE_BORDER_V: f32 = 0.035;
 /// Top region (in OpenVR V coordinates where V=1 is top) treated as the drag header bar.
 pub const DRAG_BAR_MIN_V: f32 = 0.84;
 
+/// Bitmask of HUD quad edges currently hit or actively being resized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EdgeMask {
     pub left: bool,
@@ -23,15 +30,20 @@ pub struct EdgeMask {
 }
 
 impl EdgeMask {
+    /// Returns `true` if at least one border edge is set.
     pub fn any(self) -> bool {
         self.left || self.right || self.top || self.bottom
     }
 }
 
+/// Functional region of a HUD panel corresponding to a normalized `(u, v)` ray hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitZone {
+    /// Outer border or corner hotzone initiating resize.
     Resize(EdgeMask),
+    /// Upper header strip reserved for dragging.
     DragBar,
+    /// Interior UI area forwarded to Slint controls.
     Content,
 }
 
@@ -91,12 +103,14 @@ pub struct InteractionController {
 }
 
 impl InteractionController {
+    /// Create a new controller starting in the `Idle` state.
     pub fn new() -> Self {
         Self {
             mode: InteractionMode::Idle,
         }
     }
 
+    /// Returns `true` while a HUD is actively being moved or resized.
     pub fn is_dragging(&self) -> bool {
         !matches!(self.mode, InteractionMode::Idle)
     }

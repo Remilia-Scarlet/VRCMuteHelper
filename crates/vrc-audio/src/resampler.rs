@@ -1,3 +1,5 @@
+//! Multi-channel to mono downmixing, `rubato` 16 kHz FFT resampling, and audio level metering.
+
 use rubato::{FftFixedIn, Resampler};
 
 use crate::{AudioError, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES};
@@ -14,6 +16,10 @@ pub struct MonoResampler {
 }
 
 impl MonoResampler {
+    /// Create a resampler converting `input_sample_rate` Hz / `input_channels` audio into 16 kHz mono PCM16 frames.
+    ///
+    /// Clamps `input_channels == 0` to `1`. Returns [`AudioError::InvalidFormat`] if
+    /// `input_sample_rate == 0`, or [`AudioError::Resampler`] if FFT resampler setup fails.
     pub fn new(input_sample_rate: u32, input_channels: u16) -> Result<Self, AudioError> {
         if input_sample_rate == 0 {
             return Err(AudioError::InvalidFormat(
@@ -106,6 +112,7 @@ impl MonoResampler {
     }
 }
 
+/// Clamp a normalized `f32` sample (`-1.0..=1.0`) and quantize it to signed 16-bit PCM.
 #[inline]
 pub fn f32_to_i16(sample: f32) -> i16 {
     let clamped = sample.clamp(-1.0, 1.0);

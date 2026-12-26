@@ -1,3 +1,5 @@
+//! Win32 virtual-key to Slint [`vrc_render::Key`] translation for the native Settings control window.
+
 use vrc_platform::win32::vk;
 pub use vrc_platform::win32::settings_window::{
     NativeSettingsWindow, SettingsInputEvent as InputEvent,

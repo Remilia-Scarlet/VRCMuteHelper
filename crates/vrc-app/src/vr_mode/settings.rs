@@ -1,3 +1,5 @@
+//! VR mode Settings panel lifecycle, SteamVR binding polling, and console action dispatch.
+
 use super::upload::apply_hud_transform;
 use super::VrLoop;
 use crate::hud_layout::{

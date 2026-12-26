@@ -1,3 +1,5 @@
+//! Manual-edit debounced preview translation and send-time concurrent multi-language translation.
+
 use super::*;
 
 /// Debounce delay after manual typing stops before triggering live re-translation preview.

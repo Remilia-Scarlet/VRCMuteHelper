@@ -1,3 +1,5 @@
+//! Loopback capture supervisor handling mode dispatch, target-process polling, and reconnect backoff.
+
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 use std::thread;

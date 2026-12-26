@@ -1,3 +1,5 @@
+//! Usage data structures (`ModelUsageEntry`, `UsageStats`, `UsageSnapshot`) and date rollover logic.
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Local, Utc};
@@ -15,14 +17,17 @@ pub struct ModelUsageEntry {
 }
 
 impl ModelUsageEntry {
+    /// Combined input and output token count (saturating on overflow).
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
 
+    /// Returns `true` when both token counters and cost are zero.
     pub fn is_zero(&self) -> bool {
         self.input_tokens == 0 && self.output_tokens == 0 && self.cost_cny <= 0.0
     }
 
+    /// Add `input_tokens`, `output_tokens`, and `cost` (CNY) into this entry.
     pub fn accumulate(&mut self, input_tokens: u64, output_tokens: u64, cost: f64) {
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
@@ -115,11 +120,13 @@ impl UsageStats {
         new_day
     }
 
+    /// Combined input and output tokens recorded for the current calendar day.
     pub fn today_total_tokens(&self) -> u64 {
         self.today_input_tokens
             .saturating_add(self.today_output_tokens)
     }
 
+    /// Combined input and output tokens recorded for the current calendar month.
     pub fn month_total_tokens(&self) -> u64 {
         self.month_input_tokens
             .saturating_add(self.month_output_tokens)

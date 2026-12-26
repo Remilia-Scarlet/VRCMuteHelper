@@ -1,3 +1,13 @@
+//! Native Win32 Settings console host and Slint UI binding layer (`DesktopSettingsHost`).
+//!
+//! Organizes tab-specific state synchronization and callbacks into focused submodules:
+//! - `models`: Multi-provider registry, model manager dialog, quickstart onboarding, and connection probing.
+//! - `audio`: Input/output device enumeration, loopback mode, and VAD parameter controls.
+//! - `bindings`: SteamVR binding display, desktop global/contextual hotkey recording, and layout toggles.
+//! - `usage`: Real-time token/CNY summary bar and per-model breakdown dialog.
+//! - `updates`: Background update banner, release-notes Markdown dialog, and restart trigger.
+//! - `win32_settings`: Win32 virtual-key to Slint key mapping for the native settings window.
+
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;

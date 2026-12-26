@@ -1,3 +1,5 @@
+//! Preview window hit-testing, hover/click forwarding, and 3D drag/resize pointer dispatch.
+
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 

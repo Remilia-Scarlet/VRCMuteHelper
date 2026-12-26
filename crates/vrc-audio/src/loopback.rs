@@ -1,3 +1,11 @@
+//! Loopback audio capture entry points, status reporting, and capture handles.
+//!
+//! Splits backend responsibilities across three internal submodules:
+//! - `supervisor`: Selects process-tree loopback vs. explicit playback loopback without ever
+//!   silently broadening process loopback into full system mix on error.
+//! - `process_wasapi`: Windows Build 20348+ `VRChat.exe` process-tree capture + 50 ms silence pump.
+//! - `playback`: Explicit `cpal` playback device loopback + silence pump.
+
 mod playback;
 #[cfg(windows)]
 mod process_wasapi;

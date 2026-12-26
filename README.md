@@ -134,14 +134,7 @@ VR 模式自带内置虚拟键盘能直接调用**系统输入法**，如微软�
 
 ## 架构设计、编译与开发文档
 
-如果你对项目架构、模块划分、源码编译与测试感兴趣，请查阅设计文档：
-
-- **[01. 总体架构、目录结构、Roadmap 与开发调试指南](doc/01-architecture.md)**
-- [02. OpenVR 桥接、双独立键位与手柄交互设计](doc/02-openvr-and-input.md)
-- [03. Slint UI 分离设计、离屏软渲染与桌面悬浮窗](doc/03-slint-ui-and-render.md)
-- [04. 音频捕获与前置 VAD 管线设计](doc/04-audio-and-vad.md)
-- [05. AI 语音识别、说话人分离与翻译抽象层](doc/05-speech-and-translation.md)
-- [06. VRChat OSC 协议、持久化配置与异常边界](doc/06-osc-and-config.md)
+如果你对项目架构、模块分层、源码编译与测试感兴趣，请查阅 **[架构概览与开发入口](doc/architecture.md)**（具体实现细节以各 crate 源码及 Rustdoc 为准）。
 
 ---
 

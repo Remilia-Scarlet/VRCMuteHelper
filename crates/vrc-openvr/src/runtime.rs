@@ -1,3 +1,10 @@
+//! Live SteamVR overlay & input runtime ([`SteamVrRuntime`]).
+//!
+//! Organizes SteamVR lifecycle responsibilities across three internal submodules:
+//! - `manifest`: Dynamic `.vrmanifest` generation, `actions.json` registration, and auto-launch sync.
+//! - `input`: Action/source handle resolution and per-frame left/right hand input polling.
+//! - `bindings`: Human-readable controller binding inspection and SteamVR Dashboard binding UI launch.
+
 mod bindings;
 mod input;
 mod manifest;

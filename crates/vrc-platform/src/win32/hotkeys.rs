@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::common::{dispatch_wnd_proc, to_wide, OwnedWindow};
 
+/// Modifier key flags mapped to Win32 `MOD_*` bits (always paired with `MOD_NOREPEAT`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HotkeyModifiers {
     pub alt: bool,
@@ -119,6 +120,7 @@ pub struct HotkeyWindow {
 }
 
 impl HotkeyWindow {
+    /// Create a hidden `HWND_MESSAGE` window on the UI thread to receive `WM_HOTKEY` notifications.
     pub fn create() -> Result<Self> {
         // SAFETY: Retrieving the current executable's module handle.
         let hmodule = unsafe { GetModuleHandleW(None)? };
@@ -165,6 +167,7 @@ impl HotkeyWindow {
         Ok(Self { window })
     }
 
+    /// Register system-wide hotkey `id` with `(mods, vk)`.
     pub fn register(&self, id: i32, mods: HotkeyModifiers, vk: u32) -> Result<(), String> {
         let Some(hwnd) = self.window.live_hwnd() else {
             return Err("hotkey window has been destroyed".to_string());
@@ -174,6 +177,7 @@ impl HotkeyWindow {
             .map_err(|e| e.to_string())
     }
 
+    /// Unregister previously registered hotkey `id` (no-op if window was already destroyed).
     pub fn unregister(&self, id: i32) {
         let Some(hwnd) = self.window.live_hwnd() else {
             return;
@@ -184,10 +188,12 @@ impl HotkeyWindow {
         }
     }
 
+    /// Drain all hotkey IDs received since the previous poll.
     pub fn drain_fired_ids(&self) -> Vec<i32> {
         std::mem::take(&mut *self.window.state().borrow_mut())
     }
 
+    /// Discard any queued hotkey IDs without processing them.
     pub fn clear_fired_ids(&self) {
         self.window.state().borrow_mut().clear();
     }

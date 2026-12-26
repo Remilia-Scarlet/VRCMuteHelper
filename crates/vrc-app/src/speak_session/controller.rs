@@ -1,3 +1,5 @@
+//! Main-thread [`SpeakController`] handle bridging UI commands and HUD updates with `SpeakSessionManager`.
+
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;

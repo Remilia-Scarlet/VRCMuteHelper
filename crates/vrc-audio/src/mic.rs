@@ -1,3 +1,5 @@
+//! Microphone capture worker (`cpal` WASAPI) and input device enumeration for the Speak channel.
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;

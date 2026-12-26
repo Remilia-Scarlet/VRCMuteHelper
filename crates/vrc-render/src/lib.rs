@@ -1,3 +1,13 @@
+//! Pure-CPU Slint offscreen rendering platform and strongly typed UI hosts.
+//!
+//! Compiles `ui/*.slint` via `slint-build` and hosts all HUDs and the Settings window inside
+//! a single process-wide [`VrcSlintPlatform`] backed by Slint's `SoftwareRenderer`:
+//! - [`platform`]: Global [`VrcSlintPlatform`] installation and Windows clipboard bridge.
+//! - [`markdown`]: Adapter converting `vrc_core::markdown` ASTs into Slint `MarkdownBlockItem` models.
+//! - [`OffscreenSurface`]: Dirty-region CPU rasterizer producing premultiplied `RGBA8` buffers.
+//! - [`SpeakHudHost`], [`TranslateHudHost`], [`SettingsWindowHost`], [`ChatboxPreviewHost`]:
+//!   Bundled Slint component + [`OffscreenSurface`] wrappers for each UI window.
+
 pub mod markdown;
 pub mod platform;
 
@@ -14,6 +24,7 @@ pub use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel, 
 
 slint::include_modules!();
 
+/// Errors returned while initializing Slint components or capturing their software window adapters.
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error("Slint platform error: {0}")]
@@ -33,6 +44,7 @@ pub struct OffscreenSurface {
 }
 
 impl OffscreenSurface {
+    /// Allocate an offscreen premultiplied RGBA8 surface bound to `window` at `width x height` pixels.
     pub fn new(window: Rc<MinimalSoftwareWindow>, width: u32, height: u32) -> Self {
         let width = width.max(1);
         let height = height.max(1);
@@ -48,10 +60,12 @@ impl OffscreenSurface {
         }
     }
 
+    /// Current physical surface width in pixels.
     pub fn width(&self) -> u32 {
         self.width
     }
 
+    /// Current physical surface height in pixels.
     pub fn height(&self) -> u32 {
         self.height
     }
@@ -120,12 +134,14 @@ impl OffscreenSurface {
         None
     }
 
+    /// Inject a pointer move event at logical pixel coordinates `(x, y)`.
     pub fn inject_pointer_moved(&self, x: f32, y: f32) {
         self.window.dispatch_event(WindowEvent::PointerMoved {
             position: LogicalPosition::new(x, y),
         });
     }
 
+    /// Inject a left-button press event at logical pixel coordinates `(x, y)`.
     pub fn inject_pointer_pressed(&self, x: f32, y: f32) {
         self.window.dispatch_event(WindowEvent::PointerPressed {
             position: LogicalPosition::new(x, y),
@@ -133,6 +149,7 @@ impl OffscreenSurface {
         });
     }
 
+    /// Inject a left-button release event at logical pixel coordinates `(x, y)`.
     pub fn inject_pointer_released(&self, x: f32, y: f32) {
         self.window.dispatch_event(WindowEvent::PointerReleased {
             position: LogicalPosition::new(x, y),
@@ -140,10 +157,12 @@ impl OffscreenSurface {
         });
     }
 
+    /// Notify Slint that the pointer left the surface, clearing hover states.
     pub fn inject_pointer_exited(&self) {
         self.window.dispatch_event(WindowEvent::PointerExited);
     }
 
+    /// Inject a scroll wheel / VR thumbstick scroll delta at `(x, y)`.
     pub fn inject_pointer_scrolled(&self, x: f32, y: f32, delta_x: f32, delta_y: f32) {
         self.window.dispatch_event(WindowEvent::PointerScrolled {
             position: LogicalPosition::new(x, y),
@@ -152,15 +171,18 @@ impl OffscreenSurface {
         });
     }
 
+    /// Inject a Slint key-pressed event carrying character or special [`Key`] text.
     pub fn inject_key_pressed(&self, text: SharedString) {
         self.window.dispatch_event(WindowEvent::KeyPressed { text });
     }
 
+    /// Inject a Slint key-released event carrying character or special [`Key`] text.
     pub fn inject_key_released(&self, text: SharedString) {
         self.window
             .dispatch_event(WindowEvent::KeyReleased { text });
     }
 
+    /// Update Slint's window-active focus state (`WindowEvent::WindowActiveChanged`).
     pub fn inject_window_active(&self, active: bool) {
         self.window
             .dispatch_event(WindowEvent::WindowActiveChanged(active));
@@ -174,6 +196,7 @@ pub struct SpeakHudHost {
 }
 
 impl SpeakHudHost {
+    /// Instantiate `SpeakHud` and bind it to an offscreen `width x height` software surface.
     pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
         let ui = SpeakHud::new()?;
         let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;
@@ -190,6 +213,7 @@ pub struct TranslateHudHost {
 }
 
 impl TranslateHudHost {
+    /// Instantiate `TranslateHud` and bind it to an offscreen `width x height` software surface.
     pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
         let ui = TranslateHud::new()?;
         let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;
@@ -206,6 +230,7 @@ pub struct SettingsWindowHost {
 }
 
 impl SettingsWindowHost {
+    /// Instantiate `SettingsWindow` and bind it to an offscreen `width x height` software surface.
     pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
         let ui = SettingsWindow::new()?;
         let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;
@@ -222,6 +247,7 @@ pub struct ChatboxPreviewHost {
 }
 
 impl ChatboxPreviewHost {
+    /// Instantiate `ChatboxPreview` and bind it to an offscreen `width x height` software surface.
     pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
         let ui = ChatboxPreview::new()?;
         let window = VrcSlintPlatform::take_last_window().ok_or(RenderError::MissingWindowAdapter)?;

@@ -1,3 +1,5 @@
+//! Ordered preview pointer event queue synthesizing virtual VR `InputFrame` rays from mouse input.
+
 use glam::Vec3;
 use vrc_openvr::{HandInputState, InputFrame};
 

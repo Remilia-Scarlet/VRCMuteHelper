@@ -1,3 +1,5 @@
+//! Shared Settings action dispatch applied uniformly across VR, Desktop, and Preview loops.
+
 use tokio::sync::mpsc::UnboundedSender;
 use vrc_core::{
     AudioConfig, DesktopEditTranslateMode, ModelRegistry, SpeakProviderConfig,
@@ -113,6 +115,7 @@ impl SettingsChange {
         effect
     }
 
+    /// Dispatch this change to Speak/Translate controllers, update HUD visibility flags, and persist config.
     pub fn apply(
         self,
         speak: &SpeakController,

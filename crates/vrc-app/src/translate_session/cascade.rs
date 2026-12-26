@@ -1,3 +1,5 @@
+//! Plan B cascade translation driver: streaming ASR finalization + parallel text translation tasks.
+
 use std::sync::Arc;
 
 use tokio::sync::watch;

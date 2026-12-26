@@ -1,3 +1,5 @@
+//! Settings VR & Desktop tabs: SteamVR bindings, global/contextual hotkey recording, and layout actions.
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
