@@ -1,7 +1,7 @@
 //! Route capture and provider events to recognition, metering and the active editor.
 
 use super::{
-    MAX_RECONNECT_ATTEMPTS, SpeakSessionManager, SpeakUiUpdate,
+    SpeakSessionManager, SpeakUiUpdate,
     chatbox::truncate_chars,
     recognition::{self, SessionEvent},
 };
@@ -103,11 +103,7 @@ impl SpeakSessionManager {
             .then(|| self.recognition.schedule_retry())
             .flatten()
         {
-            let reconnect_detail = if error_detail.is_empty() {
-                format!("连接中断，正在尝试第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次重连…")
-            } else {
-                format!("正在重连（第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次）：{error_detail}")
-            };
+            let reconnect_detail = crate::session_common::retry_detail(attempt, &error_detail);
             self.emit_status_with_detail("重连中", 3, true, reconnect_detail);
         } else {
             self.emit_status_with_detail(exhausted_status, 3, false, error_detail);

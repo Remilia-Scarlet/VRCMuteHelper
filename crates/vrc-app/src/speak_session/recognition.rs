@@ -1,6 +1,6 @@
 //! One active STT stream can overlap multiple finishing streams. Only hard resets cancel both.
 
-use super::{PCM_AGGREGATE_BYTES, reconnect::ReconnectState};
+use crate::session_common::ReconnectState;
 use crate::provider_audio::{InputKind, ProviderAudioTx};
 use std::sync::Arc;
 use tokio::{
@@ -10,7 +10,7 @@ use tokio::{
 use tracing::debug;
 #[cfg(test)]
 use vrc_speech::DashScopeParaformerProvider;
-use vrc_speech::{SpeechToTextProvider, SttAudioInput, SttProviderEvent, pcm16_to_le_bytes};
+use vrc_speech::{SpeechToTextProvider, SttAudioInput, SttProviderEvent};
 
 pub(super) struct ActiveSttSession {
     pub(super) generation: u64,
@@ -18,7 +18,6 @@ pub(super) struct ActiveSttSession {
     pub(super) audio_tx: ProviderAudioTx<SttAudioInput>,
     pub(super) cancel_tx: watch::Sender<bool>,
     pub(super) connected_since: Option<Instant>,
-    pub(super) pcm_accum: Vec<u8>,
 }
 
 pub(super) struct SessionEvent {
@@ -144,7 +143,6 @@ impl Recognition {
             audio_tx: ProviderAudioTx::new(audio_tx, "Speak", session_id),
             cancel_tx,
             connected_since: None,
-            pcm_accum: Vec::with_capacity(PCM_AGGREGATE_BYTES),
         });
     }
 
@@ -176,14 +174,7 @@ impl Recognition {
         let Some(session) = self.active.as_mut() else {
             return 0;
         };
-        session
-            .pcm_accum
-            .extend_from_slice(&pcm16_to_le_bytes(samples));
-        if session.pcm_accum.len() >= PCM_AGGREGATE_BYTES {
-            session.flush()
-        } else {
-            0
-        }
+        session.audio_tx.push_pcm(samples, SttAudioInput::PcmBytes)
     }
 
     /// Flush the PCM tail before Finish. None means a duplicate end after reset.
@@ -196,7 +187,7 @@ impl Recognition {
         let Some(mut session) = self.active.take() else {
             return Some(0);
         };
-        let tail = session.flush();
+        let tail = session.audio_tx.flush_pcm(SttAudioInput::PcmBytes);
         session
             .audio_tx
             .try_send(SttAudioInput::Finish, InputKind::Finish);
@@ -231,7 +222,8 @@ impl Recognition {
             return SessionRole::Finishing;
         };
         if bypass {
-            self.retry.observe(event, active.connected_since);
+            let has_text = matches!(event, SttProviderEvent::Transcript(t) if !t.text.trim().is_empty());
+            self.retry.observe(has_text, active.connected_since);
         }
         if matches!(event, SttProviderEvent::Connected) {
             active.connected_since = Some(Instant::now());
@@ -245,19 +237,6 @@ impl Recognition {
     pub(super) fn fail(&mut self) {
         self.retry.latch_fatal();
         self.speech_open = false;
-    }
-}
-
-impl ActiveSttSession {
-    fn flush(&mut self) -> usize {
-        let n = self.pcm_accum.len();
-        if n != 0 {
-            let bytes =
-                std::mem::replace(&mut self.pcm_accum, Vec::with_capacity(PCM_AGGREGATE_BYTES));
-            self.audio_tx
-                .try_send(SttAudioInput::PcmBytes(bytes), InputKind::Pcm);
-        }
-        n
     }
 }
 
@@ -281,7 +260,6 @@ mod tests {
                 audio_tx: ProviderAudioTx::new(tx, "Speak", id),
                 cancel_tx,
                 connected_since: None,
-                pcm_accum: Vec::new(),
             });
             (rx, cancel)
         };

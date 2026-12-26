@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use vrc_core::{AppConfig, SharedUsageStore, UsageSnapshot};
 use vrc_render::{Model, ModelRc, SubtitleItem, TranslateHudHost, VecModel};
 
-use super::{provider::Providers, TranslateCommand, TranslateSessionManager, TranslateUiUpdate};
+use super::{TranslateCommand, TranslateSessionManager, TranslateUiUpdate, provider::Providers};
 
 /// Main-thread handle driving the background `TranslateSessionManager` on the shared tokio runtime.
 pub struct TranslateController {
@@ -32,7 +32,6 @@ impl TranslateController {
 
         let audio_cfg = cfg.audio.clone();
         let tr_cfg = cfg.translate_provider.clone();
-        let speak_key = cfg.speak_provider.api_key.clone();
         let max_lines = cfg.windows.translate.max_visible_lines;
 
         let live_model = cfg.models.active_translate_live();
@@ -45,22 +44,14 @@ impl TranslateController {
             cascade_mt_model.as_ref(),
         );
 
-        let mut manager = TranslateSessionManager::new(
+        let manager = TranslateSessionManager::new(
             audio_cfg,
             tr_cfg,
-            speak_key,
             max_lines,
             usage_store,
-            providers.live,
-            providers.asr,
-            providers.translator,
+            providers,
             cmd_rx,
             ui_tx,
-        );
-        manager.set_resolved_model_state(
-            live_model.as_ref(),
-            cascade_asr_model.as_ref(),
-            cascade_mt_model.as_ref(),
         );
         let session = runtime_handle.spawn(manager.run());
 

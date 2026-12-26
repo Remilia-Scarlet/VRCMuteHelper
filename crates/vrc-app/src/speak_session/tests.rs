@@ -237,7 +237,6 @@ async fn exceeding_max_chars_truncates_and_stops_recognition() {
         audio_tx: ProviderAudioTx::new(audio_tx, "Speak", 1),
         cancel_tx,
         connected_since: Some(Instant::now()),
-        pcm_accum: Vec::new(),
     });
 
     mgr.handle_stt_event(
@@ -438,8 +437,8 @@ async fn speech_end_immediately_sends_finish_without_hard_cancel() {
         audio_tx: ProviderAudioTx::new(audio_tx, "Speak", 1),
         cancel_tx,
         connected_since: Some(Instant::now()),
-        pcm_accum: vec![1, 2, 3, 4],
     });
+    mgr.recognition.push_pcm(&[0x0201, 0x0403]);
 
     mgr.handle_audio_event(AudioEvent::SpeechEnd);
 
@@ -514,7 +513,6 @@ async fn overlapping_finishing_and_new_session_stay_isolated() {
         audio_tx: ProviderAudioTx::new(a1_tx, "Speak", 1),
         cancel_tx: c1_tx,
         connected_since: Some(Instant::now()),
-        pcm_accum: Vec::new(),
     });
     mgr.handle_stt_event(
         0,
@@ -537,7 +535,6 @@ async fn overlapping_finishing_and_new_session_stay_isolated() {
         audio_tx: ProviderAudioTx::new(a2_tx, "Speak", 2),
         cancel_tx: c2_tx,
         connected_since: Some(Instant::now()),
-        pcm_accum: Vec::new(),
     });
     mgr.handle_stt_event(
         0,

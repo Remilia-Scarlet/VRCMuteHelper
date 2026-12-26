@@ -4,43 +4,95 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
-use vrc_core::{ResolvedModel, SpeakProviderConfig, TranslateProviderConfig};
-#[cfg(test)]
-use vrc_speech::{DashScopeLiveTranslateProvider, DashScopeParaformerProvider};
+use vrc_core::{ResolvedModel, SpeakProviderConfig, TranslateMode, TranslateProviderConfig};
 use vrc_speech::{
-    build_live_translate_provider, build_stt_provider, build_text_translator,
-    DashScopeTextTranslator, LiveTranslateProvider, SpeechError, SpeechToTextProvider, SttEvent,
-    SttProviderEvent, SttTokenUsage, TranslateEvent, TranslateProviderEvent, TranslateTokenUsage,
+    LiveTranslateProvider, SpeechError, SpeechToTextProvider, SttEvent, SttProviderEvent,
+    SttTokenUsage, TextTranslationProvider, TranslateEvent, TranslateProviderEvent,
+    TranslateTokenUsage, build_live_translate_provider, build_stt_provider, build_text_translator,
 };
 
-use super::{TranslateSessionManager, PCM_AGGREGATE_BYTES};
+use super::TranslateSessionManager;
 use crate::provider_audio::{InputKind, ProviderAudioTx};
 
+#[derive(Clone, Copy)]
+enum Availability {
+    Unset,
+    Disabled,
+    MissingKey,
+    Ready,
+}
+
+impl Availability {
+    fn of(model: Option<&ResolvedModel>) -> Self {
+        match model {
+            None => Self::Unset,
+            Some(m) if !m.provider_enabled => Self::Disabled,
+            Some(m) if !m.is_ready => Self::MissingKey,
+            Some(_) => Self::Ready,
+        }
+    }
+}
+
+/// Clients, readiness and billing labels always come from the same registry snapshot.
 pub(super) struct Providers {
     pub live: Arc<dyn LiveTranslateProvider>,
     pub asr: Arc<dyn SpeechToTextProvider>,
-    pub translator: Option<Arc<DashScopeTextTranslator>>,
+    pub translator: Option<Arc<dyn TextTranslationProvider>>,
+    pub live_label: Arc<str>,
+    pub asr_label: Arc<str>,
+    live_state: Availability,
+    asr_state: Availability,
+    mt_state: Availability,
 }
 
 impl Providers {
-    #[cfg(test)]
-    pub fn build(cfg: &TranslateProviderConfig, fallback_key: &str) -> Self {
-        Self {
-            live: Arc::new(DashScopeLiveTranslateProvider::new(
-                cfg.clone(),
-                fallback_key.to_owned(),
-            )),
-            asr: Arc::new(DashScopeParaformerProvider::new(build_cascade_asr_cfg(
-                cfg,
-                fallback_key,
-            ))),
-            translator: DashScopeTextTranslator::from_config(cfg, fallback_key)
-                .ok()
-                .map(Arc::new),
+    /// Only the selected pipeline can block capture. Unset cascade MT means ASR-only.
+    pub(super) fn unavailable(&self, mode: TranslateMode) -> Option<(&'static str, &'static str)> {
+        use Availability::*;
+        match mode {
+            TranslateMode::LiveTranslate => match self.live_state {
+                Unset => Some((
+                    "未配同传模型",
+                    "尚未配置实时同传模型，请前往「设置 -> 模型设置」选择",
+                )),
+                Disabled => Some((
+                    "服务商已禁用",
+                    "当前同传模型所属服务商已禁用，请前往「设置 -> 模型设置」启用或切换模型",
+                )),
+                MissingKey => Some((
+                    "未配置 Key",
+                    "当前同传模型尚未配置 API Key，请前往「设置 -> 模型设置」填写",
+                )),
+                Ready => None,
+            },
+            TranslateMode::CascadeAsrMt => match (self.asr_state, self.mt_state) {
+                (Unset, _) => Some((
+                    "未配识别模型",
+                    "尚未配置语音识别模型，请前往「设置 -> 模型设置」选择",
+                )),
+                (Disabled, _) => Some((
+                    "服务商已禁用",
+                    "当前语音识别模型所属服务商已禁用，请前往「设置 -> 模型设置」启用或切换模型",
+                )),
+                (MissingKey, _) => Some((
+                    "未配置 Key",
+                    "当前语音识别模型尚未配置 API Key，请前往「设置 -> 模型设置」填写",
+                )),
+                (Ready, Disabled) => Some((
+                    "翻译服务商已禁用",
+                    "当前文本翻译模型所属服务商已禁用，请前往「设置 -> 模型设置」启用或切换模型",
+                )),
+                (Ready, MissingKey) => Some((
+                    "未配翻译 Key",
+                    "当前文本翻译模型尚未配置 API Key，请前往「设置 -> 模型设置」填写",
+                )),
+                (Ready, Ready | Unset) => None,
+            },
         }
     }
 
-    pub fn build_from_models(
+    /// Resolve both pipelines together. Cascade ASR must not inherit the user's mic language hints.
+    pub(super) fn build_from_models(
         cfg: &TranslateProviderConfig,
         live: Option<&ResolvedModel>,
         cascade_asr: Option<&ResolvedModel>,
@@ -51,32 +103,28 @@ impl Providers {
         Self {
             live: build_live_translate_provider(live, cfg),
             asr: build_stt_provider(cascade_asr, &speak_prefs),
-            translator: build_text_translator(cascade_translate, &cfg.target_language),
+            translator: build_text_translator(cascade_translate, &cfg.target_language)
+                .map(|mt| mt as Arc<dyn TextTranslationProvider>),
+            live_label: live
+                .map(ResolvedModel::billing_key)
+                .unwrap_or_else(|| cfg.model.trim().to_owned())
+                .into(),
+            asr_label: cascade_asr
+                .map(ResolvedModel::billing_key)
+                .unwrap_or_else(|| asr_model(cfg))
+                .into(),
+            live_state: Availability::of(live),
+            asr_state: Availability::of(cascade_asr),
+            mt_state: Availability::of(cascade_translate),
         }
     }
 }
 
-pub(super) fn asr_model(cfg: &TranslateProviderConfig) -> String {
+fn asr_model(cfg: &TranslateProviderConfig) -> String {
     match cfg.cascade_asr_model.trim() {
         "" => SpeakProviderConfig::default().model,
         model => model.to_owned(),
     }
-}
-
-#[cfg(test)]
-fn build_cascade_asr_cfg(
-    tr: &TranslateProviderConfig,
-    fallback_speak_api_key: &str,
-) -> SpeakProviderConfig {
-    let mut cfg = SpeakProviderConfig::default();
-    if !tr.cascade_asr_base_url.trim().is_empty() {
-        cfg.base_url = tr.cascade_asr_base_url.trim().to_string();
-    }
-    cfg.model = asr_model(tr);
-    cfg.api_key = tr
-        .resolve_api_key(fallback_speak_api_key)
-        .unwrap_or_default();
-    cfg
 }
 
 /// Only provider data crosses the task boundary. In particular, billing must not consult
@@ -126,9 +174,7 @@ pub(super) struct Stream<I> {
     pub session_id: u64,
     pub audio_tx: ProviderAudioTx<I>,
     pub cancel_tx: watch::Sender<bool>,
-    pub connected: bool,
     pub connected_since: Option<tokio::time::Instant>,
-    pcm_accum: Vec<u8>,
 }
 
 impl<I: Send + 'static> Stream<I> {
@@ -190,23 +236,7 @@ impl<I: Send + 'static> Stream<I> {
             session_id,
             audio_tx: ProviderAudioTx::new(audio_tx, "Translate", session_id),
             cancel_tx,
-            connected: false,
             connected_since: None,
-            pcm_accum: Vec::with_capacity(PCM_AGGREGATE_BYTES),
-        }
-    }
-
-    pub fn push_pcm(&mut self, bytes: &[u8], pcm: fn(Vec<u8>) -> I) {
-        self.pcm_accum.extend_from_slice(bytes);
-        if self.pcm_accum.len() >= PCM_AGGREGATE_BYTES {
-            self.flush(pcm);
-        }
-    }
-
-    pub fn flush(&mut self, pcm: fn(Vec<u8>) -> I) {
-        if !self.pcm_accum.is_empty() {
-            let chunk = std::mem::take(&mut self.pcm_accum);
-            self.audio_tx.try_send(pcm(chunk), InputKind::Pcm);
         }
     }
 
@@ -215,5 +245,74 @@ impl<I: Send + 'static> Stream<I> {
         // Dropping audio_tx also requests finish on a full queue. Keep cancel alive
         // through the final server reply, including when a new stream starts.
         manager.finishing.insert(self.session_id, self.cancel_tx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vrc_core::{ModelCapability, ModelProtocol, ProviderPreset};
+
+    fn resolved(provider_enabled: bool, is_ready: bool) -> ResolvedModel {
+        ResolvedModel {
+            ref_id: "p/m".into(),
+            provider_id: "p".into(),
+            provider_name: "P".into(),
+            provider_preset: ProviderPreset::from_id("bailian"),
+            provider_enabled,
+            model_id: "m".into(),
+            model_name: "m".into(),
+            display_name: "M".into(),
+            description: String::new(),
+            capability: ModelCapability::LiveTranslate,
+            protocol: ModelProtocol::DashScopeLiveTranslate,
+            endpoint_url: "wss://example.invalid".into(),
+            api_key: if is_ready {
+                "sk-test".into()
+            } else {
+                String::new()
+            },
+            disable_thinking: false,
+            is_ready,
+        }
+    }
+
+    #[test]
+    fn unavailability_checks_only_active_mode_and_allows_asr_only_cascade() {
+        let cfg = TranslateProviderConfig::default();
+        let ready = resolved(true, true);
+        let disabled = resolved(false, false);
+        let missing_key = resolved(true, false);
+
+        // Cascade allows unset MT (ASR-only), while live remains blocked when unset.
+        let p = Providers::build_from_models(&cfg, None, Some(&ready), None);
+        assert_eq!(
+            p.unavailable(TranslateMode::LiveTranslate).map(|(s, _)| s),
+            Some("未配同传模型")
+        );
+        assert!(p.unavailable(TranslateMode::CascadeAsrMt).is_none());
+
+        // Cascade blocks when MT is configured but disabled or missing its key.
+        let p = Providers::build_from_models(&cfg, Some(&ready), Some(&ready), Some(&disabled));
+        assert!(p.unavailable(TranslateMode::LiveTranslate).is_none());
+        assert_eq!(
+            p.unavailable(TranslateMode::CascadeAsrMt).map(|(s, _)| s),
+            Some("翻译服务商已禁用")
+        );
+
+        let p = Providers::build_from_models(
+            &cfg,
+            Some(&missing_key),
+            Some(&ready),
+            Some(&missing_key),
+        );
+        assert_eq!(
+            p.unavailable(TranslateMode::LiveTranslate).map(|(s, _)| s),
+            Some("未配置 Key")
+        );
+        assert_eq!(
+            p.unavailable(TranslateMode::CascadeAsrMt).map(|(s, _)| s),
+            Some("未配翻译 Key")
+        );
     }
 }

@@ -190,9 +190,9 @@ async fn mic_reset_rejects_late_audio_without_dropping_new_start() {
     mgr.handle_capture_event(6, AudioEvent::PcmFrame(vec![1; 256]));
     mgr.handle_capture_event(6, AudioEvent::SpeechEnd);
     assert!(mgr.recognition.speech_open());
-    assert!(mgr.recognition.active().unwrap().pcm_accum.is_empty());
+    assert_eq!(mgr.recognition.active().unwrap().audio_tx.buffered_bytes(), 0);
     mgr.handle_capture_event(7, AudioEvent::PcmFrame(vec![2; 256]));
-    assert_eq!(mgr.recognition.active().unwrap().pcm_accum.len(), 512);
+    assert_eq!(mgr.recognition.active().unwrap().audio_tx.buffered_bytes(), 512);
     mgr.handle_capture_event(7, AudioEvent::SpeechEnd);
     mgr.handle_capture_event(8, AudioEvent::SpeechStart);
     assert!(mgr.recognition.speech_open());

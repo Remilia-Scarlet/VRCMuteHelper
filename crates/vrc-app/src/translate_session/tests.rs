@@ -1,6 +1,10 @@
 use super::*;
+use super::{cascade::CascadeTranslationMsg, provider::Stream};
+use crate::session_common::MAX_RECONNECT_ATTEMPTS;
 use async_trait::async_trait;
+use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
+use vrc_speech::{LiveTranslateProvider, SpeechToTextProvider, SttEvent, TextTranslationProvider};
 use vrc_speech::{
     SttProviderEvent, SttTokenUsage, TextTranslateResult, TranslateEvent, TranslateProviderEvent,
     TranslateTokenUsage,
@@ -78,24 +82,31 @@ fn manager(mode: TranslateMode) -> TranslateSessionManager {
         api_key: "test-only".into(),
         ..Default::default()
     };
+    let mut registry = vrc_core::ModelRegistry::default();
+    registry.bailian_mut().unwrap().api_key = "test-only".into();
+    let mut providers = Providers::build_from_models(
+        &config,
+        registry.active_translate_live().as_ref(),
+        registry.active_translate_cascade_asr().as_ref(),
+        None,
+    );
+    providers.live = Arc::new(Mock);
+    providers.asr = Arc::new(Mock);
+    providers.translator = Some(Arc::new(Mock));
     let mut m = TranslateSessionManager::new(
         AudioConfig::default(),
         config,
-        String::new(),
         4,
         SharedUsageStore::open(std::env::temp_dir().join(format!(
             "vrc-translate-test-{}-{:?}.json",
             std::process::id(),
             std::thread::current().id()
         ))),
-        Arc::new(Mock),
-        Arc::new(Mock),
-        None,
+        providers,
         mpsc::unbounded_channel().1,
         mpsc::unbounded_channel().0,
     );
     m.listening = true;
-    m.cascade_translator = Some(Arc::new(Mock));
     m
 }
 
@@ -112,7 +123,10 @@ fn send(m: &mut TranslateSessionManager, session_id: u64, event: Event) {
 fn billing_rename_preserves_stream_but_key_rotation_resets_it() {
     let mut m = manager(TranslateMode::CascadeAsrMt);
     let mut cfg = vrc_core::AppConfig::default();
-    let id = cfg.models.add_provider(vrc_core::ProviderPreset::Groq).unwrap();
+    let id = cfg
+        .models
+        .add_provider(vrc_core::ProviderPreset::Groq)
+        .unwrap();
     cfg.models.provider_mut(&id).unwrap().api_key = "old".into();
     cfg.models.translate_cascade_asr_ref = Some(format!("{id}::whisper-large-v3-turbo"));
     let (cancel, rx) = watch::channel(false);
@@ -132,7 +146,7 @@ fn billing_rename_preserves_stream_but_key_rotation_resets_it() {
             cascade_asr: cfg.models.active_translate_cascade_asr(),
             cascade_translate: cfg.models.active_translate_cascade_translate(),
         });
-        assert!(m.cascade_asr_billing_model.starts_with("[renamed]"));
+        assert!(m.providers.asr_label.starts_with("[renamed]"));
         assert_eq!(*rx.borrow(), !billing_only);
         assert_eq!(m.generation == generation, billing_only);
     }
@@ -239,7 +253,7 @@ async fn finishing_live_can_only_finalize_its_own_visible_partial_once() {
     m.handle_audio_event(AudioEvent::SpeechStart);
     send(&mut m, 2, live_item("1", "new", false));
     m.handle_audio_event(AudioEvent::SpeechEnd);
-    let timer = m.idle_sleep_deadline.unwrap();
+    let timer = m.live.idle_deadline.unwrap();
     let current = m.subtitles.entries()[1].clone();
     send(&mut m, 1, live_item("1", "late partial", false));
     assert_eq!(m.subtitles.entries()[0].original_text, "partial");
@@ -250,8 +264,8 @@ async fn finishing_live_can_only_finalize_its_own_visible_partial_once() {
     assert!(m.subtitles.entries()[0].is_final);
     assert_eq!(m.subtitles.entries()[0].original_text, "final");
     assert_eq!(m.subtitles.entries()[1], current);
-    assert_eq!(m.idle_sleep_deadline, Some(timer));
-    assert_eq!(m.active_live.as_ref().unwrap().session_id, 2);
+    assert_eq!(m.live.idle_deadline, Some(timer));
+    assert_eq!(m.live.active.as_ref().unwrap().session_id, 2);
 }
 
 #[tokio::test]
@@ -278,21 +292,21 @@ async fn finishing_auth_failure_latches_until_a_newer_session_proves_success() {
                     message: "denied".into(),
                 }),
             );
-            assert_eq!(m.fatal_error_latched, newer != Some(true));
+            assert_eq!(m.retry.is_fatal(), newer != Some(true));
             assert!(m.finishing.is_empty());
-            assert!(m.reconnect_deadline.is_none());
+            assert!(m.retry.deadline().is_none());
             if newer == Some(false) {
                 send(&mut m, 2, Event::Connected);
-                assert!(!m.fatal_error_latched);
+                assert!(!m.retry.is_fatal());
             }
             if newer.is_some() {
                 assert!(m.speech_open);
                 assert_eq!(
-                    m.active_live.is_some(),
+                    m.live.active.is_some(),
                     mode == TranslateMode::LiveTranslate
                 );
                 assert_eq!(
-                    m.active_cascade_asr.is_some(),
+                    m.cascade.active.is_some(),
                     mode == TranslateMode::CascadeAsrMt
                 );
             }
@@ -312,18 +326,21 @@ async fn live_old_terminal_cannot_touch_new_stream_or_timer() {
         m.handle_audio_event(AudioEvent::SpeechStart);
         send(&mut m, 2, live_update("current"));
         m.handle_audio_event(AudioEvent::SpeechEnd);
-        let deadline = m.idle_sleep_deadline.unwrap();
-        m.reconnect_attempts = 2;
+        let deadline = m.live.idle_deadline.unwrap();
+        for _ in 0..2 {
+            m.retry.schedule(Instant::now()).unwrap();
+            m.retry.take_deadline();
+        }
         send(&mut m, 1, Event::Connected);
         send(&mut m, 1, live_update("stale"));
         send(&mut m, 1, terminal);
-        let active = m.active_live.as_ref().unwrap();
+        let active = m.live.active.as_ref().unwrap();
         assert_eq!(active.session_id, 2);
-        assert!(!active.connected);
-        assert_eq!(m.reconnect_attempts, 2);
-        assert_eq!(m.idle_sleep_deadline, Some(deadline));
+        assert!(active.connected_since.is_none());
+        assert_eq!(m.retry.attempts(), 2);
+        assert_eq!(m.live.idle_deadline, Some(deadline));
         assert!(m.finishing.is_empty());
-        assert!(!m.fatal_error_latched);
+        assert!(!m.retry.is_fatal());
         assert_eq!(m.subtitles.entries()[0].original_text, "previous");
         assert_eq!(m.subtitles.entries()[1].original_text, "current");
     }
@@ -333,12 +350,12 @@ async fn live_old_terminal_cannot_touch_new_stream_or_timer() {
 async fn clear_cancels_active_and_finishing_and_discards_queued_audio() {
     let mut m = manager(TranslateMode::LiveTranslate);
     m.handle_audio_event(AudioEvent::SpeechStart);
-    let old = m.active_live.as_ref().unwrap().cancel_tx.subscribe();
+    let old = m.live.active.as_ref().unwrap().cancel_tx.subscribe();
     m.handle_audio_event(AudioEvent::SpeechEnd);
     m.finish_idle_live();
     assert!(!*old.borrow());
     m.handle_audio_event(AudioEvent::SpeechStart);
-    let active = m.active_live.as_ref().unwrap().cancel_tx.subscribe();
+    let active = m.live.active.as_ref().unwrap().cancel_tx.subscribe();
     let (tx, rx) = mpsc::channel(2);
     tx.try_send((0, AudioEvent::SpeechStart)).unwrap();
     tx.try_send((0, AudioEvent::PcmFrame(vec![1; 256])))
@@ -349,7 +366,7 @@ async fn clear_cancels_active_and_finishing_and_discards_queued_audio() {
     assert!(m.audio_rx.as_ref().unwrap().is_empty());
     assert!(m.finishing.is_empty() && !m.speech_open);
     m.handle_audio_event(AudioEvent::PcmFrame(vec![1; 256]));
-    assert!(m.active_live.is_none());
+    assert!(m.live.active.is_none());
 }
 
 #[tokio::test]
@@ -360,16 +377,16 @@ async fn capture_detach_invalidates_asr_and_mt_before_a_new_source() {
     m.audio_rx = Some(rx);
     m.handle_audio_event(AudioEvent::SpeechStart);
     send(&mut m, 1, transcript("old", true));
-    let mt = m.in_flight_mt_cancels[0].subscribe();
+    let mt = m.cascade.cancels[0].subscribe();
     m.handle_audio_event(AudioEvent::SpeechEnd);
     let finishing = m.finishing[&1].subscribe();
     m.handle_audio_event(AudioEvent::SpeechStart);
     send(&mut m, 2, transcript("partial", false));
-    let active = m.active_cascade_asr.as_ref().unwrap().cancel_tx.subscribe();
+    let active = m.cascade.active.as_ref().unwrap().cancel_tx.subscribe();
     m.detach_loopback();
     assert!(old_source.is_closed());
     assert!(*active.borrow() && *finishing.borrow() && *mt.borrow());
-    assert!(m.partials.is_empty() && m.recent_source_context.is_empty());
+    assert!(m.cascade.partials.is_empty() && m.cascade.context.is_empty());
     assert!(m.subtitles.entries().iter().all(|entry| entry.is_final));
     m.handle_audio_event(AudioEvent::SpeechStart);
     m.handle_cascade_mt_msg(CascadeTranslationMsg::Error {
@@ -383,10 +400,10 @@ async fn capture_detach_invalidates_asr_and_mt_before_a_new_source() {
         model: "old".into(),
         event: transcript("late", true),
     });
-    assert!(!m.fatal_error_latched);
-    assert_eq!(m.active_cascade_asr.as_ref().unwrap().session_id, 3);
+    assert!(!m.retry.is_fatal());
+    assert_eq!(m.cascade.active.as_ref().unwrap().session_id, 3);
     assert_eq!(m.subtitles.entries()[1].original_text, "partial");
-    assert!(m.in_flight_mt_cancels.is_empty());
+    assert!(m.cascade.cancels.is_empty());
 }
 
 #[tokio::test]
@@ -413,12 +430,12 @@ async fn cascade_partial_survives_speech_end_and_overlapping_session() {
     send(&mut m, 1, Event::Finished);
     send(&mut m, 1, Event::Finished);
     send(&mut m, 1, Event::Error(SpeechError::MissingApiKey));
-    assert!(!m.fatal_error_latched);
-    assert!(!m.active_cascade_asr.as_ref().unwrap().connected);
-    assert_eq!(m.active_cascade_asr.as_ref().unwrap().session_id, 2);
-    assert_eq!(m.in_flight_mt_cancels.len(), 1);
+    assert!(!m.retry.is_fatal());
+    assert!(m.cascade.active.as_ref().unwrap().connected_since.is_none());
+    assert_eq!(m.cascade.active.as_ref().unwrap().session_id, 2);
+    assert_eq!(m.cascade.cancels.len(), 1);
     for _ in 0..2 {
-        let msg = timeout(Duration::from_secs(2), m.mt_event_rx.recv())
+        let msg = timeout(Duration::from_secs(2), m.cascade.results.recv())
             .await
             .unwrap()
             .unwrap();
@@ -429,8 +446,8 @@ async fn cascade_partial_survives_speech_end_and_overlapping_session() {
     send(&mut m, 2, Event::Finished);
     assert!(m.subtitles.entries().iter().all(|e| e.is_final));
     assert!(m.subtitles.entries()[1].single_line_original);
-    assert!(m.partials.is_empty() && m.finishing.is_empty());
-    assert_eq!(m.recent_source_context, ["old tail", "你好"]);
+    assert!(m.cascade.partials.is_empty() && m.finishing.is_empty());
+    assert_eq!(m.cascade.context, ["old tail", "你好"]);
 }
 
 #[tokio::test]
@@ -441,8 +458,8 @@ async fn cascade_real_final_suppresses_partial_fallback() {
     m.handle_audio_event(AudioEvent::SpeechEnd);
     send(&mut m, 1, transcript("hello!", true));
     send(&mut m, 1, Event::Finished);
-    assert_eq!(m.in_flight_mt_cancels.len(), 1);
-    assert_eq!(m.recent_source_context, ["hello!"]);
+    assert_eq!(m.cascade.cancels.len(), 1);
+    assert_eq!(m.cascade.context, ["hello!"]);
 }
 
 #[tokio::test]
@@ -455,23 +472,27 @@ async fn bypass_resumes_on_fresh_onset_after_reload_and_uses_original_model_for_
         ));
         m.usage_store = SharedUsageStore::open(path.clone());
         m.audio_cfg.local_vad_enabled = false;
-        m.translate_cfg.cascade_asr_model.clear();
         let original = match mode {
-            TranslateMode::LiveTranslate => m.translate_cfg.model.clone(),
-            TranslateMode::CascadeAsrMt => vrc_core::SpeakProviderConfig::default().model,
+            TranslateMode::LiveTranslate => m.providers.live_label.to_string(),
+            TranslateMode::CascadeAsrMt => m.providers.asr_label.to_string(),
         };
         m.handle_audio_event(AudioEvent::SpeechStart);
         let old_gen = m.generation;
-        m.handle_command(TranslateCommand::UpdateProviderConfig {
-            translate: TranslateProviderConfig {
-                model: "replacement".into(),
-                cascade_asr_model: "replacement".into(),
-                ..m.translate_cfg.clone()
-            },
-            fallback_speak_api_key: String::new(),
+        let mut registry = vrc_core::ModelRegistry::default();
+        registry.bailian_mut().unwrap().api_key = "replacement-key".into();
+        let mut live = registry.active_translate_live().unwrap();
+        let mut asr = registry.active_translate_cascade_asr().unwrap();
+        live.model_name = "replacement".into();
+        asr.model_name = "replacement".into();
+        m.handle_command(TranslateCommand::UpdateModels {
+            translate: m.translate_cfg.clone(),
+            billing_only: false,
+            live: Some(live),
+            cascade_asr: Some(asr),
+            cascade_translate: None,
         });
-        m.live_provider = Arc::new(Mock);
-        m.cascade_asr_provider = Arc::new(Mock);
+        m.providers.live = Arc::new(Mock);
+        m.providers.asr = Arc::new(Mock);
         // Simulate an in-flight old pair arriving after the reset drain.
         m.audio_generation = 1;
         m.handle_capture_event(0, AudioEvent::SpeechStart);
@@ -506,7 +527,7 @@ async fn bypass_resumes_on_fresh_onset_after_reload_and_uses_original_model_for_
             model: original.into(),
             event: Event::Error(SpeechError::MissingApiKey),
         });
-        assert!(!m.fatal_error_latched);
+        assert!(!m.retry.is_fatal());
     }
 }
 
@@ -522,7 +543,7 @@ async fn provider_error_event_and_result_have_one_terminal() {
                 }
                 Err(err)
             });
-        m.active_cascade_asr = Some(stream);
+        m.cascade.active = Some(stream);
         m.speech_open = true;
         let (replacement, _) = mpsc::channel(1);
         m.event_tx = replacement;
@@ -536,7 +557,7 @@ async fn provider_error_event_and_result_have_one_terminal() {
             m.handle_provider_event(msg);
         }
         assert_eq!(count, 1);
-        assert_eq!(m.reconnect_attempts, 1);
+        assert_eq!(m.retry.attempts(), 1);
     }
 }
 
@@ -570,7 +591,7 @@ async fn cascade_superseded_finishing_session_keeps_final_without_prior_partial(
         "superseded finishing session dropped its final short utterance without a prior partial"
     );
     assert!(
-        !m.in_flight_mt_cancels.is_empty(),
+        !m.cascade.cancels.is_empty(),
         "final utterance from finishing session should trigger cascade MT"
     );
 }
@@ -589,7 +610,7 @@ async fn bypass_early_finished_uses_reconnect_backoff_and_budget() {
     }
 
     assert!(
-        m.reconnect_deadline.is_some() || m.next_session_id <= MAX_RECONNECT_ATTEMPTS as u64 + 1,
+        m.retry.deadline().is_some() || m.next_session_id <= MAX_RECONNECT_ATTEMPTS as u64 + 1,
         "bypass early Finished must apply reconnect backoff/budget instead of spawning {} sessions immediately",
         m.next_session_id
     );
@@ -618,13 +639,13 @@ async fn cascade_retraction_updates_hud_without_removing_the_next_sessions_sente
     assert_eq!(items[0].original_text, "hello");
     send(&mut m, first, Event::Finished);
     assert_eq!(m.subtitles.entries(), items);
-    assert!(m.in_flight_mt_cancels.is_empty());
+    assert!(m.cascade.cancels.is_empty());
 
     // A final source can still look pending while MT runs; a late empty final must spare it.
     send(&mut m, second, transcript("hello", true));
     send(&mut m, second, transcript("", true));
     assert!(m.subtitles.is_pending(&format!("cas_{second}_1")));
-    assert_eq!(m.in_flight_mt_cancels.len(), 1);
+    assert_eq!(m.cascade.cancels.len(), 1);
 }
 
 #[tokio::test]
@@ -666,10 +687,10 @@ async fn new_speech_segment_resets_reconnect_budget_after_prior_exhaustion() {
             sid,
             Event::Error(SpeechError::Connection("transient".into())),
         );
-        m.reconnect_deadline = None;
+        m.retry.take_deadline();
         m.ensure_session();
     }
-    assert_eq!(m.reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+    assert_eq!(m.retry.attempts(), MAX_RECONNECT_ATTEMPTS);
 
     m.handle_audio_event(AudioEvent::SpeechEnd);
     m.handle_audio_event(AudioEvent::SpeechStart);
@@ -681,7 +702,7 @@ async fn new_speech_segment_resets_reconnect_budget_after_prior_exhaustion() {
     );
 
     assert!(
-        m.reconnect_deadline.is_some(),
+        m.retry.deadline().is_some(),
         "a brand-new speech segment should get a fresh reconnect budget instead of inheriting exhausted attempts"
     );
 }
@@ -729,14 +750,14 @@ async fn cascade_same_session_multiple_sentences_keep_independent_partials() {
     send(&mut m, 1, Event::Finished);
 
     assert_eq!(
-        m.in_flight_mt_cancels.len(),
+        m.cascade.cancels.len(),
         2,
         "sentence 2's partial should still be promoted and translated when session 1 finishes"
     );
     assert!(
-        m.recent_source_context.iter().any(|s| s == "World"),
+        m.cascade.context.iter().any(|s| s == "World"),
         "expected promoted sentence 2 in recent_source_context, got {:?}",
-        m.recent_source_context
+        m.cascade.context
     );
 }
 
@@ -759,7 +780,11 @@ async fn live_disconnect_finalizes_pending_subtitles_for_that_session() {
     assert!(!m.subtitles.entries()[0].is_final);
 
     // Unexpected connection drop must finalize the partial instead of leaving it stuck pending.
-    send(&mut m, 1, Event::Error(SpeechError::Connection("reset".into())));
+    send(
+        &mut m,
+        1,
+        Event::Error(SpeechError::Connection("reset".into())),
+    );
     assert!(
         m.subtitles.entries()[0].is_final,
         "live subtitle should be finalized after session disconnect"
@@ -779,7 +804,7 @@ async fn cascade_fatal_mt_error_stops_active_asr_immediately() {
             is_final: true,
         }),
     );
-    assert!(m.active_cascade_asr.is_some());
+    assert!(m.cascade.active.is_some());
 
     m.handle_cascade_mt_msg(CascadeTranslationMsg::Error {
         generation: m.generation,
@@ -790,13 +815,13 @@ async fn cascade_fatal_mt_error_stops_active_asr_immediately() {
         },
     });
 
-    assert!(m.fatal_error_latched);
+    assert!(m.retry.is_fatal());
     assert!(
-        m.active_cascade_asr.is_none(),
+        m.cascade.active.is_none(),
         "fatal MT error must cancel and stop active cascade ASR"
     );
     assert!(m.finishing.is_empty());
-    assert!(m.in_flight_mt_cancels.is_empty());
+    assert!(m.cascade.cancels.is_empty());
 }
 
 #[tokio::test]
@@ -848,8 +873,8 @@ async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
     let ready_asr = reg.active_translate_cascade_asr().unwrap();
 
     // Explicitly opting out of cascade translation (`None`) is allowed (ASR-only subtitles).
-    m.set_resolved_model_state(None, Some(&ready_asr), None);
-    assert_eq!(m.active_mode_unavailable_status(), None);
+    m.providers = Providers::build_from_models(&m.translate_cfg, None, Some(&ready_asr), None);
+    assert_eq!(m.providers.unavailable(m.translate_cfg.mode), None);
 
     // Selecting a translation model whose provider lacks an API key surfaces an explicit status.
     let mut relay = vrc_core::ProviderConfig::new_from_preset(
@@ -870,9 +895,15 @@ async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
     });
     reg.providers.push(relay.clone());
     let missing_key_mt = reg.resolve("relay-1::gpt-4o-mini").unwrap();
-    m.set_resolved_model_state(None, Some(&ready_asr), Some(&missing_key_mt));
+    m.providers = Providers::build_from_models(
+        &m.translate_cfg,
+        None,
+        Some(&ready_asr),
+        Some(&missing_key_mt),
+    );
     let (status, detail) = m
-        .active_mode_unavailable_status()
+        .providers
+        .unavailable(m.translate_cfg.mode)
         .expect("missing key status");
     assert_eq!(status, "未配翻译 Key");
     assert!(detail.contains("API Key"));
@@ -882,9 +913,11 @@ async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
     relay.enabled = false;
     *reg.provider_mut("relay-1").unwrap() = relay;
     let disabled_mt = reg.resolve("relay-1::gpt-4o-mini").unwrap();
-    m.set_resolved_model_state(None, Some(&ready_asr), Some(&disabled_mt));
+    m.providers =
+        Providers::build_from_models(&m.translate_cfg, None, Some(&ready_asr), Some(&disabled_mt));
     let (status, detail) = m
-        .active_mode_unavailable_status()
+        .providers
+        .unavailable(m.translate_cfg.mode)
         .expect("disabled provider status");
     assert_eq!(status, "翻译服务商已禁用");
     assert!(detail.contains("已禁用"));
@@ -924,7 +957,7 @@ fn provider_error_emits_detailed_footer_and_recovery_clears_it() {
     assert!(detail.contains("Account balance insufficient"));
 
     // Returning to idle clears error_detail so the footer reverts to normal hints.
-    m.fatal_error_latched = false;
+    m.retry.clear_fatal();
     m.emit_idle_status();
     let mut cleared = None;
     while let Ok(ev) = ui_rx.try_recv() {

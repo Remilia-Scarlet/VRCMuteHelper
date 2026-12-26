@@ -7,7 +7,7 @@
 //! - `manual_draft` and `preview`: editable and read-only text snapshots.
 //! - `translation` and `sending`: cancellable previews and ordered confirmations.
 //! - `commands`, `editing`, `speech`: synchronous transitions coordinated by this task.
-//! - `policy`, `reconnect`, `usage`: effective preferences, retry budget and metering.
+//! - `policy` and `usage`: effective preferences and metering. Retry timing is shared via `session_common`.
 //! - `osc_sender`: Rate-limited UDP OSC delivery task and `/chatbox/typing` coordination.
 //! - `transcript`: Committed/partial sentence accumulation (`SpeakTranscriptBuffer`).
 //! - `waveform`: 14-bar rolling audio meter ring buffer (`WaveformRing`).
@@ -22,7 +22,6 @@ mod osc_sender;
 mod policy;
 mod preview;
 mod recognition;
-mod reconnect;
 mod sending;
 mod speech;
 mod transcript;
@@ -71,10 +70,9 @@ use vrc_core::{
     UsageSnapshot,
 };
 
-/// Aggregate 4 x 16ms frames (64ms = 2048 bytes @ 16kHz PCM16) per WebSocket binary frame.
-const PCM_AGGREGATE_BYTES: usize = 2048;
-/// Maximum transient reconnect attempts before resting until next speech onset.
-const MAX_RECONNECT_ATTEMPTS: u32 = 4;
+use crate::session_common::wait_deadline;
+#[cfg(test)]
+use crate::session_common::MAX_RECONNECT_ATTEMPTS;
 const TRANSLATION_FAILED: &str = "翻译失败，已保留草稿";
 const TRANSLATION_FAILED_FALLBACK: &str = "翻译失败";
 
@@ -182,13 +180,6 @@ pub struct SpeakSessionManager {
     usage: UsageReporter,
     limit_reached: bool,
     draft_typing_deadline: Option<Instant>,
-}
-
-async fn wait_deadline(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
 }
 
 impl SpeakSessionManager {
