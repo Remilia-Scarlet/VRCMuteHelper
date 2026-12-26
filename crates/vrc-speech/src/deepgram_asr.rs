@@ -246,13 +246,16 @@ fn classify_deepgram_server_error(code: String, message: String) -> SpeechError 
     }
 }
 
+/// Settle a published interim exactly once, whether Deepgram sends an empty final or
+/// finishes without a final. An empty cache means the interim was retracted: send an
+/// empty final for the same sentence before `Finished` can promote stale text upstream.
 async fn flush_pending_interim(
     event_tx: &mpsc::Sender<SttProviderEvent>,
     sentence_seq: &mut u64,
     current_seq_emitted: &mut bool,
     last_interim_text: &mut String,
 ) {
-    if *current_seq_emitted && !last_interim_text.is_empty() {
+    if *current_seq_emitted {
         let sid = format!("dg_{}", *sentence_seq);
         let final_text = std::mem::take(last_interim_text);
         let _ = event_tx
@@ -436,10 +439,12 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
                                 DeepgramServerEvent::Results { transcript, is_final, .. } => {
                                     if !transcript.is_empty() {
                                         let sid = format!("dg_{sentence_seq}");
-                                        current_seq_emitted = true;
                                         if is_final {
+                                            sentence_seq = sentence_seq.saturating_add(1);
+                                            current_seq_emitted = false;
                                             last_interim_text.clear();
                                         } else {
+                                            current_seq_emitted = true;
                                             last_interim_text = transcript.clone();
                                         }
                                         let _ = event_tx
@@ -449,39 +454,16 @@ impl SpeechToTextProvider for DeepgramAsrProvider {
                                                 is_final,
                                             }))
                                             .await;
-                                    } else if !is_final {
-                                        // Deepgram retracted an earlier interim hypothesis back to
-                                        // silence; clear the cached text so a subsequent empty final
-                                        // or stream close does not promote noise into a final result.
-                                        last_interim_text.clear();
-                                    } else if current_seq_emitted && !last_interim_text.is_empty() {
-                                        // Finalize the previously emitted interim transcript if Deepgram
-                                        // closes the segment with an empty final payload without having
-                                        // retracted it first.
-                                        let sid = format!("dg_{sentence_seq}");
-                                        let final_text = std::mem::take(&mut last_interim_text);
-                                        let _ = event_tx
-                                            .send(SttProviderEvent::Transcript(SttEvent {
-                                                sentence_id: sid,
-                                                text: final_text,
-                                                is_final: true,
-                                            }))
-                                            .await;
-                                    } else if current_seq_emitted {
-                                        // Retracted interim finalized as empty: emit an empty final
-                                        // so upstream buffers discard the stale partial cleanly.
-                                        let sid = format!("dg_{sentence_seq}");
-                                        let _ = event_tx
-                                            .send(SttProviderEvent::Transcript(SttEvent {
-                                                sentence_id: sid,
-                                                text: String::new(),
-                                                is_final: true,
-                                            }))
-                                            .await;
-                                    }
-                                    if is_final && current_seq_emitted {
-                                        sentence_seq = sentence_seq.saturating_add(1);
-                                        current_seq_emitted = false;
+                                    } else if is_final {
+                                        flush_pending_interim(
+                                            &event_tx,
+                                            &mut sentence_seq,
+                                            &mut current_seq_emitted,
+                                            &mut last_interim_text,
+                                        )
+                                        .await;
+                                    } else {
+                                        // Keep the sentence open: Deepgram may revise it again before finalization.
                                         last_interim_text.clear();
                                     }
                                 }
@@ -654,6 +636,15 @@ mod tests {
 
     #[tokio::test]
     async fn finishing_metadata_without_final_flushes_pending_interim_transcript() {
+        check_metadata_without_final(false).await;
+    }
+
+    #[tokio::test]
+    async fn finishing_metadata_without_final_clears_retracted_interim() {
+        check_metadata_without_final(true).await;
+    }
+
+    async fn check_metadata_without_final(retract: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -672,7 +663,14 @@ mod tests {
             while let Some(Ok(msg)) = rx.next().await {
                 if let Message::Text(t) = msg {
                     if t.contains("CloseStream") {
-                        // Server sends Metadata directly without emitting an `is_final: true` result.
+                        // Both paths omit a final result. Only a retracted hypothesis should be cleared.
+                        if retract {
+                            tx.send(Message::Text(
+                                r#"{"type":"Results","is_final":false,"channel":{"alternatives":[{"transcript":""}]}}"#.into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
                         tx.send(Message::Text(r#"{"type":"Metadata","duration":0.8}"#.into()))
                             .await
                             .unwrap();
@@ -698,18 +696,20 @@ mod tests {
 
         assert!(matches!(event_rx.recv().await, Some(SttProviderEvent::Connected)));
         audio_tx.send(SttAudioInput::PcmBytes(vec![1u8; 640])).await.unwrap();
-        match event_rx.recv().await {
+        let interim_id = match event_rx.recv().await {
             Some(SttProviderEvent::Transcript(ev)) => {
                 assert_eq!(ev.text, "半句话");
                 assert!(!ev.is_final);
+                ev.sentence_id
             }
             other => panic!("expected interim transcript, got {other:?}"),
-        }
+        };
 
         audio_tx.send(SttAudioInput::Finish).await.unwrap();
         match event_rx.recv().await {
             Some(SttProviderEvent::Transcript(ev)) => {
-                assert_eq!(ev.text, "半句话");
+                assert_eq!(ev.sentence_id, interim_id);
+                assert_eq!(ev.text, if retract { "" } else { "半句话" });
                 assert!(ev.is_final);
             }
             other => panic!("expected flushed final transcript before Finished, got {other:?}"),

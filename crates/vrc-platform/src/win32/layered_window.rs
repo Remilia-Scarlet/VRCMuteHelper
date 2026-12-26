@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::common::{
     dispatch_wnd_proc, is_alt_down, is_ctrl_down, is_shift_down, read_ime_comp_string, to_wide,
-    OwnedWindow, WM_MOUSELEAVE,
+    OwnedWindow, WheelAccumulator, WM_MOUSELEAVE,
 };
 
 /// Win32 cursor shape displayed over a desktop layered HUD overlay.
@@ -79,6 +79,7 @@ pub enum LayeredWindowEvent {
     MouseRightDown,
     MouseRightUp,
     MouseLeave,
+    /// Last client pointer position and accumulated whole vertical wheel notches.
     MouseWheel(f32, f32, i32),
     Text(OverlayTextEvent),
 }
@@ -86,6 +87,7 @@ pub enum LayeredWindowEvent {
 struct LayeredWndState {
     events: Vec<LayeredWindowEvent>,
     last_mouse: (f32, f32),
+    wheel: WheelAccumulator,
     left_down: bool,
     right_down: bool,
     tracking_leave: bool,
@@ -107,6 +109,7 @@ impl LayeredWndState {
         Self {
             events: Vec::with_capacity(32),
             last_mouse: (0.0, 0.0),
+            wheel: WheelAccumulator::default(),
             left_down: false,
             right_down: false,
             tracking_leave: false,
@@ -635,10 +638,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             Some(LRESULT(0))
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            let steps = (delta / 120) as i32;
-            if steps != 0 {
-                if let Ok(mut s) = cell.try_borrow_mut() {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                let steps = s.wheel.push(wparam);
+                if steps != 0 {
                     let (mx, my) = s.last_mouse;
                     s.events.push(LayeredWindowEvent::MouseWheel(mx, my, steps));
                 }

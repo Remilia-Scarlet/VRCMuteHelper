@@ -76,21 +76,30 @@ impl TranslateSessionManager {
         }
     }
 
-    fn remove_partial(&mut self, session_id: u64, sentence_id: &str) {
-        if let Some(list) = self.partials.get_mut(&session_id) {
-            list.retain(|p| p.sentence_id != sentence_id);
-            if list.is_empty() {
-                self.partials.remove(&session_id);
-            }
+    /// Return true only when this sentence was still an unconfirmed ASR hypothesis.
+    fn remove_partial(&mut self, session_id: u64, sentence_id: &str) -> bool {
+        let Some(list) = self.partials.get_mut(&session_id) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|p| p.sentence_id != sentence_id);
+        let removed = list.len() != before;
+        if list.is_empty() {
+            self.partials.remove(&session_id);
         }
+        removed
     }
 
     pub(super) fn on_transcript(&mut self, session_id: u64, stt: SttEvent) {
         let text = stt.text.trim().to_owned();
         if text.is_empty() {
-            if stt.is_final {
-                // Clear any retracted partial so `Finished` does not promote it into a subtitle.
-                self.remove_partial(session_id, &stt.sentence_id);
+            // A confirmed source awaiting MT also looks pending on the HUD. Only an
+            // actual ASR partial can be withdrawn by an empty final.
+            if stt.is_final && self.remove_partial(session_id, &stt.sentence_id) {
+                let utterance_id = format!("cas_{session_id}_{}", stt.sentence_id);
+                if self.subtitles.remove_pending(&utterance_id) {
+                    self.emit_subtitles();
+                }
             }
             return;
         }

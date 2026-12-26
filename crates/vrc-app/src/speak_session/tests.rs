@@ -232,7 +232,7 @@ async fn exceeding_max_chars_truncates_and_stops_recognition() {
     mgr.active_stt = Some(ActiveSttSession {
         generation: 0,
         session_id: 1,
-        audio_tx,
+        audio_tx: ProviderAudioTx::new(audio_tx, "Speak", 1),
         cancel_tx,
         connected_since: Some(Instant::now()),
         pcm_accum: Vec::new(),
@@ -431,7 +431,7 @@ async fn speech_end_immediately_sends_finish_without_hard_cancel() {
     mgr.active_stt = Some(ActiveSttSession {
         generation: 0,
         session_id: 1,
-        audio_tx,
+        audio_tx: ProviderAudioTx::new(audio_tx, "Speak", 1),
         cancel_tx,
         connected_since: Some(Instant::now()),
         pcm_accum: vec![1, 2, 3, 4],
@@ -507,7 +507,7 @@ async fn overlapping_finishing_and_new_session_stay_isolated() {
     mgr.active_stt = Some(ActiveSttSession {
         generation: 0,
         session_id: 1,
-        audio_tx: a1_tx,
+        audio_tx: ProviderAudioTx::new(a1_tx, "Speak", 1),
         cancel_tx: c1_tx,
         connected_since: Some(Instant::now()),
         pcm_accum: Vec::new(),
@@ -530,7 +530,7 @@ async fn overlapping_finishing_and_new_session_stay_isolated() {
     mgr.active_stt = Some(ActiveSttSession {
         generation: 0,
         session_id: 2,
-        audio_tx: a2_tx,
+        audio_tx: ProviderAudioTx::new(a2_tx, "Speak", 2),
         cancel_tx: c2_tx,
         connected_since: Some(Instant::now()),
         pcm_accum: Vec::new(),

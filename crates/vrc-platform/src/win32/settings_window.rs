@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::common::{
     dispatch_wnd_proc, is_alt_down, is_ctrl_down, is_shift_down, is_win_down, present_bgra_to_hwnd,
-    to_wide, OwnedWindow, WM_MOUSELEAVE,
+    to_wide, OwnedWindow, WheelAccumulator, WM_MOUSELEAVE,
 };
 
 /// Pointer, keyboard, resize, and focus events emitted by [`NativeSettingsWindow`].
@@ -32,6 +32,7 @@ pub enum SettingsInputEvent {
     MouseLeftDown(f32, f32),
     MouseLeftUp(f32, f32),
     MouseLeave,
+    /// Last client pointer position and accumulated whole vertical wheel notches.
     MouseWheel(f32, f32, i32),
     KeyDown {
         vk: u16,
@@ -58,6 +59,7 @@ struct SettingsWndState {
     pending_high_surrogate: Option<u16>,
     events: Vec<SettingsInputEvent>,
     last_mouse: (f32, f32),
+    wheel: WheelAccumulator,
     tracking_leave: bool,
 }
 
@@ -70,6 +72,7 @@ impl SettingsWndState {
             pending_high_surrogate: None,
             events: Vec::with_capacity(32),
             last_mouse: (0.0, 0.0),
+            wheel: WheelAccumulator::default(),
             tracking_leave: false,
         }
     }
@@ -218,10 +221,9 @@ unsafe extern "system" fn wnd_proc(
             Some(LRESULT(0))
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            let steps = (delta / 120) as i32;
-            if steps != 0 {
-                if let Ok(mut s) = cell.try_borrow_mut() {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                let steps = s.wheel.push(wparam);
+                if steps != 0 {
                     let (mx, my) = s.last_mouse;
                     s.events.push(SettingsInputEvent::MouseWheel(mx, my, steps));
                 }

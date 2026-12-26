@@ -22,6 +22,7 @@ mod desktop_mode;
 mod desktop_overlay;
 mod hud_layout;
 mod preview;
+mod provider_audio;
 #[cfg(windows)]
 mod settings_actions;
 #[cfg(windows)]

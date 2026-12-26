@@ -3,6 +3,8 @@
 //! Works with OpenAI, Groq, OneAPI/NewAPI third-party relays, and local OpenAI-compatible
 //! Whisper servers (`faster-whisper-server`, `whisper.cpp --server`). Relies on local VAD
 //! utterance segmentation (`PcmBytes` -> `Finish`) to upload one WAV utterance per turn.
+//! A failed response body read is a connection error for 2xx responses. For other responses,
+//! the HTTP status still determines the error category even if the error body is incomplete.
 
 use std::time::Duration;
 
@@ -291,13 +293,25 @@ impl SpeechToTextProvider for OpenAiAudioHttpProvider {
         };
 
         let status = resp.status();
-        let text_body = tokio::select! {
+        let body_result = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancel) => {
                 return Err(SpeechError::Cancelled);
             }
-            res = resp.text() => {
-                res.unwrap_or_default()
+            res = resp.text() => res,
+        };
+        let text_body = match body_result {
+            Ok(text) => text,
+            Err(e) => {
+                let detail = format!("ASR HTTP response body read failed: {e}");
+                if status.is_success() {
+                    let err = SpeechError::Connection(detail);
+                    warn!(%status, %err, "OpenAI Audio HTTP transcription failed");
+                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+                    return Err(err);
+                }
+                // Preserve the status-based classification below, using the read error as detail.
+                detail
             }
         };
 
@@ -428,6 +442,80 @@ mod tests {
             event_rx.recv().await,
             Some(SttProviderEvent::Error(SpeechError::MissingApiKey))
         ));
+    }
+
+    #[tokio::test]
+    async fn truncated_response_reports_error_and_preserves_http_status() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for status in ["200 OK", "401 Unauthorized", "422 Unprocessable Entity"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                // Drain the upload so the disconnect occurs during the response, not the request.
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                }
+                let mut upload = vec![0; length.unwrap()];
+                stream.read_exact(&mut upload).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{{\"text\":"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+
+            let provider = OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
+                endpoint_url: format!("http://{addr}/audio/transcriptions"),
+                api_key: "sk-test".into(),
+                model_name: "whisper-1".into(),
+                language_hint: None,
+            });
+            let (audio_tx, audio_rx) = mpsc::channel(1);
+            let (event_tx, mut events) = mpsc::channel(4);
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            audio_tx
+                .send(SttAudioInput::PcmBytes(vec![0; 3200]))
+                .await
+                .unwrap();
+            drop(audio_tx);
+
+            let result = provider.run_session(audio_rx, event_tx, cancel_rx).await;
+            server.await.unwrap();
+            let err = result.unwrap_err();
+            match (&err, status) {
+                (SpeechError::Connection(_), "200 OK") => {}
+                (SpeechError::AuthFailed { code, .. }, "401 Unauthorized") => {
+                    assert_eq!(code, "401");
+                }
+                (SpeechError::TaskFailed { code, .. }, "422 Unprocessable Entity") => {
+                    assert_eq!(code, "InvalidParameter_422");
+                }
+                _ => panic!("unexpected error for {status}: {err:?}"),
+            }
+            assert!(matches!(
+                events.recv().await,
+                Some(SttProviderEvent::Connected)
+            ));
+            assert!(matches!(
+                events.recv().await,
+                Some(SttProviderEvent::Error(e)) if e.to_string() == err.to_string()
+            ));
+            assert!(events.recv().await.is_none(), "unexpected event after error");
+        }
     }
 
     #[tokio::test]

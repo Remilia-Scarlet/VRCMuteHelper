@@ -120,6 +120,14 @@ impl SubtitleBuffer {
         &self.entries
     }
 
+    /// Remove a retracted hypothesis; return false if already finalized or scrolled out.
+    pub(super) fn remove_pending(&mut self, utterance_id: &str) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| e.is_final || e.utterance_id != utterance_id);
+        self.entries.len() != before
+    }
+
     pub(super) fn is_pending(&self, utterance_id: &str) -> bool {
         self.entries
             .iter()

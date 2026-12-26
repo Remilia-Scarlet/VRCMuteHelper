@@ -566,6 +566,38 @@ async fn bypass_early_finished_uses_reconnect_backoff_and_budget() {
 }
 
 #[tokio::test]
+async fn cascade_retraction_updates_hud_without_removing_the_next_sessions_sentence() {
+    let mut m = manager(TranslateMode::CascadeAsrMt);
+    m.begin_speech();
+    let first = m.next_session_id;
+    send(&mut m, first, transcript("noise", false));
+    m.handle_audio_event(AudioEvent::SpeechEnd);
+    m.begin_speech();
+    let second = m.next_session_id;
+    send(&mut m, second, transcript("hello", false));
+    assert_eq!(m.subtitles.entries().len(), 2);
+
+    // Both streams use sentence ID "1". Retract only the older hypothesis.
+    let (tx, mut ui) = mpsc::unbounded_channel();
+    m.ui_tx = tx;
+    send(&mut m, first, transcript("", true));
+    let TranslateUiUpdate::Subtitles { items, .. } = ui.try_recv().unwrap() else {
+        panic!("expected updated subtitles after retraction");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].original_text, "hello");
+    send(&mut m, first, Event::Finished);
+    assert_eq!(m.subtitles.entries(), items);
+    assert!(m.in_flight_mt_cancels.is_empty());
+
+    // A final source can still look pending while MT runs; a late empty final must spare it.
+    send(&mut m, second, transcript("hello", true));
+    send(&mut m, second, transcript("", true));
+    assert!(m.subtitles.is_pending(&format!("cas_{second}_1")));
+    assert_eq!(m.in_flight_mt_cancels.len(), 1);
+}
+
+#[tokio::test]
 async fn cascade_error_does_not_leave_visible_partial_stuck_unfinalized() {
     let mut m = manager(TranslateMode::CascadeAsrMt);
     m.begin_speech();

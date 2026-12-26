@@ -8,6 +8,7 @@ use tracing::debug;
 use vrc_speech::{TranslateAudioInput, TranslateEvent};
 
 use super::{provider::Stream, TranslateSessionManager, PCM_AGGREGATE_BYTES};
+use crate::provider_audio::InputKind;
 
 /// Trailing silence appended on SpeechEnd in `speaker_detection` mode to nudge server turn end.
 const TRAILING_SILENCE_CHUNKS: usize = 8; // 8 * 64ms = 512ms
@@ -43,13 +44,15 @@ impl TranslateSessionManager {
                 // then stop streaming during room silence.
                 let silence_chunk = vec![0u8; PCM_AGGREGATE_BYTES];
                 for _ in 0..TRAILING_SILENCE_CHUNKS {
-                    let _ = sess
-                        .audio_tx
-                        .try_send(TranslateAudioInput::PcmBytes(silence_chunk.clone()));
+                    sess.audio_tx.try_send(
+                        TranslateAudioInput::PcmBytes(silence_chunk.clone()),
+                        InputKind::TrailingSilence,
+                    );
                 }
             } else {
                 // Manual mode (`turn_detection: null`): explicitly commit utterance immediately.
-                let _ = sess.audio_tx.try_send(TranslateAudioInput::Commit);
+                sess.audio_tx
+                    .try_send(TranslateAudioInput::Commit, InputKind::Commit);
             }
             let idle_secs = self.translate_cfg.idle_timeout_secs.max(5);
             self.idle_sleep_deadline = Some(Instant::now() + Duration::from_secs(idle_secs));

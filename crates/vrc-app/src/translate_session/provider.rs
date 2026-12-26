@@ -14,6 +14,7 @@ use vrc_speech::{
 };
 
 use super::{TranslateSessionManager, PCM_AGGREGATE_BYTES};
+use crate::provider_audio::{InputKind, ProviderAudioTx};
 
 pub(super) struct Providers {
     pub live: Arc<dyn LiveTranslateProvider>,
@@ -123,7 +124,7 @@ impl From<SttProviderEvent> for Event {
 
 pub(super) struct Stream<I> {
     pub session_id: u64,
-    pub audio_tx: mpsc::Sender<I>,
+    pub audio_tx: ProviderAudioTx<I>,
     pub cancel_tx: watch::Sender<bool>,
     pub connected: bool,
     pub connected_since: Option<tokio::time::Instant>,
@@ -187,7 +188,7 @@ impl<I: Send + 'static> Stream<I> {
         });
         Self {
             session_id,
-            audio_tx,
+            audio_tx: ProviderAudioTx::new(audio_tx, "Translate", session_id),
             cancel_tx,
             connected: false,
             connected_since: None,
@@ -205,12 +206,12 @@ impl<I: Send + 'static> Stream<I> {
     pub fn flush(&mut self, pcm: fn(Vec<u8>) -> I) {
         if !self.pcm_accum.is_empty() {
             let chunk = std::mem::take(&mut self.pcm_accum);
-            let _ = self.audio_tx.try_send(pcm(chunk));
+            self.audio_tx.try_send(pcm(chunk), InputKind::Pcm);
         }
     }
 
-    pub fn finish(self, manager: &mut TranslateSessionManager, finish: I) {
-        let _ = self.audio_tx.try_send(finish);
+    pub fn finish(mut self, manager: &mut TranslateSessionManager, finish: I) {
+        self.audio_tx.try_send(finish, InputKind::Finish);
         // Dropping audio_tx also requests finish on a full queue. Keep cancel alive
         // through the final server reply, including when a new stream starts.
         manager.finishing.insert(self.session_id, self.cancel_tx);

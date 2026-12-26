@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::common::{
-    dispatch_wnd_proc, present_bgra_to_hwnd, to_wide, OwnedWindow, WM_MOUSELEAVE,
+    dispatch_wnd_proc, present_bgra_to_hwnd, to_wide, OwnedWindow, WheelAccumulator, WM_MOUSELEAVE,
 };
 
 /// Win32 cursor shape displayed inside the 3D desktop preview window.
@@ -44,6 +44,7 @@ pub enum PreviewRawEvent {
     MouseLeave,
     LeftButton { x: f32, y: f32, down: bool },
     RightButton { x: f32, y: f32, down: bool },
+    /// Accumulated whole vertical wheel notches, positive for upward scrolling.
     Wheel(i32),
     ToggleSpeak,
     ToggleTranslate,
@@ -57,6 +58,7 @@ struct PreviewWndState {
     left_down: bool,
     right_down: bool,
     last_mouse: (f32, f32),
+    wheel: WheelAccumulator,
     ime_focus_passthrough: bool,
     cursor_shape: PreviewCursorShape,
     tracking_leave: bool,
@@ -69,6 +71,7 @@ impl PreviewWndState {
             left_down: false,
             right_down: false,
             last_mouse: (0.0, 0.0),
+            wheel: WheelAccumulator::default(),
             ime_focus_passthrough: false,
             cursor_shape: PreviewCursorShape::Arrow,
             tracking_leave: false,
@@ -252,9 +255,11 @@ unsafe extern "system" fn wnd_proc(
             Some(LRESULT(0))
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             if let Ok(mut s) = cell.try_borrow_mut() {
-                s.events.push(PreviewRawEvent::Wheel((delta / 120) as i32));
+                let steps = s.wheel.push(wparam);
+                if steps != 0 {
+                    s.events.push(PreviewRawEvent::Wheel(steps));
+                }
             }
             Some(LRESULT(0))
         }

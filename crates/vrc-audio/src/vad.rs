@@ -79,14 +79,20 @@ pub struct VadGate<E: VadEngine> {
 }
 
 impl<E: VadEngine> VadGate<E> {
-    /// Construct a VAD gate from `engine` and `cfg` (deriving threshold, Pre-roll, and Hangover frame counts).
+    /// Construct a VAD gate, rounding capped millisecond timings up to whole frames.
+    /// Pre-roll always retains at least the frames required to confirm speech onset.
     pub fn new(engine: E, cfg: &AudioConfig) -> Self {
         let threshold = (1.0 - cfg.vad_sensitivity).clamp(0.15, 0.85);
-        let pre_roll_frames =
-            ((cfg.pre_roll_ms + VAD_FRAME_MS - 1) / VAD_FRAME_MS).max(ONSET_CONFIRM_FRAMES as u64)
-                as usize;
-        let hangover_frames =
-            ((cfg.vad_silence_threshold_ms + VAD_FRAME_MS - 1) / VAD_FRAME_MS) as usize;
+        // Callers can construct AudioConfig directly, bypassing config-file validation.
+        let pre_roll_frames = cfg
+            .pre_roll_ms
+            .min(AudioConfig::MAX_PRE_ROLL_MS)
+            .div_ceil(VAD_FRAME_MS)
+            .max(ONSET_CONFIRM_FRAMES as u64) as usize;
+        let hangover_frames = cfg
+            .vad_silence_threshold_ms
+            .min(AudioConfig::MAX_VAD_SILENCE_MS)
+            .div_ceil(VAD_FRAME_MS) as usize;
 
         Self {
             engine,
@@ -234,6 +240,29 @@ mod tests {
             vad_silence_threshold_ms: hangover_ms,
             ..AudioConfig::default()
         }
+    }
+
+    #[test]
+    fn extreme_timings_bound_preroll_and_still_end_speech() {
+        let mut probs = vec![0.0; 40];
+        probs.extend([0.9, 0.9]);
+        let mut gate = VadGate::new(SequenceVad::new(&probs), &test_cfg(u64::MAX, u64::MAX));
+        let mut events = Vec::new();
+        for i in 1..=42 {
+            gate.process_frame(tagged_frame(i), &mut events);
+        }
+        // 500 ms rounds up to 32 frames, including the two onset frames.
+        assert!(matches!(events.first(), Some(AudioEvent::SpeechStart)));
+        assert_eq!(events.len(), 33);
+        assert!(matches!(&events[1], AudioEvent::PcmFrame(f) if f == &tagged_frame(11)));
+
+        // 93 silent frames are 1488 ms; the next one crosses the 1500 ms cap.
+        for _ in 0..93 {
+            gate.process_frame(tagged_frame(1), &mut events);
+        }
+        assert!(gate.is_speech_active());
+        gate.process_frame(tagged_frame(1), &mut events);
+        assert!(matches!(events.last(), Some(AudioEvent::SpeechEnd)));
     }
 
     #[test]

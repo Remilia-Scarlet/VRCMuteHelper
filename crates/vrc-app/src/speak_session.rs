@@ -20,6 +20,7 @@ pub use controller::SpeakController;
 pub use transcript::SpeakTranscriptBuffer;
 pub use waveform::{WaveformRing, WAVEFORM_BAR_COUNT};
 
+use crate::provider_audio::{InputKind, ProviderAudioTx};
 use chatbox::{
     aggregate_draft, compose_manual_preview_utterance, format_grouped_orig_only,
     format_grouped_translations_only, truncate_chars, visible_draft, ChatboxUtterance,
@@ -139,7 +140,7 @@ pub enum SpeakUiUpdate {
 struct ActiveSttSession {
     generation: u64,
     session_id: u64,
-    audio_tx: mpsc::Sender<SttAudioInput>,
+    audio_tx: ProviderAudioTx<SttAudioInput>,
     cancel_tx: watch::Sender<bool>,
     connected_since: Option<Instant>,
     pcm_accum: Vec<u8>,
@@ -949,7 +950,8 @@ impl SpeakSessionManager {
                             Vec::with_capacity(PCM_AGGREGATE_BYTES),
                         );
                         let len = chunk.len();
-                        let _ = sess.audio_tx.try_send(SttAudioInput::PcmBytes(chunk));
+                        sess.audio_tx
+                            .try_send(SttAudioInput::PcmBytes(chunk), InputKind::Pcm);
                         len
                     } else {
                         0
@@ -979,9 +981,11 @@ impl SpeakSessionManager {
                     if !sess.pcm_accum.is_empty() {
                         let tail = std::mem::take(&mut sess.pcm_accum);
                         tail_bytes = tail.len();
-                        let _ = sess.audio_tx.try_send(SttAudioInput::PcmBytes(tail));
+                        sess.audio_tx
+                            .try_send(SttAudioInput::PcmBytes(tail), InputKind::Pcm);
                     }
-                    let _ = sess.audio_tx.try_send(SttAudioInput::Finish);
+                    sess.audio_tx
+                        .try_send(SttAudioInput::Finish, InputKind::Finish);
                     // Retain `cancel_tx` without sending `true` so Clear/Close can still hard-cancel,
                     // while dropping `audio_tx` guarantees the provider sends `finish-task`.
                     self.finishing_cancels
@@ -989,7 +993,7 @@ impl SpeakSessionManager {
                     debug!(
                         generation = sess.generation,
                         session_id = sess.session_id,
-                        "Local VAD SpeechEnd reached; sent graceful finish-task"
+                        "Local VAD SpeechEnd reached; requested graceful finish-task"
                     );
                 }
                 if tail_bytes > 0 {
@@ -1041,7 +1045,7 @@ impl SpeakSessionManager {
         self.active_stt = Some(ActiveSttSession {
             generation,
             session_id,
-            audio_tx,
+            audio_tx: ProviderAudioTx::new(audio_tx, "Speak", session_id),
             cancel_tx,
             connected_since: None,
             pcm_accum: Vec::with_capacity(PCM_AGGREGATE_BYTES),

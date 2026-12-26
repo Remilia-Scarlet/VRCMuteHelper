@@ -1,5 +1,5 @@
 //! Shared sound Win32 helpers: `OwnedWindow<T>` `GWLP_USERDATA` lifecycle, GDI blitting,
-//! keyboard modifiers, and IMM32 composition string queries.
+//! wheel input, keyboard modifiers, and IMM32 composition string queries.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -18,10 +18,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_USERDATA,
-    WM_NCDESTROY,
+    WHEEL_DELTA, WM_NCDESTROY,
 };
 
 pub(super) const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// Per-window vertical wheel remainder, in signed Win32 wheel units.
+#[derive(Default)]
+pub(super) struct WheelAccumulator {
+    remainder: i32,
+}
+
+impl WheelAccumulator {
+    /// Consume `WM_MOUSEWHEEL` and return whole notches (positive up, negative down).
+    /// Opposite deltas cancel; a zero result leaves any partial notch for the next message.
+    pub(super) fn push(&mut self, wparam: WPARAM) -> i32 {
+        // The high word is signed; widen before adding the previous fractional notch.
+        let delta = i32::from((wparam.0 >> 16) as i16);
+        let total = self.remainder + delta;
+        self.remainder = total % WHEEL_DELTA as i32;
+        total / WHEEL_DELTA as i32
+    }
+}
 
 /// Common Win32 virtual-key constants re-exported as plain `u16` values so callers
 /// never need to depend on the `windows` crate directly.
@@ -318,6 +336,39 @@ mod tests {
     };
 
     const WM_TEST_PING: u32 = WM_APP + 1;
+
+    fn wheel_message(delta: i16) -> WPARAM {
+        // The low word contains key/button flags and must not affect scrolling.
+        WPARAM(((delta as u16 as usize) << 16) | 0x000c)
+    }
+
+    #[test]
+    fn high_resolution_wheel_accumulates_independently_per_window() {
+        let mut a = WheelAccumulator::default();
+        let mut b = WheelAccumulator::default();
+        for _ in 0..3 {
+            assert_eq!(a.push(wheel_message(30)), 0);
+            assert_eq!(b.push(wheel_message(-30)), 0);
+        }
+        assert_eq!(a.push(wheel_message(30)), 1);
+        assert_eq!(b.push(wheel_message(-30)), -1);
+        assert_eq!(a.push(wheel_message(120)), 1);
+        assert_eq!(b.push(wheel_message(-120)), -1);
+    }
+
+    #[test]
+    fn wheel_preserves_signed_remainders_across_reversals_and_large_deltas() {
+        let mut wheel = WheelAccumulator::default();
+        assert_eq!(wheel.push(wheel_message(270)), 2);
+        assert_eq!(wheel.push(wheel_message(-120)), 0);
+        assert_eq!(wheel.push(wheel_message(-30)), -1);
+        assert_eq!(wheel.push(wheel_message(-119)), 0);
+        assert_eq!(wheel.push(wheel_message(i16::MIN)), -274);
+        assert_eq!(wheel.push(wheel_message(7)), 0);
+        assert_eq!(wheel.push(wheel_message(119)), 0);
+        assert_eq!(wheel.push(wheel_message(i16::MAX)), 274);
+        assert_eq!(wheel.push(wheel_message(114)), 1);
+    }
 
     struct TestState {
         drops: Rc<Cell<usize>>,

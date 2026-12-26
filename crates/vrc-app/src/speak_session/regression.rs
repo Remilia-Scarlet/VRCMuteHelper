@@ -70,6 +70,28 @@ async fn mic_reset_rejects_late_audio_without_dropping_new_start() {
 }
 
 #[test]
+fn retracted_interim_is_not_auto_sent_on_finish_or_mixed_with_the_next_session() {
+    let (mut mgr, _, mut osc) = manager();
+    let transcript = |text: &str, is_final| {
+        SttProviderEvent::Transcript(vrc_speech::SttEvent {
+            sentence_id: "dg_1".into(),
+            text: text.into(),
+            is_final,
+        })
+    };
+    mgr.handle_stt_event(0, 1, transcript("噪声", false));
+    mgr.handle_stt_event(0, 2, transcript("下一句", false));
+    mgr.handle_stt_event(0, 1, transcript("", true));
+    mgr.handle_stt_event(0, 1, SttProviderEvent::Finished);
+
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    assert!(drain_sent(&mut osc, &mut history).is_empty());
+    assert_eq!(mgr.transcript.full_text(), "下一句");
+    mgr.handle_stt_event(0, 2, SttProviderEvent::Finished);
+    assert_eq!(drain_sent(&mut osc, &mut history), ["下一句"]);
+}
+
+#[test]
 fn stale_manual_click_cannot_resend_auto_final_or_consume_the_next_draft() {
     let (mut mgr, _, mut osc) = manager();
     mgr.transcript.set_final_exact("同一句".into());

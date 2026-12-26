@@ -115,8 +115,17 @@ pub struct AudioConfig {
     pub fallback_playback_device: String,
     pub local_vad_enabled: bool,
     pub vad_sensitivity: f32,
+    /// Silence required to end speech, in milliseconds (default 800, capped at 1500).
     pub vad_silence_threshold_ms: u64,
+    /// Audio retained before speech onset, in milliseconds (default 300, capped at 500).
     pub pre_roll_ms: u64,
+}
+
+impl AudioConfig {
+    /// Maximum VAD hangover in milliseconds, matching the settings slider.
+    pub const MAX_VAD_SILENCE_MS: u64 = 1500;
+    /// Maximum pre-roll in milliseconds, bounding the per-stream PCM buffer.
+    pub const MAX_PRE_ROLL_MS: u64 = 500;
 }
 
 impl Default for AudioConfig {
@@ -530,7 +539,7 @@ impl AppConfig {
     }
 
     /// Load config from an existing JSON file, automatically migrating retired legacy model IDs,
-    /// legacy single-provider credentials into `models`, and enforcing `audio.local_vad_enabled = true`.
+    /// legacy single-provider credentials into `models`, enabling local VAD and capping its timings.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
@@ -574,6 +583,12 @@ impl AppConfig {
         }
         // Local VAD toggle has been removed from Settings; always keep it enabled.
         cfg.audio.local_vad_enabled = true;
+        // Hand-edited files bypass the sliders. Preserve shorter custom timings.
+        cfg.audio.pre_roll_ms = cfg.audio.pre_roll_ms.min(AudioConfig::MAX_PRE_ROLL_MS);
+        cfg.audio.vad_silence_threshold_ms = cfg
+            .audio
+            .vad_silence_threshold_ms
+            .min(AudioConfig::MAX_VAD_SILENCE_MS);
         Ok(cfg)
     }
 
@@ -686,6 +701,26 @@ mod tests {
             Err(ConfigError::Parse { .. })
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn load_caps_vad_timings_without_rewriting_custom_values() {
+        let dir = TestDir::new();
+        let path = dir.join("config.json");
+        for (pre_roll, silence, expected) in [
+            (u64::MAX, u64::MAX, (500, 1500)),
+            (501, 950, (500, 950)),
+            (250, 1501, (250, 1500)),
+            (64, 48, (64, 48)),
+        ] {
+            let json = serde_json::json!({"audio": {
+                "pre_roll_ms": pre_roll,
+                "vad_silence_threshold_ms": silence,
+            }});
+            fs::write(&path, json.to_string()).unwrap();
+            let audio = AppConfig::load(&path).unwrap().audio;
+            assert_eq!((audio.pre_roll_ms, audio.vad_silence_threshold_ms), expected);
+        }
     }
 
     #[test]
