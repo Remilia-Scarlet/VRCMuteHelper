@@ -234,6 +234,92 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
 }
 
 #[test]
+fn model_mode_switch_publishes_legacy_fields_from_the_current_registry() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    // A config with a models section can still contain out-of-date flat fields on load.
+    let mut cfg = AppConfig::default();
+    cfg.models.bailian_mut().unwrap().api_key = "current-key".into();
+    cfg.translate_provider.model = "obsolete".into();
+    cfg.translate_provider.api_key = "obsolete-key".into();
+    cfg.translate_provider.target_language = "ja".into();
+    let save = ConfigSave::new(Rc::new(RefCell::new(cfg)), Default::default());
+    let actions = ActionQueue::default();
+    models::bind(ui, &save, &actions);
+    ui.invoke_select_translate_mode(0);
+    ui.invoke_select_translate_mode(0);
+    let actions = actions.borrow();
+    let [SettingsAction::Change(SettingsChange::ModelsSaved { speak, translate, .. })] = actions.as_slice() else {
+        panic!("one mode change should publish exactly one snapshot");
+    };
+    let cfg = save.config();
+    assert_eq!(speak.api_key, "current-key");
+    assert!(translate.api_key.is_empty());
+    assert_eq!(translate.model, cfg.models.active_translate_live().unwrap().model_name);
+    assert_eq!(translate.target_language, "ja");
+    assert_eq!(&cfg.translate_provider, translate);
+    assert_eq!(&cfg.speak_provider, speak);
+}
+
+#[test]
+fn model_noop_submissions_do_not_mask_a_persistence_failure() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    let save = ConfigSave::new(Rc::default(), Default::default());
+    let actions = ActionQueue::default();
+    models::bind(ui, &save, &actions);
+    ui.set_quickstart_bailian_key("key".into());
+    ui.invoke_apply_quickstart_bailian_key();
+    actions.borrow_mut().clear();
+    let failure = "保存失败，将自动重试: test";
+    ui.set_status_banner(failure.into());
+    ui.set_status_banner_level(3);
+    ui.invoke_apply_quickstart_bailian_key();
+    assert_eq!(ui.get_status_banner().as_str(), failure);
+    ui.invoke_open_model_manager(-1);
+    ui.set_mgr_probe_status(failure.into());
+    ui.set_mgr_probe_status_level(3);
+    ui.set_mgr_provider_api_key(" key ".into());
+    ui.invoke_mgr_save_provider_clicked();
+    assert_eq!(ui.get_mgr_probe_status().as_str(), failure);
+    assert!(actions.borrow().is_empty());
+
+    ui.invoke_mgr_add_provider_preset("deepseek".into());
+    ui.invoke_mgr_start_edit_model("deepseek-flash".into());
+    actions.borrow_mut().clear();
+    ui.set_mgr_probe_status(failure.into());
+    ui.set_mgr_probe_status_level(3);
+    ui.invoke_mgr_save_model_clicked();
+    assert!(!ui.get_mgr_editor_open());
+    assert_eq!(ui.get_mgr_probe_status().as_str(), failure);
+    assert!(actions.borrow().is_empty());
+}
+
+#[test]
+fn invalid_model_choices_and_unchanged_forms_never_publish_a_reload() {
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    let save = ConfigSave::new(Rc::default(), Default::default());
+    let actions = ActionQueue::default();
+    models::bind(ui, &save, &actions);
+    let before = save.config().clone();
+    let reference = before.models.speak_asr_ref.as_deref().unwrap();
+    ui.invoke_select_speak_asr(before.models.speak_translate_ref.as_deref().unwrap().into());
+    assert_eq!(ui.get_status_banner_level(), 3);
+    assert_eq!(ui.get_speak_asr_ref().as_str(), reference);
+    ui.invoke_open_model_manager(-1);
+    ui.set_mgr_provider_api_key("  ".into());
+    ui.invoke_mgr_save_provider_clicked();
+    ui.invoke_mgr_delete_model(before.models.active_speak_asr().unwrap().model_id.into());
+    assert_eq!(ui.get_mgr_probe_status_level(), 3);
+    ui.invoke_mgr_delete_provider_clicked();
+    assert_eq!(ui.get_mgr_probe_status_level(), 3);
+    ui.invoke_mgr_close_requested();
+    assert_eq!(*save.config(), before);
+    assert!(actions.borrow().is_empty());
+}
+
+#[test]
 fn quickstart_bailian_key_enables_recommended_models_immediately() {
     let host = offscreen_settings();
     let ui = &host.ui;
@@ -822,6 +908,39 @@ fn switching_providers_stages_connection_and_model_editor_drafts() {
         .find(|row| row.id.as_str() == relay_id)
         .expect("relay row present");
     assert_ne!(relay_row_after.status_hint.as_str(), "已暂存");
+}
+
+#[test]
+fn closing_model_manager_skips_orphaned_drafts_and_saves_only_effective_changes() {
+    for (input, expected, notifications) in [("", "", 0), ("  ", "", 0), (" key ", "key", 1)] {
+        let host = offscreen_settings();
+        let ui = &host.ui;
+        let config = Rc::new(RefCell::new(AppConfig::default()));
+        let save = ConfigSave::new(config.clone(), Default::default());
+        let actions = ActionQueue::default();
+        models::bind(ui, &save, &actions);
+        ui.invoke_open_model_manager(-1);
+        ui.invoke_mgr_add_provider_preset("custom".into());
+        let id = ui.get_mgr_selected_provider_id();
+        ui.set_mgr_provider_api_key("orphan".into());
+        ui.invoke_mgr_select_provider("bailian".into());
+
+        // Simulate a registry refresh outside the dialog, bypassing its draft cleanup.
+        config
+            .borrow_mut()
+            .models
+            .remove_provider(id.as_str())
+            .unwrap();
+        ui.set_mgr_provider_api_key(input.into());
+        actions.borrow_mut().clear();
+        ui.invoke_mgr_close_requested();
+
+        assert!(!ui.get_show_model_manager_dialog());
+        let cfg = config.borrow();
+        assert!(cfg.models.provider(id.as_str()).is_none());
+        assert_eq!(cfg.models.bailian().unwrap().api_key, expected);
+        assert_eq!(actions.borrow().len(), notifications);
+    }
 }
 
 #[test]

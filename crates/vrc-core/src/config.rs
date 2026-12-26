@@ -11,7 +11,7 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::models::ModelRegistry;
+use crate::models::{ModelEditError, ModelRegistry};
 
 const DEFAULT_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
 const DEFAULT_LIVE_TRANSLATE_MODEL: &str = "qwen3.8-livetranslate-flash-realtime";
@@ -508,6 +508,35 @@ impl Default for DesktopModeConfig {
 }
 
 impl AppConfig {
+    /// Apply a batch of catalog edits atomically. A failed operation discards the entire batch;
+    /// the returned flag is true only if the registry changed and legacy fields were updated.
+    /// Stage just the registry so unrelated live HUD preferences are never restored from a copy.
+    pub fn edit_models<T>(
+        &mut self,
+        edit: impl FnOnce(&mut ModelRegistry) -> Result<T, ModelEditError>,
+    ) -> Result<(T, bool), ModelEditError> {
+        let mut next = self.models.clone();
+        let value = edit(&mut next)?;
+        let changed = next != self.models;
+        if changed {
+            self.models = next;
+            self.sync_model_settings();
+        }
+        Ok((value, changed))
+    }
+
+    /// Switch the incoming translation pipeline and refresh the same compatibility fields as
+    /// a catalog edit. Loaded files can contain stale flat settings alongside a valid registry.
+    pub fn set_translate_mode(&mut self, mode: TranslateMode) {
+        self.translate_provider.mode = mode;
+        self.sync_model_settings();
+    }
+
+    fn sync_model_settings(&mut self) {
+        self.models
+            .sync_legacy_configs(&mut self.speak_provider, &mut self.translate_provider);
+    }
+
     /// Resolve the default config path:
     /// 1. Portable mode: `config.json` next to the executable if it already exists.
     /// 2. Standard mode: `%AppData%\VRCMuteHelper\config.json`.
@@ -618,6 +647,38 @@ impl AppConfig {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn model_batch_rolls_back_connections_and_only_syncs_legacy_fields_on_commit() {
+        use crate::{ProviderEdit, ProviderPreset, BAILIAN_PROVIDER_ID};
+        let mut cfg = AppConfig::default();
+        let relay = cfg.models.add_provider(ProviderPreset::Custom).unwrap();
+        cfg.speak_provider.translate_ko = true;
+        cfg.translate_provider.target_language = "ja".into();
+        let draft = ProviderEdit {
+            name: "Relay".into(),
+            enabled: true,
+            base_url: "https://relay.example".into(),
+            api_key: " new-key ".into(),
+        };
+        let before = cfg.clone();
+        let apply = |models: &mut ModelRegistry| {
+            models.update_provider(BAILIAN_PROVIDER_ID, &draft)?;
+            models.update_provider(&relay, &draft)
+        };
+        let result = cfg.edit_models(|models| {
+            apply(models)?;
+            models.update_provider("deleted", &draft)
+        });
+        assert_eq!(result, Err(ModelEditError::ProviderNotFound));
+        assert_eq!(cfg, before);
+        assert_eq!(cfg.edit_models(apply), Ok(((), true)));
+        assert_eq!(cfg.speak_provider.api_key, "new-key");
+        assert_eq!(cfg.models.provider(&relay).unwrap().api_key, "new-key");
+        assert!(cfg.speak_provider.translate_ko);
+        assert_eq!(cfg.translate_provider.target_language, "ja");
+        assert_eq!(cfg.edit_models(apply), Ok(((), false)));
+    }
 
     #[test]
     fn default_config_round_trip() {

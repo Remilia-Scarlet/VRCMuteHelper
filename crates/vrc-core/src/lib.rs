@@ -34,7 +34,8 @@ pub use hotkey::{
 pub use models::{
     default_bailian_models, make_model_ref, resolve_endpoint_url, resolve_models_list_url,
     split_model_ref, CapabilityReadiness, ModelCapability, ModelConfig, ModelProtocol,
-    ModelRegistry, ProviderConfig, ProviderPreset, ResolvedModel, BAILIAN_ASR_WS_URL,
+    ModelEdit, ModelEditError, ModelRegistry, ModelSlot, ProviderConfig, ProviderEdit, ProviderPreset,
+    ResolvedModel, BAILIAN_ASR_WS_URL,
     BAILIAN_COMPAT_BASE_URL, BAILIAN_LIVE_WS_URL, BAILIAN_PROVIDER_ID, DEEPGRAM_LISTEN_WS_URL,
 };
 pub use osc::{OscClient, OscError};

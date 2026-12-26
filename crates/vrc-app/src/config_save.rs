@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tracing::warn;
-use vrc_core::{AppConfig, ConfigError};
+use vrc_core::{AppConfig, ConfigError, ModelEditError, ModelRegistry};
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(5);
@@ -44,6 +44,19 @@ impl ConfigSave {
         let value = change(&mut self.config.borrow_mut());
         self.mark_dirty();
         value
+    }
+
+    /// Schedule a write only when the entire catalog transaction succeeds and changes data.
+    /// A rejected edit or a no-op leaves any existing save/retry deadline intact.
+    pub fn edit_models<T>(
+        &self,
+        edit: impl FnOnce(&mut ModelRegistry) -> Result<T, ModelEditError>,
+    ) -> Result<(T, bool), ModelEditError> {
+        let result = self.config.borrow_mut().edit_models(edit)?;
+        if result.1 {
+            self.mark_dirty();
+        }
+        Ok(result)
     }
 
     /// Mark configuration dirty and push the save deadline forward by the debounce window (`500 ms`).
@@ -97,6 +110,29 @@ impl Drop for FlushOnExit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_edits_only_schedule_effective_commits_and_keep_existing_deadlines() {
+        let save = ConfigSave::new(Rc::default(), Default::default());
+        let unchanged = save.edit_models(|_| Ok(())).unwrap();
+        assert!(!unchanged.1);
+        assert!(save.deadline.get().is_none());
+        save.edit_models(|models| models.enable_bailian_quickstart("key"))
+            .unwrap();
+        let deadline = save.deadline.get().unwrap();
+        let failed = save.edit_models(|models| {
+            models.enable_bailian_quickstart("another key")?;
+            models.remove_provider("missing")
+        });
+        assert_eq!(failed, Err(ModelEditError::ProviderNotFound));
+        assert_eq!(save.config().speak_provider.api_key, "key");
+        assert_eq!(save.config().models.bailian().unwrap().api_key, "key");
+        let repeated = save
+            .edit_models(|models| models.enable_bailian_quickstart(" key "))
+            .unwrap();
+        assert!(!repeated.1);
+        assert_eq!(save.deadline.get(), Some(deadline));
+    }
 
     #[test]
     fn exit_flushes_callback_edits_before_the_debounce_expires() {
