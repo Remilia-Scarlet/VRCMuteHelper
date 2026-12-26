@@ -1,3 +1,4 @@
+pub mod markdown;
 pub mod platform;
 
 use std::rc::Rc;
@@ -9,7 +10,7 @@ use thiserror::Error;
 
 pub use platform::VrcSlintPlatform;
 pub use slint::platform::Key;
-pub use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
+pub use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 slint::include_modules!();
 

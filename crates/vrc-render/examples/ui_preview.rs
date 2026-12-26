@@ -148,6 +148,13 @@ const SCENES: &[SceneSpec] = &[
         description: "控制台 - 自动更新进度弹窗",
     },
     SceneSpec {
+        name: "settings_update_dialog_elements",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 自动更新弹窗（有序列表、引用、链接、分隔线、代码块）",
+    },
+    SceneSpec {
         name: "settings_apikey_dialog",
         group: "settings",
         default_w: 840,
@@ -786,14 +793,52 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.ui.set_update_latest_version("1.2.0".into());
             host.ui.set_update_progress(0.68);
             host.ui.set_update_status_text("正在下载更新包... 68% (8.4 MB / 12.3 MB)".into());
-            host.ui.set_update_release_notes(
-                "• 控制台升级为侧栏导航 + Material 分组风格\n• 新增离线 UI 预览工具\n• 修复窄窗口下控件布局细节"
-                    .into(),
+            host.ui.set_update_release_note_blocks(
+                vrc_render::markdown::build_markdown_model(concat!(
+                    "# v1.2.0\n\n",
+                    "## 新增功能\n\n",
+                    "- **多服务商模型管理与第三方 ASR 协议支持：**\n",
+                    "  - 控制台「模型设置」新增 **管理服务商** 弹窗：保留阿里云百炼开箱即用的同时，支持接入 OpenAI 兼容中转站、DeepSeek、Groq、Deepgram 及自定义服务商。\n",
+                    "  - 语音识别新增 **Deepgram 原生流式 WebSocket**（支持 Nova-3 多语种）与 OpenAI 兼容 `/audio/transcriptions` 分句转写协议。\n",
+                    "    - 支持在「模型设置」按场景自由混搭服务商。\n",
+                    "- **手动打字 / VR 键盘同步 VRChat 正在输入提示：**\n",
+                    "  - 同步触发 VRChat `/chatbox/typing` 气泡；停手 5 秒后自动熄灭。\n\n",
+                    "## 优化与修复\n\n",
+                    "1. 锁定穿透状态下悬停「已锁」按钮即可直接解锁。\n",
+                    "2. 完整更新日志见 [GitHub Releases](https://github.com/Remilia-Scarlet/VRCMuteHelper/releases)。\n\n",
+                    "> 提示：升级会自动保留原有 `config.json` 与本地日志文件。\n",
+                )),
             );
             host.ui.set_show_update_dialog(true);
             host.surface
                 .render_if_needed()
                 .expect("render settings_update_dialog")
+                .to_vec()
+        }
+        "settings_update_dialog_elements" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_update_available(true);
+            host.ui.set_update_ready(true);
+            host.ui.set_update_current_version("1.1.0".into());
+            host.ui.set_update_latest_version("1.2.0".into());
+            host.ui.set_update_progress(1.0);
+            host.ui.set_update_status_text("新版本已下载完成，点击即可覆盖更新并重启".into());
+            host.ui.set_update_release_note_blocks(
+                vrc_render::markdown::build_markdown_model(concat!(
+                    "### 升级步骤与扩展语法\n\n",
+                    "1. 支持 **加粗内嵌 `/audio/transcriptions` 代码**、*斜体* 与 ~~已废弃选项~~。\n",
+                    "2. 完整发布说明请访问 [GitHub Releases](https://github.com/Remilia-Scarlet/VRCMuteHelper/releases)。\n\n",
+                    "---\n\n",
+                    "> 注意：旧版自定义模型配置会自动迁移至 `config.json`，无需重新填写。\n\n",
+                    "```json\n",
+                    "{\"protocol\": \"deepgram-ws\", \"model\": \"nova-3\"}\n",
+                    "```\n",
+                )),
+            );
+            host.ui.set_show_update_dialog(true);
+            host.surface
+                .render_if_needed()
+                .expect("render settings_update_dialog_elements")
                 .to_vec()
         }
         "settings_apikey_dialog" => {

@@ -2,6 +2,7 @@ pub mod config;
 pub mod events;
 pub mod hotkey;
 pub mod logging;
+pub mod markdown;
 pub mod models;
 pub mod osc;
 #[cfg(test)]

@@ -12,8 +12,9 @@ import { TranslateModeDialog } from "settings/translate_mode_dialog.slint";
 import { BindingHelpDialog } from "settings/binding_help_dialog.slint";
 import { UpdateDialog } from "settings/update_dialog.slint";
 import { UsageDetailsDialog, ModelUsageRow } from "settings/usage_details_dialog.slint";
+import { MarkdownBlockItem } from "components/markdown_view.slint";
 
-export { ModelUsageRow, ModelOptionRow, ProviderListItem, ManagedModelRow }
+export { ModelUsageRow, ModelOptionRow, ProviderListItem, ManagedModelRow, MarkdownBlockItem }
 
 export component SettingsWindow inherits Window {
     title: "VRCMuteHelper 控制台";
@@ -40,7 +41,7 @@ export component SettingsWindow inherits Window {
     in property <string> update-latest-version: "";
     in property <float> update-progress: 0.0;
     in property <string> update-status-text: "";
-    in property <string> update-release-notes: "";
+    in property <[MarkdownBlockItem]> update-release-note-blocks: [];
     in-out property <bool> show-update-dialog: false;
 
     // Live speech token usage & exact CNY cost stats bar
@@ -239,6 +240,7 @@ export component SettingsWindow inherits Window {
     callback update-badge-clicked;
     callback retry-update-download;
     callback open-releases-page;
+    callback open-external-url(string);
     callback apply-update-now;
 
     // Lowest z-order hit target: fires only when pressing non-interactive empty areas (used to drag VR Settings panel).
@@ -775,9 +777,10 @@ export component SettingsWindow inherits Window {
         update-latest-version: root.update-latest-version;
         update-progress: root.update-progress;
         update-status-text: root.update-status-text;
-        update-release-notes: root.update-release-notes;
+        update-release-note-blocks: root.update-release-note-blocks;
         retry-update-download => { root.retry-update-download(); }
         open-releases-page => { root.open-releases-page(); }
+        open-external-url(url) => { root.open-external-url(url); }
         apply-update-now => { root.apply-update-now(); }
         close-requested => { root.show-update-dialog = false; }
     }

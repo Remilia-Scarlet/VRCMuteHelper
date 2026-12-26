@@ -102,6 +102,7 @@ pub struct DesktopSettingsHost {
     last_usage: Rc<RefCell<UsageSnapshot>>,
     model_probe: models::ProbeSlot,
     updater: Rc<UpdateController>,
+    rendered_release_notes: updates::ReleaseNotesCache,
     last_update_ui: (UpdateStage, u64, Option<u64>),
 }
 
@@ -177,7 +178,7 @@ impl DesktopSettingsHost {
         }
 
         // Background GitHub Releases auto-updater
-        let updater = updates::bind(&host.ui, &actions, &recording_slot);
+        let (updater, rendered_release_notes) = updates::bind(&host.ui, &actions, &recording_slot);
 
         // Initial render and present immediately so the desktop window appears crisp on startup.
         let mut me = Self {
@@ -193,6 +194,7 @@ impl DesktopSettingsHost {
             last_usage,
             model_probe,
             updater,
+            rendered_release_notes,
             last_update_ui: (UpdateStage::Idle, 0, None),
         };
         let (w, h) = (me.host.surface.width(), me.host.surface.height());
@@ -325,7 +327,11 @@ impl DesktopSettingsHost {
         let key = (snap.stage, snap.downloaded_bytes, snap.total_bytes);
         if key != self.last_update_ui {
             self.last_update_ui = key;
-            updates::apply_update_snapshot_to_ui(&self.host.ui, &snap);
+            updates::apply_update_snapshot_to_ui(
+                &self.host.ui,
+                &snap,
+                &self.rendered_release_notes,
+            );
         }
     }
 

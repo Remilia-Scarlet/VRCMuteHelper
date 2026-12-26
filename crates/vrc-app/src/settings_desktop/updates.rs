@@ -2,12 +2,21 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use tracing::warn;
-use vrc_render::{ComponentHandle, SettingsWindow};
+use vrc_render::{markdown::build_markdown_model, ComponentHandle, SettingsWindow};
 
 use crate::updater::{UpdateController, UpdateSnapshot, UpdateStage, CURRENT_VERSION};
 use super::{ActionQueue, SettingsAction};
 
-pub(super) fn apply_update_snapshot_to_ui(ui: &SettingsWindow, snap: &UpdateSnapshot) {
+/// Shared cache of the last Markdown string pushed to `update-release-note-blocks`,
+/// avoiding rebuilding the Slint `VecModel` / `StyledText` tree on every download
+/// progress byte tick while the release notes remain unchanged.
+pub(super) type ReleaseNotesCache = Rc<RefCell<Option<String>>>;
+
+pub(super) fn apply_update_snapshot_to_ui(
+    ui: &SettingsWindow,
+    snap: &UpdateSnapshot,
+    rendered_notes: &ReleaseNotesCache,
+) {
     ui.set_update_available(snap.has_new_version());
     ui.set_update_ready(snap.stage == UpdateStage::Ready);
     ui.set_update_failed(snap.stage == UpdateStage::Failed);
@@ -15,7 +24,11 @@ pub(super) fn apply_update_snapshot_to_ui(ui: &SettingsWindow, snap: &UpdateSnap
     ui.set_update_latest_version(snap.latest_version.as_deref().unwrap_or("").into());
     ui.set_update_progress(snap.progress_ratio());
     ui.set_update_status_text(snap.progress_text().into());
-    ui.set_update_release_notes(snap.release_notes.as_str().into());
+    let mut cached = rendered_notes.borrow_mut();
+    if cached.as_deref() != Some(snap.release_notes.as_str()) {
+        ui.set_update_release_note_blocks(build_markdown_model(&snap.release_notes));
+        *cached = Some(snap.release_notes.clone());
+    }
     ui.set_update_badge_text("有新版本".into());
 }
 
@@ -45,8 +58,9 @@ pub(super) fn bind(
     ui: &SettingsWindow,
     actions: &ActionQueue,
     recording_slot: &Rc<RefCell<Option<i32>>>,
-) -> Rc<UpdateController> {
+) -> (Rc<UpdateController>, ReleaseNotesCache) {
     let updater = Rc::new(UpdateController::start());
+    let rendered_notes: ReleaseNotesCache = Rc::new(RefCell::new(None));
     ui.set_update_current_version(CURRENT_VERSION.into());
 
     // Callback: Header "有新版本" badge clicked -> cancel any active hotkey recording first,
@@ -56,6 +70,7 @@ pub(super) fn bind(
         let upd = Rc::clone(&updater);
         let rec = Rc::clone(recording_slot);
         let acts = Rc::clone(actions);
+        let notes_cache = Rc::clone(&rendered_notes);
         ui.on_update_badge_clicked(move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
@@ -66,7 +81,7 @@ pub(super) fn bind(
                     .push(SettingsAction::DesktopHotkeyRecordingChanged(false));
             }
             let snap = upd.snapshot();
-            apply_update_snapshot_to_ui(&ui, &snap);
+            apply_update_snapshot_to_ui(&ui, &snap, &notes_cache);
             ui.set_show_update_dialog(true);
         });
     }
@@ -109,31 +124,45 @@ pub(super) fn bind(
         let upd = Rc::clone(&updater);
         ui.on_open_releases_page(move || {
             let raw_url = upd.snapshot().release_url;
-            let url = match validate_external_https_url(&raw_url) {
-                Ok(u) => u,
-                Err(reason) => {
-                    warn!(url = %raw_url, %reason, "Blocked opening non-HTTPS release URL");
-                    if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_status_banner(format!("已阻止打开不安全链接: {reason}").into());
-                        ui.set_status_banner_level(3);
-                    }
-                    return;
-                }
-            };
-            if let Err(err) = std::process::Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", &url])
-                .spawn()
-            {
-                warn!(%err, url = %url, "Failed to open GitHub Releases page");
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_status_banner(format!("无法打开浏览器: {err}").into());
-                    ui.set_status_banner_level(3);
-                }
-            }
+            open_validated_external_url(&ui_weak, &raw_url);
         });
     }
 
-    updater
+    // Callback: Open a clicked Markdown hyperlink in default browser after HTTPS validation
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_open_external_url(move |raw_url| {
+            open_validated_external_url(&ui_weak, raw_url.as_str());
+        });
+    }
+
+    (updater, rendered_notes)
+}
+
+/// Validate `raw_url` against [`validate_external_https_url`] and launch it via
+/// Windows `url.dll,FileProtocolHandler`, surfacing errors in the settings banner.
+fn open_validated_external_url(ui_weak: &vrc_render::Weak<SettingsWindow>, raw_url: &str) {
+    let url = match validate_external_https_url(raw_url) {
+        Ok(u) => u,
+        Err(reason) => {
+            warn!(url = %raw_url, %reason, "Blocked opening non-HTTPS external URL");
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_status_banner(format!("已阻止打开不安全链接: {reason}").into());
+                ui.set_status_banner_level(3);
+            }
+            return;
+        }
+    };
+    if let Err(err) = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .spawn()
+    {
+        warn!(%err, url = %url, "Failed to open external HTTPS URL");
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_status_banner(format!("无法打开浏览器: {err}").into());
+            ui.set_status_banner_level(3);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 import { Theme } from "../theme.slint";
 import { ActionButton, ScrollbarTrack, ModalOverlay } from "../components/settings_controls.slint";
+import { MarkdownView, MarkdownBlockItem } from "../components/markdown_view.slint";
 
 export component UpdateDialog inherits ModalOverlay {
     in property <bool> update-ready;
@@ -8,15 +9,16 @@ export component UpdateDialog inherits ModalOverlay {
     in property <string> update-latest-version;
     in property <float> update-progress;
     in property <string> update-status-text;
-    in property <string> update-release-notes;
+    in property <[MarkdownBlockItem]> update-release-note-blocks: [];
 
     callback retry-update-download;
     callback open-releases-page;
+    callback open-external-url(string);
     callback apply-update-now;
 
     Rectangle {
-        width: Math.min(parent.width - 56px, 540px);
-        height: Math.min(parent.height - 56px, 440px);
+        width: Math.min(parent.width - 56px, 560px);
+        height: Math.min(parent.height - 56px, 480px);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: 14px;
@@ -72,15 +74,12 @@ export component UpdateDialog inherits ModalOverlay {
                     upd-notes-col := VerticalLayout {
                         width: upd-notes-flick.width;
                         padding: 14px;
-                        spacing: 6px;
+                        spacing: 0px;
 
-                        Text {
-                            text: root.update-release-notes != ""
-                                ? root.update-release-notes
-                                : "新版本已发布，可点击下方「打开发布页」查看完整更新日志。";
-                            color: Theme.text-secondary;
-                            font-size: 13px;
-                            wrap: word-wrap;
+                        MarkdownView {
+                            blocks: root.update-release-note-blocks;
+                            empty-text: "新版本已发布，可点击下方「打开发布页」查看完整更新日志。";
+                            link-clicked(url) => { root.open-external-url(url); }
                         }
                     }
                 }

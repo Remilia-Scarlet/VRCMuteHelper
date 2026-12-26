@@ -1,0 +1,240 @@
+import { Theme } from "../theme.slint";
+
+/// Renderable block item produced by `vrc_render::markdown::build_markdown_model`.
+export struct MarkdownBlockItem {
+    /// Block kind matching `vrc_core::markdown::MarkdownBlockKind`:
+    /// 0=H1, 1=H2, 2=H3, 3=Paragraph, 4=Bullet, 5=Ordered, 6=Quote, 7=Divider, 8=CodeBlock
+    kind: int,
+    /// Zero-based list nesting depth (`0..=2`).
+    depth: int,
+    /// Ordered-list prefix (e.g. "1."), empty for other kinds.
+    marker: string,
+    /// Pre-parsed Slint rich text for inline styles (bold, italic, code, strike, links).
+    styled-text: styled-text,
+    /// Plain-text content used for headings, code blocks, and fallbacks.
+    plain-text: string,
+}
+
+/// Reusable, read-only Markdown viewer for dark-theme panels and dialogs.
+///
+/// Renders structured blocks (headings, nested lists, quotes, dividers, code
+/// blocks, paragraphs) with vector list bullets and Slint `StyledText` inline
+/// formatting. Intended to sit inside a scrollable container such as `Flickable`.
+export component MarkdownView inherits VerticalLayout {
+    in property <[MarkdownBlockItem]> blocks: [];
+    in property <string> empty-text: "";
+
+    callback link-clicked(string);
+
+    spacing: 5px;
+
+    if root.blocks.length == 0 && root.empty-text != "" : Text {
+        text: root.empty-text;
+        color: Theme.text-secondary;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+
+    for block in root.blocks : VerticalLayout {
+        // Heading 1
+        if block.kind == 0 : VerticalLayout {
+            padding-top: 2px;
+            padding-bottom: 4px;
+            spacing: 6px;
+
+            Text {
+                text: block.plain-text;
+                color: Theme.text-primary;
+                font-size: 17px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                height: 1px;
+                background: #26344b;
+            }
+        }
+
+        // Heading 2
+        if block.kind == 1 : VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 2px;
+            spacing: 4px;
+
+            Text {
+                text: block.plain-text;
+                color: Theme.text-primary;
+                font-size: 14.5px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                height: 1px;
+                background: #1d293c;
+            }
+        }
+
+        // Heading 3
+        if block.kind == 2 : VerticalLayout {
+            padding-top: 4px;
+
+            Text {
+                text: block.plain-text;
+                color: #dbeafe;
+                font-size: 13.5px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+        }
+
+        // Paragraph
+        if block.kind == 3 : StyledText {
+            text: block.styled-text;
+            default-color: Theme.text-secondary;
+            default-font-size: 13px;
+            link-color: #7dd3fc;
+            link-clicked(url) => { root.link-clicked(url); }
+        }
+
+        // Unordered bullet list item (vector markers avoid missing font glyphs)
+        if block.kind == 4 : HorizontalLayout {
+            padding-left: block.depth * 18px;
+            spacing: 8px;
+
+            Rectangle {
+                width: 8px;
+                height: 18px;
+                background: transparent;
+
+                if block.depth == 0 : Rectangle {
+                    x: 1.5px;
+                    y: 7px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: #93c5fd;
+                }
+
+                if block.depth == 1 : Rectangle {
+                    x: 1.5px;
+                    y: 7px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: transparent;
+                    border-width: 1.2px;
+                    border-color: #7dd3fc;
+                }
+
+                if block.depth >= 2 : Rectangle {
+                    x: 1px;
+                    y: 8.5px;
+                    width: 6px;
+                    height: 1.5px;
+                    border-radius: 0.75px;
+                    background: Theme.text-muted;
+                }
+            }
+
+            StyledText {
+                horizontal-stretch: 1;
+                text: block.styled-text;
+                default-color: block.depth == 0 ? #d8e2f0 : Theme.text-secondary;
+                default-font-size: 13px;
+                link-color: #7dd3fc;
+                link-clicked(url) => { root.link-clicked(url); }
+            }
+        }
+
+        // Ordered list item
+        if block.kind == 5 : HorizontalLayout {
+            padding-left: block.depth * 18px;
+            spacing: 6px;
+
+            Text {
+                text: block.marker;
+                color: #93c5fd;
+                font-size: 12.5px;
+                font-weight: 600;
+                vertical-alignment: top;
+            }
+
+            StyledText {
+                horizontal-stretch: 1;
+                text: block.styled-text;
+                default-color: Theme.text-secondary;
+                default-font-size: 13px;
+                link-color: #7dd3fc;
+                link-clicked(url) => { root.link-clicked(url); }
+            }
+        }
+
+        // Block quote card
+        if block.kind == 6 : Rectangle {
+            border-radius: 6px;
+            background: #131f33;
+            clip: true;
+
+            HorizontalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    width: 3px;
+                    background: Theme.accent-primary;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 7px;
+                    padding-bottom: 7px;
+
+                    StyledText {
+                        text: block.styled-text;
+                        default-color: #cbd5e1;
+                        default-font-size: 12.5px;
+                        link-color: #7dd3fc;
+                        link-clicked(url) => { root.link-clicked(url); }
+                    }
+                }
+            }
+        }
+
+        // Horizontal divider
+        if block.kind == 7 : VerticalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+
+            Rectangle {
+                height: 1px;
+                background: #26344b;
+            }
+        }
+
+        // Fenced code block
+        if block.kind == 8 : Rectangle {
+            border-radius: 6px;
+            background: #090e18;
+            border-width: 1px;
+            border-color: #1e293b;
+
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+
+                Text {
+                    text: block.plain-text;
+                    color: #cbd5e1;
+                    font-family: "Consolas";
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

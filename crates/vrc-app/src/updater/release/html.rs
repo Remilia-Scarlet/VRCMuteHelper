@@ -1,5 +1,9 @@
+use vrc_core::markdown::html_to_markdown;
+
 use super::GitHubAsset;
 
+/// Extract the Git tag segment from a redirected GitHub Release URL
+/// (`.../releases/tag/<tag>`).
 pub(super) fn extract_tag_from_release_url(url: &str) -> Option<String> {
     let (_, after) = url.split_once("/releases/tag/")?;
     let tag = after.split(['?', '#', '/']).next()?.trim();
@@ -10,6 +14,10 @@ pub(super) fn extract_tag_from_release_url(url: &str) -> Option<String> {
     }
 }
 
+/// Extract the rendered release-notes fragment from a GitHub Release HTML page
+/// and normalize it to Markdown via [`vrc_core::markdown::html_to_markdown`] so
+/// the web-scrape path and the GitHub REST API fallback share one identical
+/// Markdown representation.
 pub(super) fn extract_release_notes_from_html(html: &str) -> Option<String> {
     let marker = "data-test-selector=\"body-content\"";
     let marker_pos = html.find(marker)?;
@@ -17,7 +25,7 @@ pub(super) fn extract_release_notes_from_html(html: &str) -> Option<String> {
     let content_start = after_marker.find('>')? + 1;
     let body_slice = &after_marker[content_start..];
 
-    // Find matching closing </div> accounting for nested <div> tags
+    // Find matching closing </div> accounting for nested <div> tags.
     let mut depth: usize = 1;
     let mut idx: usize = 0;
     let bytes = body_slice.as_bytes();
@@ -29,7 +37,7 @@ pub(super) fn extract_release_notes_from_html(html: &str) -> Option<String> {
                 && rest
                     .as_bytes()
                     .get(4)
-                    .map_or(false, |&b| b == b'>' || b.is_ascii_whitespace())
+                    .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
             {
                 depth += 1;
                 idx += 4;
@@ -48,93 +56,15 @@ pub(super) fn extract_release_notes_from_html(html: &str) -> Option<String> {
     }
 
     let inner = &body_slice[..end_pos];
-    let plain = html_fragment_to_plain_text(inner);
-    if plain.is_empty() {
+    let markdown = html_to_markdown(inner);
+    if markdown.is_empty() {
         None
     } else {
-        Some(plain)
+        Some(markdown)
     }
 }
 
-fn html_fragment_to_plain_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
-
-    for ch in html.chars() {
-        if ch == '<' {
-            in_tag = true;
-            tag_buf.clear();
-            continue;
-        }
-        if in_tag {
-            if ch == '>' {
-                in_tag = false;
-                let tag = tag_buf
-                    .trim()
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                match tag.as_str() {
-                    "br" | "br/" | "/p" | "/h1" | "/h2" | "/h3" | "/h4" | "/li" | "/ul" | "/ol" => {
-                        if !out.ends_with('\n') {
-                            out.push('\n');
-                        }
-                    }
-                    "h1" | "h2" | "h3" | "h4" => {
-                        if !out.is_empty() && !out.ends_with("\n\n") {
-                            if !out.ends_with('\n') {
-                                out.push('\n');
-                            }
-                            out.push('\n');
-                        }
-                    }
-                    "li" => {
-                        if !out.is_empty() && !out.ends_with('\n') {
-                            out.push('\n');
-                        }
-                        out.push_str("• ");
-                    }
-                    _ => {}
-                }
-            } else {
-                tag_buf.push(ch);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-
-    let decoded = out
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
-
-    // Normalize line whitespace and collapse excessive blank lines
-    let mut lines: Vec<String> = Vec::new();
-    let mut prev_blank = true;
-    for raw_line in decoded.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if !prev_blank {
-                lines.push(String::new());
-                prev_blank = true;
-            }
-        } else {
-            lines.push(trimmed.to_string());
-            prev_blank = false;
-        }
-    }
-    while lines.last().map_or(false, |l| l.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
-}
-
+/// Parse download links from GitHub's `releases/expanded_assets/<tag>` HTML fragment.
 pub(super) fn parse_expanded_assets_html(html: &str) -> Vec<GitHubAsset> {
     let mut assets = Vec::new();
     let needle = "/releases/download/";
@@ -216,13 +146,26 @@ mod tests {
             assets[1].browser_download_url,
             "https://github.com/Remilia-Scarlet/VRCMuteHelper/releases/download/1.0.1/VRCMuteHelper-v1.0.1.exe?download=1&ref=web#asset"
         );
+    }
 
-        let sample_page = r#"
-          <div data-test-selector="body-content" class="markdown-body"><h2>更新内容</h2>
-          <ul><li><strong>自动更新</strong>：支持代理 &amp; 一键覆盖</li></ul></div>
-        "#;
+    #[test]
+    fn extract_release_notes_from_html_preserves_markdown_structure() {
+        let sample_page = r##"
+          <div data-test-selector="body-content" class="markdown-body">
+            <div class="markdown-heading"><h2>更新内容</h2><a class="anchor" href="#x"><svg></svg></a></div>
+            <ul>
+              <li><strong>自动更新</strong>：支持代理 &amp; 一键覆盖
+                <ul><li>新增 <code>/audio/transcriptions</code> 协议</li></ul>
+              </li>
+            </ul>
+          </div>
+        "##;
         let notes = extract_release_notes_from_html(sample_page).expect("should extract notes");
-        assert!(notes.contains("更新内容"));
-        assert!(notes.contains("• 自动更新：支持代理 & 一键覆盖"));
+        assert!(notes.contains("## 更新内容"), "{notes}");
+        assert!(notes.contains("- **自动更新**：支持代理 & 一键覆盖"), "{notes}");
+        assert!(
+            notes.contains("  - 新增 `/audio/transcriptions` 协议"),
+            "{notes}"
+        );
     }
 }

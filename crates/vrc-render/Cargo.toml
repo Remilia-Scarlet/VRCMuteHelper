@@ -15,6 +15,7 @@ unsafe_op_in_unsafe_fn = "deny"
 [dependencies]
 slint.workspace = true
 thiserror.workspace = true
+vrc-core.workspace = true
 vrc-platform = { workspace = true, features = ["clipboard"] }
 
 [build-dependencies]
