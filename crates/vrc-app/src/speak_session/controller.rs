@@ -8,11 +8,11 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 use vrc_core::{AppConfig, SharedUsageStore, UsageSnapshot};
 use vrc_render::{Model, ModelRc, SpeakHudHost, VecModel};
-use vrc_speech::{build_stt_provider, build_text_translator, SpeechToTextProvider};
+use vrc_speech::{SpeechToTextProvider, build_stt_provider};
 
 use super::{
-    osc_sender::run_osc_sender, SpeakCommand, SpeakSessionManager, SpeakUiUpdate, WaveformRing,
-    WAVEFORM_BAR_COUNT,
+    SpeakCommand, SpeakSessionManager, SpeakUiUpdate, WAVEFORM_BAR_COUNT, WaveformRing,
+    osc_sender::run_osc_sender,
 };
 
 /// Main-thread handle bridging Slint `SpeakHudHost` with the background `tokio` Speak pipeline.
@@ -50,25 +50,24 @@ impl SpeakController {
         let resolved_mt = cfg.models.active_speak_translate();
         let provider: Arc<dyn SpeechToTextProvider> =
             build_stt_provider(resolved_asr.as_ref(), &speak_cfg);
-        let translator = build_text_translator(resolved_mt.as_ref(), "en").map(|a| (*a).clone());
-        let asr_billing_model = resolved_asr
+        let billing_model = resolved_asr
             .as_ref()
             .map(|m| m.billing_key())
             .unwrap_or_else(|| speak_cfg.model.clone());
-
+        let recognition = super::Recognition::new(provider, billing_model);
         let osc = runtime.spawn(run_osc_sender(osc_cfg, osc_rx, ui_tx.clone()));
         let mut manager = SpeakSessionManager::new(
             audio_cfg,
             speak_cfg,
             max_chars,
             auto_send,
-            provider,
+            recognition,
             Some(usage_store),
             cmd_rx,
             ui_tx,
             osc_tx,
         );
-        manager.set_initial_resolved_models(asr_billing_model, resolved_mt.as_ref(), translator);
+        manager.translations.replace_model(resolved_mt.as_ref());
         let session = runtime.spawn(manager.run());
 
         let wave_model = Rc::new(VecModel::from(vec![0.0f32; WAVEFORM_BAR_COUNT]));
@@ -384,6 +383,29 @@ mod tests {
     }
 
     #[test]
+    fn manual_retry_waits_until_auto_is_off_and_editor_is_empty() {
+        let (hud, mut input, mut ctrl, ui_tx, mut cmd_rx) = test_harness();
+        hud.ui.set_draft_text("待翻译".into());
+        hud.ui.invoke_toggle_auto_send();
+        assert_eq!(input.mode_change(&hud), Some(true));
+        assert!(
+            matches!(cmd_rx.try_recv(),Ok(SpeakCommand::EnableAutoSend(text)) if text=="待翻译")
+        );
+        ui_tx
+            .send(SpeakUiUpdate::RetryManualDraft {
+                job_id: 1,
+                text: "待翻译".into(),
+            })
+            .unwrap();
+        input.poll(&mut ctrl, &hud, true);
+        assert!(hud.ui.get_draft_text().is_empty());
+        hud.ui.invoke_toggle_auto_send();
+        assert_eq!(input.mode_change(&hud), Some(false));
+        input.poll(&mut ctrl, &hud, true);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "待翻译");
+    }
+
+    #[test]
     fn clear_cancels_queued_retry_draft_before_backend_ack() {
         let (hud, mut input, mut ctrl, ui_tx, mut cmd_rx) = test_harness();
         hud.ui.set_draft_text("第二句".into());
@@ -415,8 +437,7 @@ mod tests {
     #[test]
     fn restored_retry_draft_does_not_immediately_retranslate_or_clobber_error_hint() {
         let (hud, mut input, mut ctrl, ui_tx, mut cmd_rx) = test_harness();
-        hud.ui
-            .set_translation_hint("翻译失败，已保留草稿".into());
+        hud.ui.set_translation_hint("翻译失败，已保留草稿".into());
         ui_tx
             .send(SpeakUiUpdate::RetryManualDraft {
                 job_id: 1,

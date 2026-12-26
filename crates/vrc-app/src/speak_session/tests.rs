@@ -93,13 +93,14 @@ async fn stale_generation_transcript_is_silently_dropped() {
         SpeakProviderConfig::default(),
         144,
         false,
-        Arc::new(DummyProvider),
+        Recognition::new(Arc::new(DummyProvider), "test-model".into()),
         None,
         cmd_rx,
         ui_tx,
         osc_tx,
     );
 
+    mgr.recognition.simulate_finishing(1);
     // Generation 0 receives a valid transcript
     mgr.handle_stt_event(
         0,
@@ -110,12 +111,12 @@ async fn stale_generation_transcript_is_silently_dropped() {
             is_final: false,
         }),
     );
-    assert_eq!(mgr.transcript.full_text(), "旧句子");
+    assert_eq!(mgr.preview.transcript.full_text(), "旧句子");
 
     // User clicks Clear -> generation increments to 1 and transcript clears
     mgr.handle_clear();
     assert_eq!(mgr.generation, 1);
-    assert_eq!(mgr.transcript.full_text(), "");
+    assert_eq!(mgr.preview.transcript.full_text(), "");
 
     // Late in-flight packet from generation 0 arrives -> MUST be ignored!
     mgr.handle_stt_event(
@@ -127,7 +128,7 @@ async fn stale_generation_transcript_is_silently_dropped() {
             is_final: true,
         }),
     );
-    assert_eq!(mgr.transcript.full_text(), "");
+    assert_eq!(mgr.preview.transcript.full_text(), "");
 
     // Drain UI updates and ensure no stale transcript was emitted after Clear
     let mut last_transcript = None;
@@ -163,13 +164,14 @@ async fn reopening_speak_clears_residual_transcript() {
         SpeakProviderConfig::default(),
         144,
         false,
-        Arc::new(DummyProvider),
+        Recognition::new(Arc::new(DummyProvider), "test-model".into()),
         None,
         cmd_rx,
         ui_tx,
         osc_tx,
     );
 
+    mgr.recognition.simulate_finishing(1);
     // Residual transcript from previous open session
     mgr.handle_stt_event(
         0,
@@ -180,13 +182,13 @@ async fn reopening_speak_clears_residual_transcript() {
             is_final: true,
         }),
     );
-    assert_eq!(mgr.transcript.full_text(), "上次未发送的残留文字");
+    assert_eq!(mgr.preview.transcript.full_text(), "上次未发送的残留文字");
 
     // Close and reopen Speak HUD
     mgr.handle_stop_listening();
     mgr.handle_start_listening();
 
-    assert_eq!(mgr.transcript.full_text(), "");
+    assert_eq!(mgr.preview.transcript.full_text(), "");
     let mut last_transcript = None;
     while let Ok(u) = ui_rx.try_recv() {
         if let SpeakUiUpdate::Transcript { text, .. } = u {
@@ -220,16 +222,16 @@ async fn exceeding_max_chars_truncates_and_stops_recognition() {
         SpeakProviderConfig::default(),
         6,
         false,
-        Arc::new(DummyProvider),
+        Recognition::new(Arc::new(DummyProvider), "test-model".into()),
         None,
         cmd_rx,
         ui_tx,
         osc_tx,
     );
-    mgr.listening = true;
+    mgr.capture.simulate(None);
     let (audio_tx, _audio_rx) = mpsc::channel(4);
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    mgr.active_stt = Some(ActiveSttSession {
+    mgr.recognition.attach(ActiveSttSession {
         generation: 0,
         session_id: 1,
         audio_tx: ProviderAudioTx::new(audio_tx, "Speak", 1),
@@ -248,9 +250,9 @@ async fn exceeding_max_chars_truncates_and_stops_recognition() {
         }),
     );
 
-    assert_eq!(mgr.transcript.full_text(), "一二三四五六");
+    assert_eq!(mgr.preview.transcript.full_text(), "一二三四五六");
     assert!(mgr.limit_reached);
-    assert!(mgr.active_stt.is_none());
+    assert!(mgr.recognition.active().is_none());
     assert!(
         *cancel_rx.borrow(),
         "active STT session must be hard-cancelled"
@@ -258,12 +260,12 @@ async fn exceeding_max_chars_truncates_and_stops_recognition() {
 
     // Subsequent SpeechStart while limit_reached must NOT spawn a new STT session
     mgr.handle_audio_event(AudioEvent::SpeechStart);
-    assert!(mgr.active_stt.is_none());
+    assert!(mgr.recognition.active().is_none());
 
     // Clear lifts the limit so recognition can resume
     mgr.handle_clear();
     assert!(!mgr.limit_reached);
-    assert_eq!(mgr.transcript.full_text(), "");
+    assert_eq!(mgr.preview.transcript.full_text(), "");
 }
 
 #[test]
@@ -335,13 +337,14 @@ async fn auto_send_and_manual_send_share_two_sentence_merge_rule() {
         SpeakProviderConfig::default(),
         144,
         true,
-        Arc::new(DummyProvider),
+        Recognition::new(Arc::new(DummyProvider), "test-model".into()),
         None,
         cmd_rx,
         ui_tx,
         osc_tx,
     );
 
+    mgr.recognition.simulate_finishing(1);
     // Partial does not auto-send yet
     mgr.handle_stt_event(
         0,
@@ -352,7 +355,7 @@ async fn auto_send_and_manual_send_share_two_sentence_merge_rule() {
             is_final: false,
         }),
     );
-    assert_eq!(mgr.transcript.full_text(), "今天天气");
+    assert_eq!(mgr.preview.transcript.full_text(), "今天天气");
     assert!(osc_rx.try_recv().is_err());
 
     // Final sentence 1 -> auto-sends and clears preview
@@ -365,10 +368,11 @@ async fn auto_send_and_manual_send_share_two_sentence_merge_rule() {
             is_final: true,
         }),
     );
-    assert_eq!(mgr.transcript.full_text(), "");
+    assert_eq!(mgr.preview.transcript.full_text(), "");
     let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
     assert_eq!(drain_sent(&mut osc_rx, &mut history), ["今天天气真不错。"]);
 
+    mgr.recognition.simulate_finishing(2);
     // Final sentence 2 within 10s -> auto-sends merged 2 lines
     mgr.handle_stt_event(
         0,
@@ -379,15 +383,15 @@ async fn auto_send_and_manual_send_share_two_sentence_merge_rule() {
             is_final: true,
         }),
     );
-    assert_eq!(mgr.transcript.full_text(), "");
+    assert_eq!(mgr.preview.transcript.full_text(), "");
     assert_eq!(
         drain_sent(&mut osc_rx, &mut history),
         ["今天天气真不错。\n嗯。"]
     );
 
     // Manual send right after -> shares the exact same rule (merges with "嗯。")
-    mgr.listening = true;
-    mgr.transcript.set_final_exact("去拍照吧。".into());
+    mgr.capture.simulate(None);
+    mgr.preview.transcript.set_final_exact("去拍照吧。".into());
     mgr.handle_send_text("去拍照吧。".into());
     let sent_texts = drain_sent(&mut osc_rx, &mut history);
     assert_eq!(sent_texts, vec!["嗯。\n去拍照吧。".to_string()]);
@@ -417,18 +421,18 @@ async fn speech_end_immediately_sends_finish_without_hard_cancel() {
         SpeakProviderConfig::default(),
         144,
         true,
-        Arc::new(DummyProvider),
+        Recognition::new(Arc::new(DummyProvider), "test-model".into()),
         None,
         cmd_rx,
         ui_tx,
         osc_tx,
     );
-    mgr.listening = true;
-    mgr.speech_open = true;
+    mgr.capture.simulate(None);
+    mgr.recognition.begin_speech();
 
     let (audio_tx, mut audio_rx) = mpsc::channel(8);
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    mgr.active_stt = Some(ActiveSttSession {
+    mgr.recognition.attach(ActiveSttSession {
         generation: 0,
         session_id: 1,
         audio_tx: ProviderAudioTx::new(audio_tx, "Speak", 1),
@@ -440,7 +444,7 @@ async fn speech_end_immediately_sends_finish_without_hard_cancel() {
     mgr.handle_audio_event(AudioEvent::SpeechEnd);
 
     // Active STT moved to finishing; tail bytes flushed followed immediately by Finish
-    assert!(mgr.active_stt.is_none());
+    assert!(mgr.recognition.active().is_none());
     assert!(
         !*cancel_rx.borrow(),
         "SpeechEnd must NOT hard-cancel the finishing session"
@@ -465,7 +469,7 @@ async fn speech_end_immediately_sends_finish_without_hard_cancel() {
     let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
     let sent = drain_sent(&mut osc_rx, &mut history);
     assert_eq!(sent, vec!["最后一句立刻发出去。".to_string()]);
-    assert_eq!(mgr.transcript.full_text(), "");
+    assert_eq!(mgr.preview.transcript.full_text(), "");
 }
 
 #[tokio::test]
@@ -492,19 +496,19 @@ async fn overlapping_finishing_and_new_session_stay_isolated() {
         SpeakProviderConfig::default(),
         144,
         true,
-        Arc::new(DummyProvider),
+        Recognition::new(Arc::new(DummyProvider), "test-model".into()),
         None,
         cmd_rx,
         ui_tx,
         osc_tx,
     );
-    mgr.listening = true;
+    mgr.capture.simulate(None);
 
-    mgr.speech_open = true;
+    mgr.recognition.begin_speech();
     // Session 1 has partial text, then SpeechEnd sends Finish
     let (a1_tx, _a1_rx) = mpsc::channel(4);
     let (c1_tx, _c1_rx) = watch::channel(false);
-    mgr.active_stt = Some(ActiveSttSession {
+    mgr.recognition.attach(ActiveSttSession {
         generation: 0,
         session_id: 1,
         audio_tx: ProviderAudioTx::new(a1_tx, "Speak", 1),
@@ -526,8 +530,8 @@ async fn overlapping_finishing_and_new_session_stay_isolated() {
     // User immediately starts speaking sentence 2 -> session 2 becomes active and emits partial first
     let (a2_tx, _a2_rx) = mpsc::channel(4);
     let (c2_tx, _c2_rx) = watch::channel(false);
-    mgr.speech_open = true;
-    mgr.active_stt = Some(ActiveSttSession {
+    mgr.recognition.begin_speech();
+    mgr.recognition.attach(ActiveSttSession {
         generation: 0,
         session_id: 2,
         audio_tx: ProviderAudioTx::new(a2_tx, "Speak", 2),
@@ -561,8 +565,8 @@ async fn overlapping_finishing_and_new_session_stay_isolated() {
     let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
     let sent = drain_sent(&mut osc_rx, &mut history);
     assert_eq!(sent, vec!["第一句。".to_string()]);
-    assert_eq!(mgr.transcript.full_text(), "第二句开头");
-    assert_eq!(mgr.active_stt.as_ref().map(|s| s.session_id), Some(2));
+    assert_eq!(mgr.preview.transcript.full_text(), "第二句开头");
+    assert_eq!(mgr.recognition.active().map(|s| s.session_id), Some(2));
 }
 
 #[tokio::test]
@@ -589,13 +593,14 @@ async fn finished_without_final_flushes_residual_partial_on_auto_send() {
         SpeakProviderConfig::default(),
         144,
         true,
-        Arc::new(DummyProvider),
+        Recognition::new(Arc::new(DummyProvider), "test-model".into()),
         None,
         cmd_rx,
         ui_tx,
         osc_tx,
     );
 
+    mgr.recognition.simulate_finishing(1);
     mgr.handle_stt_event(
         0,
         1,
@@ -610,7 +615,7 @@ async fn finished_without_final_flushes_residual_partial_on_auto_send() {
     let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
     let sent = drain_sent(&mut osc_rx, &mut history);
     assert_eq!(sent, vec!["收到".to_string()]);
-    assert_eq!(mgr.transcript.full_text(), "");
+    assert_eq!(mgr.preview.transcript.full_text(), "");
 }
 
 #[test]
@@ -703,12 +708,12 @@ fn manual_preview_groups_by_language_and_applies_drop_prev_then_drop_chinese_pri
         ko: false,
     };
     let u1 = PreviewUtterance {
-        id: 1,
+        id: UtteranceId(1),
         orig: "你好。".into(),
         translations: vec![("en", "Hi!".into())],
     };
     let u2 = PreviewUtterance {
-        id: 2,
+        id: UtteranceId(2),
         orig: "我们去拍照吧。".into(),
         translations: vec![("en", "Let's take photos.".into())],
     };
@@ -740,7 +745,7 @@ fn translation_only_mode_budgets_chars_by_translation_and_strips_chinese_on_send
         ko: false,
     };
     let u1 = PreviewUtterance {
-        id: 1,
+        id: UtteranceId(1),
         orig: "今天晚上我们一起去拍照吧。".into(),
         translations: vec![("en", "Let's take photos.".into())],
     };
@@ -769,9 +774,12 @@ fn translation_only_mode_budgets_chars_by_translation_and_strips_chinese_on_send
         speak_cfg,
         144,
         true,
-        Arc::new(DashScopeParaformerProvider::new(
-            SpeakProviderConfig::default(),
-        )),
+        Recognition::new(
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            "test-model".into(),
+        ),
         None,
         cmd_rx,
         ui_tx,
@@ -794,9 +802,12 @@ async fn desktop_manual_mode_emits_speech_chunks_and_flushes_residual_on_finish(
         SpeakProviderConfig::default(),
         144,
         false,
-        Arc::new(DashScopeParaformerProvider::new(
-            SpeakProviderConfig::default(),
-        )),
+        Recognition::new(
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            "test-model".into(),
+        ),
         None,
         cmd_rx,
         ui_tx,
@@ -804,6 +815,7 @@ async fn desktop_manual_mode_emits_speech_chunks_and_flushes_residual_on_finish(
     );
     mgr.handle_set_manual_edit_mode(true, DesktopEditTranslateMode::AutoDebounce);
 
+    mgr.recognition.simulate_finishing(7);
     mgr.handle_stt_event(
         0,
         7,
@@ -849,9 +861,12 @@ async fn desktop_manual_mode_on_send_only_skips_debounce_and_emits_hint() {
         speak_cfg,
         144,
         false,
-        Arc::new(DashScopeParaformerProvider::new(
-            SpeakProviderConfig::default(),
-        )),
+        Recognition::new(
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            "test-model".into(),
+        ),
         None,
         cmd_rx,
         ui_tx,
@@ -861,7 +876,7 @@ async fn desktop_manual_mode_on_send_only_skips_debounce_and_emits_hint() {
     mgr.handle_sync_manual_draft("你好世界".to_string(), false, true);
 
     assert!(
-        mgr.manual_translate_deadline.is_none(),
+        mgr.manual.deadline().is_none(),
         "OnSendOnly mode must not schedule debounced preview translation"
     );
     let mut hints = Vec::new();
@@ -890,9 +905,12 @@ async fn desktop_manual_mode_auto_debounce_and_cached_send_reuse_translations() 
         speak_cfg,
         144,
         false,
-        Arc::new(DashScopeParaformerProvider::new(
-            SpeakProviderConfig::default(),
-        )),
+        Recognition::new(
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            "test-model".into(),
+        ),
         None,
         cmd_rx,
         ui_tx,
@@ -902,22 +920,27 @@ async fn desktop_manual_mode_auto_debounce_and_cached_send_reuse_translations() 
 
     // User edits text -> schedules debounce deadline
     mgr.handle_sync_manual_draft("今晚一起玩吗".to_string(), false, true);
-    assert!(mgr.manual_translate_deadline.is_some());
+    assert!(mgr.manual.deadline().is_some());
 
     // Simulate translation outcome completing for latest job
-    mgr.manual_latest_translate_job_id = Some(42);
+    mgr.manual.started(JobId(42));
+    mgr.translations.simulate_preview(
+        JobId(42),
+        TranslationPurpose::ManualPreview,
+        watch::channel(false).0,
+    );
     mgr.handle_translate_outcome(SpeakTranslateOutcome {
         generation: mgr.generation,
-        job_id: 42,
+        job_id: JobId(42),
         group: vec![ChatboxUtterance::new(
             "今晚一起玩吗",
             &[("en", "Want to play together tonight?".to_string())],
         )],
         usage: Vec::new(),
-        confirmed: false,
+        purpose: TranslationPurpose::ManualPreview,
         last_error: None,
     });
-    assert!(!mgr.manual_translation_dirty);
+    assert!(!mgr.manual.dirty());
 
     // Drain preview event and verify translation text arrived
     let mut saw_preview = false;
@@ -966,9 +989,12 @@ async fn draft_typing_aggregates_with_speech_and_expires_after_idle() {
         SpeakProviderConfig::default(),
         144,
         false,
-        Arc::new(DashScopeParaformerProvider::new(
-            SpeakProviderConfig::default(),
-        )),
+        Recognition::new(
+            Arc::new(DashScopeParaformerProvider::new(
+                SpeakProviderConfig::default(),
+            )),
+            "test-model".into(),
+        ),
         None,
         cmd_rx,
         ui_tx,
@@ -980,7 +1006,7 @@ async fn draft_typing_aggregates_with_speech_and_expires_after_idle() {
     assert!(drain_typing(&mut osc_rx).is_empty());
 
     // While listening, redundant false is a no-op; draft typing and speech combine via logical OR.
-    mgr.listening = true;
+    mgr.capture.simulate(None);
     mgr.handle_set_draft_typing(false);
     assert!(drain_typing(&mut osc_rx).is_empty());
     mgr.handle_set_draft_typing(true);

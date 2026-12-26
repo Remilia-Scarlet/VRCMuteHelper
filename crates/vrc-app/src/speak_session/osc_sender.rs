@@ -8,7 +8,7 @@ use tracing::{info, warn};
 use vrc_core::{OscClient, OscConfig};
 
 use super::{
-    chatbox::ChatboxUtterance, ChatboxHistoryMerger, SpeakUiUpdate, CHATBOX_PREV_RETENTION,
+    CHATBOX_PREV_RETENTION, ChatboxHistoryMerger, SpeakUiUpdate, chatbox::ChatboxUtterance,
 };
 
 pub(super) enum OscTaskMsg {
@@ -55,7 +55,7 @@ impl QueuedText {
 
 enum Pending {
     Translating {
-        id: u64,
+        id: super::JobId,
         only: bool,
         cancel: watch::Sender<bool>,
     },
@@ -82,7 +82,7 @@ impl Outbox {
         let _ = self.tx.send(OscTaskMsg::Typing(typing));
     }
 
-    pub(super) fn reserve(&mut self, id: u64, only: bool, cancel: watch::Sender<bool>) {
+    pub(super) fn reserve(&mut self, id: super::JobId, only: bool, cancel: watch::Sender<bool>) {
         self.pending
             .push_back(Pending::Translating { id, only, cancel });
     }
@@ -93,14 +93,14 @@ impl Outbox {
             .any(|item| matches!(item, Pending::Translating { .. }))
     }
 
-    pub(super) fn translation_only(&self, job: u64) -> Option<bool> {
+    pub(super) fn translation_only(&self, job: super::JobId) -> Option<bool> {
         self.pending.iter().find_map(|item| match item {
             Pending::Translating { id, only, .. } if *id == job => Some(*only),
             _ => None,
         })
     }
 
-    pub(super) fn finish(&mut self, job: Option<u64>, text: Option<ChatboxUtterance>) {
+    pub(super) fn finish(&mut self, job: Option<super::JobId>, text: Option<ChatboxUtterance>) {
         if let Some(job) = job {
             let Some(index) = self
                 .pending
@@ -182,10 +182,7 @@ pub(super) async fn run_osc_sender(
 
     loop {
         // Drop any cancelled head items immediately so we don't arm a cooldown timer for nothing.
-        while pending_sends
-            .front()
-            .is_some_and(|t| *t.cancelled.borrow())
-        {
+        while pending_sends.front().is_some_and(|t| *t.cancelled.borrow()) {
             pending_sends.pop_front();
         }
 

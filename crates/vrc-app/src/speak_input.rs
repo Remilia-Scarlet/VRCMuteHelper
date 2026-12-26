@@ -4,10 +4,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use tokio::sync::mpsc::UnboundedSender;
-use vrc_render::{SharedString, SpeakHudHost};
+use vrc_render::{ComponentHandle, SharedString, SpeakHudHost};
 
 use crate::config_save::ConfigSave;
-use crate::desktop_overlay::{is_nav_or_edit_vk, map_vk_to_slint_key, OverlayTextEvent};
+use crate::desktop_overlay::{OverlayTextEvent, is_nav_or_edit_vk, map_vk_to_slint_key};
 use crate::speak_editor::{DraftSyncHint, SpeakDraftEditor};
 use crate::speak_session::{SpeakCommand, SpeakController};
 
@@ -41,6 +41,13 @@ impl SpeakInput {
     pub fn new(hud: &SpeakHudHost, tx: UnboundedSender<SpeakCommand>, save: &ConfigSave) -> Self {
         let suppress = Rc::new(Cell::new(false));
         let requests = Rc::new(Requests::default());
+        // Defer the command until mode_change can read the same editor snapshot as Send.
+        let weak = hud.ui.as_weak();
+        hud.ui.on_toggle_auto_send(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_auto_send(!ui.get_auto_send());
+            }
+        });
         let r = Rc::clone(&requests);
         hud.ui.on_send_clicked(move || r.send.set(true));
         let r = Rc::clone(&requests);
@@ -157,13 +164,23 @@ impl SpeakInput {
         self.auto_send && !hud.ui.get_preview_text().is_empty()
     }
 
-    /// Only an explicit toggle reseeds the editor. Switching to manual because
-    /// of the first keystroke must preserve that key (and any IME composition).
+    /// Confirm the committed editor snapshot when enabling auto-send. Only an explicit
+    /// toggle back reseeds the editor; typing must preserve the first key and IME composition.
     pub fn mode_change(&mut self, hud: &SpeakHudHost) -> Option<bool> {
         let auto = hud.ui.get_auto_send();
         if auto == self.auto_send {
             return None;
         }
+        let command = if auto {
+            SpeakCommand::EnableAutoSend(self.editor.clean_draft_text(hud))
+        } else {
+            SpeakCommand::DisableAutoSend
+        };
+        if self.tx.send(command).is_err() {
+            hud.ui.set_auto_send(self.auto_send);
+            return None;
+        }
+        self.save.edit(|cfg| cfg.osc.auto_send = auto);
         self.auto_send = auto;
         if auto {
             self.blur(hud);
@@ -229,7 +246,7 @@ impl SpeakInput {
             self.auto_send = false;
             hud.ui.set_auto_send(false);
             self.save.edit(|cfg| cfg.osc.auto_send = false);
-            let _ = self.tx.send(SpeakCommand::SetAutoSend(false));
+            let _ = self.tx.send(SpeakCommand::DisableAutoSend);
         }
     }
 
@@ -380,9 +397,9 @@ impl SpeakInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
-    use vrc_render::VrcSlintPlatform;
     use OverlayTextEvent::*;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use vrc_render::VrcSlintPlatform;
 
     fn setup(auto: bool) -> (SpeakHudHost, SpeakInput, UnboundedReceiver<SpeakCommand>) {
         let _ = VrcSlintPlatform::install();
@@ -403,6 +420,34 @@ mod tests {
     }
 
     #[test]
+    fn enabling_auto_commits_only_visible_confirmed_text_once() {
+        let (hud, mut input, mut rx) = setup(false);
+        hud.ui.set_draft_text("手动草稿".into());
+        hud.ui.invoke_set_draft_selection(12, 12);
+        input.process(&hud, vec![ImeStart, ImePreedit("ma".into())]);
+        while rx.try_recv().is_ok() {}
+        hud.ui.invoke_toggle_auto_send();
+        assert_eq!(input.mode_change(&hud), Some(true));
+        assert!(matches!(rx.try_recv(),Ok(SpeakCommand::EnableAutoSend(text)) if text=="手动草稿"));
+        assert!(input.save.config().osc.auto_send && hud.ui.get_draft_text().is_empty());
+        assert_eq!(input.mode_change(&hud), None);
+        while let Ok(command) = rx.try_recv() {
+            assert!(matches!(command, SpeakCommand::SetDraftTyping(false)));
+        }
+    }
+
+    #[test]
+    fn failed_auto_toggle_preserves_manual_draft_and_preference() {
+        let (hud, mut input, rx) = setup(false);
+        drop(rx);
+        hud.ui.set_draft_text("保留".into());
+        hud.ui.invoke_toggle_auto_send();
+        assert_eq!(input.mode_change(&hud), None);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "保留");
+        assert!(!hud.ui.get_auto_send() && !input.save.config().osc.auto_send);
+    }
+
+    #[test]
     fn manual_confirmation_excludes_preedit_and_later_edits() {
         let (hud, mut input, mut rx) = setup(false);
         hud.ui.set_draft_text("确认".into());
@@ -413,7 +458,10 @@ mod tests {
             vec![ImeStart, ImePreedit("ma".into()), SubmitRequested],
         );
         assert!(!result.consumed_draft);
-        assert!(matches!(rx.try_recv(), Ok(SpeakCommand::SetDraftTyping(true))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SpeakCommand::SetDraftTyping(true))
+        ));
         assert!(rx.try_recv().is_err());
         hud.ui.invoke_send_clicked();
         assert!(input.process(&hud, vec![]).consumed_draft);
@@ -427,17 +475,20 @@ mod tests {
         let (hud, mut input, mut rx) = setup(true);
         input.process(&hud, vec![ImeStart, ImePreedit("ni".into())]);
         assert!(!hud.ui.get_auto_send() && !input.save.config().osc.auto_send);
+        assert!(matches!(rx.try_recv(), Ok(SpeakCommand::DisableAutoSend)));
         assert!(matches!(
             rx.try_recv(),
-            Ok(SpeakCommand::SetAutoSend(false))
+            Ok(SpeakCommand::SetDraftTyping(true))
         ));
-        assert!(matches!(rx.try_recv(), Ok(SpeakCommand::SetDraftTyping(true))));
         assert_eq!(input.mode_change(&hud), None);
         input.process(&hud, vec![ImeCommit("你".into())]);
         assert!(
             matches!(rx.try_recv(), Ok(SpeakCommand::SyncManualDraft {text, ..}) if text == "你")
         );
-        assert!(matches!(rx.try_recv(), Ok(SpeakCommand::SetDraftTyping(true))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SpeakCommand::SetDraftTyping(true))
+        ));
         assert_eq!(hud.ui.get_draft_text().as_str(), "你");
     }
 
@@ -462,7 +513,10 @@ mod tests {
                 saw_typing_on = true;
             }
         }
-        assert!(saw_typing_on, "CharInput changing draft_text must emit SetDraftTyping(true)");
+        assert!(
+            saw_typing_on,
+            "CharInput changing draft_text must emit SetDraftTyping(true)"
+        );
 
         // Deleting the only character back to empty turns typing indicator off.
         input.process(
@@ -478,7 +532,10 @@ mod tests {
                 saw_typing_off = true;
             }
         }
-        assert!(saw_typing_off, "Emptying draft_text must emit SetDraftTyping(false)");
+        assert!(
+            saw_typing_off,
+            "Emptying draft_text must emit SetDraftTyping(false)"
+        );
 
         // Cancelling preedit on focus loss in PC mode must not falsely emit SetDraftTyping(true).
         input.process(&hud, vec![ImeStart, ImePreedit("ni".into())]);
@@ -493,8 +550,14 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(!saw_true, "FocusChanged(false) must not trigger SetDraftTyping(true)");
-        assert!(saw_false, "FocusChanged(false) in PC mode must emit SetDraftTyping(false)");
+        assert!(
+            !saw_true,
+            "FocusChanged(false) must not trigger SetDraftTyping(true)"
+        );
+        assert!(
+            saw_false,
+            "FocusChanged(false) in PC mode must emit SetDraftTyping(false)"
+        );
 
         // Cancelling preedit via ImeEnd when older text remains must not falsely emit SetDraftTyping(true).
         hud.ui.set_draft_text("你好".into());

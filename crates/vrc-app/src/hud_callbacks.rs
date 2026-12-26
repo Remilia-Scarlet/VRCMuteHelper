@@ -52,6 +52,8 @@ pub(crate) fn bind_hud_callbacks(
             }
         });
     }
+    // Windows routes the toggle through SpeakInput, which owns the IME-clean draft.
+    #[cfg(not(windows))]
     {
         let cmd_tx = speak_ctrl.command_sender();
         let ui_weak = speak_hud.ui.as_weak();
@@ -62,7 +64,11 @@ pub(crate) fn bind_hud_callbacks(
                 let next = !ui.get_auto_send();
                 ui.set_auto_send(next);
                 save.edit(|cfg| cfg.osc.auto_send = next);
-                let _ = cmd_tx.send(SpeakCommand::SetAutoSend(next));
+                let _ = cmd_tx.send(if next {
+                    SpeakCommand::EnableAutoSend(String::new())
+                } else {
+                    SpeakCommand::DisableAutoSend
+                });
             }
         });
     }

@@ -336,7 +336,7 @@ impl ChatboxHistoryMerger {
 
 #[derive(Debug, Clone)]
 pub(super) struct PreviewUtterance {
-    pub(super) id: u64,
+    pub(super) id: super::preview::UtteranceId,
     pub(super) orig: String,
     pub(super) translations: Vec<(&'static str, String)>,
 }
