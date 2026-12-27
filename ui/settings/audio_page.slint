@@ -142,14 +142,14 @@ export component AudioPage inherits VerticalLayout {
                     TabButton {
                         width: 132px;
                         height: 34px;
-                        label: "进程环回(推荐)";
+                        label: "进程抓取(推荐)";
                         active: root.translate-capture-mode == 0;
                         clicked => { root.translate-capture-mode = 0; }
                     }
                     TabButton {
                         width: 124px;
                         height: 34px;
-                        label: "播放设备环回";
+                        label: "播放设备抓取";
                         active: root.translate-capture-mode == 1;
                         clicked => { root.translate-capture-mode = 1; }
                     }

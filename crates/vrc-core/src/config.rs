@@ -368,7 +368,7 @@ impl Default for SpeakWindowConfig {
     }
 }
 
-/// Persisted VR 3D pose, opacity, line limit, font size, and lock state for the Translate HUD.
+/// Persisted VR 3D pose, opacity, font size, and lock state for the Translate HUD.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TranslateWindowConfig {
@@ -381,7 +381,6 @@ pub struct TranslateWindowConfig {
     pub aspect_ratio: f32,
     pub opacity: f32,
     pub font_size: f32,
-    pub max_visible_lines: usize,
     pub locked: bool,
 }
 
@@ -397,7 +396,6 @@ impl Default for TranslateWindowConfig {
             aspect_ratio: 1.8,
             opacity: 0.72,
             font_size: 20.0,
-            max_visible_lines: 5,
             locked: false,
         }
     }
@@ -810,6 +808,11 @@ mod tests {
             "speak_provider": {
                 "provider": "dashscope_paraformer",
                 "api_key": "sk-test-123"
+            },
+            "windows": {
+                "translate": {
+                    "max_visible_lines": 5
+                }
             }
         }"#;
         let dir = TestDir::new();

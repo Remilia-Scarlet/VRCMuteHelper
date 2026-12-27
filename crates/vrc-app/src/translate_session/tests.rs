@@ -183,7 +183,7 @@ fn loopback_errors_clear_old_labels_but_keep_a_queued_reattachment() {
             labels.push(label);
         }
     }
-    assert_eq!(labels.first().unwrap(), "设备环回 · 耳机");
+    assert_eq!(labels.first().unwrap(), "设备抓取 · 耳机");
     assert!(labels[1].is_empty());
     assert_eq!(labels.last().unwrap(), "VRChat.exe");
 }

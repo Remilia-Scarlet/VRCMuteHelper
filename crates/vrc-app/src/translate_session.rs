@@ -22,7 +22,9 @@ use live::LiveState;
 use provider::{Envelope, Event, Providers};
 use std::collections::HashMap;
 #[allow(unused_imports)] // Preserve the public subtitle helpers at their original paths.
-pub use subtitle::{SubtitleBuffer, SubtitleEntry, speaker_color_rgb};
+pub use subtitle::{
+    DEFAULT_SUBTITLE_BUFFER_CAPACITY, SubtitleBuffer, SubtitleEntry, speaker_color_rgb,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -107,7 +109,7 @@ impl TranslateSessionManager {
     fn new(
         audio_cfg: AudioConfig,
         translate_cfg: TranslateProviderConfig,
-        max_visible_lines: usize,
+        max_entries: usize,
         usage_store: SharedUsageStore,
         providers: Providers,
         cmd_rx: mpsc::UnboundedReceiver<TranslateCommand>,
@@ -135,7 +137,7 @@ impl TranslateSessionManager {
             finishing: HashMap::new(),
             event_tx,
             event_rx,
-            subtitles: SubtitleBuffer::new(max_visible_lines),
+            subtitles: SubtitleBuffer::new(max_entries),
             speech_open: false,
             finishing_fatal_session: None,
         }

@@ -377,17 +377,7 @@ impl<'a> PreviewLoop<'a> {
         if std::mem::take(&mut ev.push_subtitle) {
             let item = self.extra_samples[self.next_sample_idx % self.extra_samples.len()].clone();
             self.next_sample_idx += 1;
-            let max_items = self
-                .session
-                .save
-                .config()
-                .windows
-                .translate
-                .max_visible_lines
-                .max(2);
-            self.session
-                .translate_ctrl
-                .push_preview_sample(item, max_items);
+            self.session.translate_ctrl.push_preview_sample(item);
             self.scene_dirty = true;
             info!("Preview appended sample subtitle");
         }

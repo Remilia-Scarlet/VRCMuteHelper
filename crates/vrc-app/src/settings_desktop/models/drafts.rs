@@ -13,6 +13,7 @@ pub(super) struct ModelEditorDraft {
     pub(super) protocol_hint: String,
     pub(super) model_name: String,
     pub(super) display_name: String,
+    pub(super) description: String,
     pub(super) endpoint_override: String,
     pub(super) disable_thinking: bool,
     pub(super) show_advanced: bool,
@@ -71,6 +72,7 @@ pub(super) fn apply_editor_draft_to_ui(ui: &SettingsWindow, draft: &ModelEditorD
     ui.set_mgr_editor_protocol_hint(draft.protocol_hint.as_str().into());
     ui.set_mgr_editor_model_name(draft.model_name.as_str().into());
     ui.set_mgr_editor_display_name(draft.display_name.as_str().into());
+    ui.set_mgr_editor_description(draft.description.as_str().into());
     ui.set_mgr_editor_endpoint_override(draft.endpoint_override.as_str().into());
     ui.set_mgr_editor_disable_thinking(draft.disable_thinking);
     ui.set_mgr_editor_show_advanced(draft.show_advanced);
@@ -130,6 +132,7 @@ pub(super) fn stash_current_provider_drafts(
                 protocol_hint: ui.get_mgr_editor_protocol_hint().to_string(),
                 model_name: ui.get_mgr_editor_model_name().to_string(),
                 display_name: ui.get_mgr_editor_display_name().to_string(),
+                description: ui.get_mgr_editor_description().to_string(),
                 endpoint_override: ui.get_mgr_editor_endpoint_override().to_string(),
                 disable_thinking: ui.get_mgr_editor_disable_thinking(),
                 show_advanced: ui.get_mgr_editor_show_advanced(),

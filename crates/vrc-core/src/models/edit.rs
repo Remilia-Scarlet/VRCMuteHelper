@@ -53,6 +53,8 @@ pub struct ModelEdit {
     pub model_name: String,
     /// Optional display label (blank uses the wire name).
     pub display_name: String,
+    /// Optional short description shown beneath the model name in lists (blank hides/falls back).
+    pub description: String,
     /// Transport and capability to use for this model.
     pub protocol: ModelProtocol,
     /// Optional explicit endpoint (blank inherits provider defaults).
@@ -147,6 +149,7 @@ impl ModelEdit {
     fn apply(self, model: &mut ModelConfig) {
         model.model_name = self.model_name.trim().into();
         model.display_name = self.display_name.trim().into();
+        model.description = self.description.trim().into();
         model.protocol = self.protocol;
         model.capability = self.protocol.capability();
         model.endpoint_override = self.endpoint_override.trim().into();
@@ -273,6 +276,7 @@ mod tests {
         ModelEdit {
             model_name: name.into(),
             display_name: " 示例 ".into(),
+            description: " 自定义介绍 ".into(),
             protocol,
             endpoint_override: " https://example.com/v1 ".into(),
             disable_thinking: true,

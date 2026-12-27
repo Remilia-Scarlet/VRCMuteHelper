@@ -71,19 +71,33 @@ fn is_mandarin_utterance(source_lang: &str, original_text: &str) -> bool {
     !original_text.trim().is_empty() && looks_like_mandarin_chinese(original_text)
 }
 
+/// Default rolling history capacity for [`SubtitleBuffer`].
+///
+/// Kept large enough to fill tall/portrait Translate HUD windows without leaving empty space
+/// at the top, while still bounding memory and Slint layout work during long sessions.
+/// Actual visible count is determined naturally by the HUD's viewport height and clipping.
+pub const DEFAULT_SUBTITLE_BUFFER_CAPACITY: usize = 100;
+
 /// Rolling buffer of recent translated subtitles with in-place streaming updates and
 /// single-line original-text passthrough for Mandarin Chinese when `skip_chinese_translation` is on.
 #[derive(Debug, Clone)]
 pub struct SubtitleBuffer {
     entries: Vec<SubtitleEntry>,
-    max_visible_lines: usize,
+    max_entries: usize,
+}
+
+impl Default for SubtitleBuffer {
+    fn default() -> Self {
+        Self::new(DEFAULT_SUBTITLE_BUFFER_CAPACITY)
+    }
 }
 
 impl SubtitleBuffer {
-    pub fn new(max_visible_lines: usize) -> Self {
+    /// Create a buffer retaining at most `max_entries` (clamped to at least `1`) recent items.
+    pub fn new(max_entries: usize) -> Self {
         Self {
             entries: Vec::new(),
-            max_visible_lines: max_visible_lines.clamp(1, 12),
+            max_entries: max_entries.max(1),
         }
     }
 
@@ -212,8 +226,8 @@ impl SubtitleBuffer {
     }
 
     fn trim(&mut self) {
-        if self.entries.len() > self.max_visible_lines {
-            let excess = self.entries.len() - self.max_visible_lines;
+        if self.entries.len() > self.max_entries {
+            let excess = self.entries.len() - self.max_entries;
             self.entries.drain(0..excess);
         }
     }
@@ -309,5 +323,53 @@ mod tests {
         assert_eq!(speaker_color_rgb("S1"), (56, 189, 248));
         assert_eq!(speaker_color_rgb("S2"), (251, 146, 60));
         assert_eq!(speaker_color_rgb("S7"), speaker_color_rgb("S1"));
+    }
+
+    #[test]
+    fn subtitle_buffer_default_retains_tall_window_history_and_evicts_oldest_over_capacity() {
+        let mut buf = SubtitleBuffer::default();
+        let total = DEFAULT_SUBTITLE_BUFFER_CAPACITY + 15;
+        for i in 0..total {
+            buf.upsert(
+                TranslateEvent {
+                    utterance_id: format!("u{i}"),
+                    speaker_id: "S1".into(),
+                    source_lang: "ja".into(),
+                    original_text: format!("原文 {i}"),
+                    translated_text: format!("译文 {i}"),
+                    is_final: true,
+                },
+                false,
+                "zh",
+            );
+        }
+
+        assert_eq!(buf.entries().len(), DEFAULT_SUBTITLE_BUFFER_CAPACITY);
+        assert_eq!(buf.entries().first().unwrap().utterance_id, "u15");
+        assert_eq!(
+            buf.entries().last().unwrap().utterance_id,
+            format!("u{}", total - 1)
+        );
+    }
+
+    #[test]
+    fn subtitle_buffer_clamps_zero_capacity_to_one() {
+        let mut buf = SubtitleBuffer::new(0);
+        for i in 0..3 {
+            buf.upsert(
+                TranslateEvent {
+                    utterance_id: format!("u{i}"),
+                    speaker_id: "S1".into(),
+                    source_lang: "en".into(),
+                    original_text: format!("line {i}"),
+                    translated_text: format!("行 {i}"),
+                    is_final: true,
+                },
+                false,
+                "zh",
+            );
+        }
+        assert_eq!(buf.entries().len(), 1);
+        assert_eq!(buf.entries()[0].utterance_id, "u2");
     }
 }

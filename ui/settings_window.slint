@@ -133,6 +133,7 @@ export component SettingsWindow inherits Window {
     in property <string> mgr-editor-protocol-hint: "";
     in-out property <string> mgr-editor-model-name: "";
     in-out property <string> mgr-editor-display-name: "";
+    in-out property <string> mgr-editor-description: "";
     in-out property <string> mgr-editor-endpoint-override: "";
     in-out property <bool> mgr-editor-disable-thinking: true;
     in-out property <bool> mgr-editor-show-advanced: false;
@@ -731,6 +732,7 @@ export component SettingsWindow inherits Window {
         editor-protocol-hint: root.mgr-editor-protocol-hint;
         editor-model-name <=> root.mgr-editor-model-name;
         editor-display-name <=> root.mgr-editor-display-name;
+        editor-description <=> root.mgr-editor-description;
         editor-endpoint-override <=> root.mgr-editor-endpoint-override;
         editor-disable-thinking <=> root.mgr-editor-disable-thinking;
         editor-show-advanced <=> root.mgr-editor-show-advanced;

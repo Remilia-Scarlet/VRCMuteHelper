@@ -798,6 +798,7 @@ fn saving_duplicate_model_under_same_provider_and_capability_is_rejected() {
     ui.invoke_mgr_start_edit_model("deepseek-v4-pro".into());
     assert!(ui.get_mgr_editor_open());
     ui.set_mgr_editor_display_name("DeepSeek V4 Pro".into());
+    ui.set_mgr_editor_description("自定义高速翻译".into());
     ui.invoke_mgr_save_model_clicked();
     assert!(!ui.get_mgr_editor_open());
     assert!(ui.get_mgr_editor_error().is_empty());
@@ -846,6 +847,7 @@ fn switching_providers_stages_connection_and_model_editor_drafts() {
     ui.invoke_mgr_start_add_model(1); // Translate
     ui.set_mgr_editor_model_name("deepseek-ch".into());
     ui.set_mgr_editor_display_name("DeepSeek 翻译".into());
+    ui.set_mgr_editor_description("中转高性价比翻译".into());
     ui.set_mgr_editor_endpoint_override("https://override.example.com/v1/chat".into());
     ui.set_mgr_editor_show_advanced(true);
 
@@ -879,6 +881,7 @@ fn switching_providers_stages_connection_and_model_editor_drafts() {
     assert_eq!(ui.get_mgr_editor_capability(), 1);
     assert_eq!(ui.get_mgr_editor_model_name().as_str(), "deepseek-ch");
     assert_eq!(ui.get_mgr_editor_display_name().as_str(), "DeepSeek 翻译");
+    assert_eq!(ui.get_mgr_editor_description().as_str(), "中转高性价比翻译");
     assert_eq!(
         ui.get_mgr_editor_endpoint_override().as_str(),
         "https://override.example.com/v1/chat"

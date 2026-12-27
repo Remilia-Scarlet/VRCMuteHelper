@@ -136,7 +136,7 @@ impl ProviderConfig {
                     protocol: ModelProtocol::DeepgramAsrWs,
                     endpoint_override: String::new(),
                     disable_thinking: false,
-                    description: "推荐 · 多语种极低延迟流式识别 · 边说边出字".to_string(),
+                    description: "西方语系识别率极高，但日语中文识别较差".to_string(),
                     builtin: false,
                 },
                 ModelConfig {

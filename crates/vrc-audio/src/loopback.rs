@@ -43,7 +43,7 @@ impl LoopbackStatus {
                 if *fallback {
                     format!("回退设备 · {short}")
                 } else {
-                    format!("设备环回 · {short}")
+                    format!("设备抓取 · {short}")
                 }
             }
         }

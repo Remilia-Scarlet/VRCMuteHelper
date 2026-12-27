@@ -176,7 +176,7 @@ pub(super) fn bind(
             if let Some(name) = draft.outputs.get(idx as usize).cloned() {
                 if let Some(ui) = weak.upgrade() {
                     ui.set_status_banner(
-                        format!("已选择环回播放设备: {name}（点击「保存并切换音频」生效）").into(),
+                        format!("已选择抓取播放设备: {name}（点击「保存并切换音频」生效）").into(),
                     );
                     ui.set_status_banner_level(0);
                 }

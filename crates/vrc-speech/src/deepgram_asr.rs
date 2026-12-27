@@ -28,6 +28,13 @@ const KEEPALIVE_JSON: &str = r#"{"type":"KeepAlive"}"#;
 const FINALIZE_JSON: &str = r#"{"type":"Finalize"}"#;
 const CLOSE_STREAM_JSON: &str = r#"{"type":"CloseStream"}"#;
 
+/// Default Nova-3 `language_hint` soft-bias languages when running in `language=multi` mode.
+///
+/// Biases auto-detection toward Chinese, Japanese, and English to prevent short or noisy
+/// utterances from drifting into unrelated scripts (e.g. Turkish, Arabic/Persian), while
+/// still allowing Nova-3 to transcribe other supported languages when clearly spoken.
+const DEFAULT_NOVA3_LANGUAGE_HINTS: &[&str] = &["zh", "ja", "en"];
+
 /// Percent-encode a single query parameter value per RFC 3986 unreserved characters.
 fn percent_encode_query_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -72,8 +79,11 @@ pub enum DeepgramServerEvent {
 
 /// Build the full Deepgram streaming WebSocket URL with PCM16/16kHz/mono & interim parameters.
 ///
-/// Preserves any query parameters already supplied in `endpoint_url` (such as a custom `language=...`
-/// or `endpointing=...`) and appends sensible defaults for missing required parameters.
+/// Preserves any query parameters already supplied in `endpoint_url` (such as a custom `language=...`,
+/// `language_hint=...`, or `endpointing=...`) and appends sensible defaults for missing required
+/// parameters. When a `nova-3` model resolves to `language=multi` and no custom `language_hint`
+/// is present in `endpoint_url`, appends `language_hint=zh`, `language_hint=ja`, and
+/// `language_hint=en` as soft biases.
 pub fn build_deepgram_ws_url(
     endpoint_url: &str,
     model_name: &str,
@@ -87,10 +97,11 @@ pub fn build_deepgram_ws_url(
     };
     let model = model_name.trim();
     let model = if model.is_empty() { "nova-3" } else { model };
+    let model_lower = model.to_ascii_lowercase();
 
     let default_lang = if let Some(lang) = language_override.map(str::trim).filter(|s| !s.is_empty()) {
         lang
-    } else if model.to_lowercase().starts_with("nova-2") {
+    } else if model_lower.starts_with("nova-2") {
         // Nova-2 does not support `language=multi` for Mandarin Chinese; default to `zh`.
         "zh"
     } else {
@@ -99,12 +110,19 @@ pub fn build_deepgram_ws_url(
     };
 
     let existing_query = base.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let has_param = |key: &str| {
+    let existing_param = |key: &str| {
         existing_query
             .split('&')
             .filter_map(|pair| pair.split_once('='))
-            .any(|(k, _)| k.eq_ignore_ascii_case(key))
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
     };
+    let has_param = |key: &str| existing_param(key).is_some();
+
+    let effective_model_lower = existing_param("model")
+        .map(str::to_ascii_lowercase)
+        .unwrap_or(model_lower);
+    let effective_lang = existing_param("language").unwrap_or(default_lang);
 
     let mut additions = Vec::new();
     if !has_param("model") {
@@ -115,6 +133,16 @@ pub fn build_deepgram_ws_url(
             "language={}",
             percent_encode_query_value(default_lang)
         ));
+    }
+    // Nova-3 `language=multi` accepts repeated `language_hint` soft biases; skip for monolingual
+    // modes, non-Nova-3 models (e.g. Nova-2), or when the caller already supplied custom hints.
+    if effective_model_lower.starts_with("nova-3")
+        && effective_lang.eq_ignore_ascii_case("multi")
+        && !has_param("language_hint")
+    {
+        for hint in DEFAULT_NOVA3_LANGUAGE_HINTS {
+            additions.push(format!("language_hint={}", percent_encode_query_value(hint)));
+        }
     }
     if !has_param("encoding") {
         additions.push("encoding=linear16".to_string());
@@ -526,6 +554,7 @@ mod tests {
         assert!(u1.starts_with("wss://api.deepgram.com/v1/listen?"));
         assert!(u1.contains("model=nova-3"));
         assert!(u1.contains("language=multi"));
+        assert!(u1.contains("language_hint=zh&language_hint=ja&language_hint=en"));
         assert!(u1.contains("encoding=linear16"));
         assert!(u1.contains("sample_rate=16000"));
         assert!(u1.contains("interim_results=true"));
@@ -533,6 +562,15 @@ mod tests {
         let u2 = build_deepgram_ws_url("wss://api.deepgram.com/v1/listen", "nova-2", None);
         assert!(u2.contains("model=nova-2"));
         assert!(u2.contains("language=zh"));
+        assert!(!u2.contains("language_hint="));
+
+        // Nova-2 does not support `language_hint` even if `language=multi` is forced manually.
+        let u2_multi = build_deepgram_ws_url(
+            "wss://api.deepgram.com/v1/listen?language=multi",
+            "nova-2",
+            None,
+        );
+        assert!(!u2_multi.contains("language_hint="));
 
         let u3 = build_deepgram_ws_url(
             "wss://api.deepgram.com/v1/listen?language=ja&endpointing=300",
@@ -541,8 +579,30 @@ mod tests {
         );
         assert!(u3.contains("language=ja"));
         assert!(!u3.contains("language=multi"));
+        assert!(!u3.contains("language_hint="));
         assert!(u3.contains("endpointing=300"));
         assert!(u3.contains("model=nova-3"));
+
+        // Explicit language override on Nova-3 disables `multi` and default hints.
+        let u3_override = build_deepgram_ws_url(
+            "wss://api.deepgram.com/v1/listen",
+            "nova-3",
+            Some("ja"),
+        );
+        assert!(u3_override.contains("language=ja"));
+        assert!(!u3_override.contains("language_hint="));
+
+        // Caller-supplied `language_hint` must be preserved without appending defaults.
+        let u3_custom_hint = build_deepgram_ws_url(
+            "wss://api.deepgram.com/v1/listen?language_hint=ko",
+            "nova-3",
+            None,
+        );
+        assert!(u3_custom_hint.contains("language=multi"));
+        assert!(u3_custom_hint.contains("language_hint=ko"));
+        assert!(!u3_custom_hint.contains("language_hint=zh"));
+        assert!(!u3_custom_hint.contains("language_hint=ja"));
+        assert!(!u3_custom_hint.contains("language_hint=en"));
 
         // Special characters in model name must be percent-encoded so they cannot inject query params.
         let u4 = build_deepgram_ws_url("wss://api.deepgram.com/v1/listen", "nova 3&foo=bar", None);
@@ -553,6 +613,7 @@ mod tests {
         assert!(!u5.contains("?&"));
         let u6 = build_deepgram_ws_url("wss://api.deepgram.com/v1/listen?language=zh&", "nova-3", None);
         assert!(!u6.contains("&&"));
+        assert!(!u6.contains("language_hint="));
     }
 
     #[test]

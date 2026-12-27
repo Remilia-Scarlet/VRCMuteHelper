@@ -225,6 +225,13 @@ const SCENES: &[SceneSpec] = &[
         description: "Translate 实时翻译字幕窗口（底部详细报错横幅）",
     },
     SceneSpec {
+        name: "translate_hud_tall",
+        group: "translate",
+        default_w: 620,
+        default_h: 960,
+        description: "Translate 实时翻译字幕窗口（竖长窗口，自适应填满多条历史字幕）",
+    },
+    SceneSpec {
         name: "chatbox_preview",
         group: "chatbox",
         default_w: 420,
@@ -692,6 +699,8 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 "兼容 /audio/transcriptions（OpenAI / Groq / 中转站），说完停顿后整句转写".into(),
             );
             host.ui.set_mgr_editor_model_name("whisper-1".into());
+            host.ui.set_mgr_editor_description("OpenAI 兼容高准确语音识别".into());
+            host.ui.set_mgr_detail_viewport_y(-300.0);
             let models = Rc::new(VecModel::from(vec![ManagedModelRow {
                 model_id: "gpt-4o-mini".into(),
                 model_name: "gpt-4o-mini".into(),
@@ -1014,6 +1023,43 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.surface
                 .render_if_needed()
                 .expect("render translate_hud_cascade")
+                .to_vec()
+        }
+        "translate_hud_tall" => {
+            let mut host = TranslateHudHost::new(w, h).expect("create TranslateHudHost");
+            host.ui.set_status_text("监听中(级联)".into());
+            host.ui.set_status_level(1);
+            host.ui.set_source_label("VRChat.exe".into());
+            host.ui.set_show_original(true);
+            let sample_pairs = [
+                ("S1", (0x38, 0xbd, 0xf8), "ja", "こんばんは！今日は人が多いですね。", "晚上好！今天人好多啊。"),
+                ("S2", (0xfb, 0x92, 0x3c), "en", "Yeah, the weekend lobby is always packed.", "是啊，周末大厅总是人山人海的。"),
+                ("S1", (0x38, 0xbd, 0xf8), "ja", "このワールドの夜景、すごく綺麗だよね。", "这个世界的夜景真的好漂亮。"),
+                ("S3", (0xa7, 0x8b, 0xfa), "ko", "저기 옥상에 거울도 있대요!", "听说那边天台上还有镜子呢！"),
+                ("S1", (0x38, 0xbd, 0xf8), "ja", "本当？じゃあ今から上がってみようか。", "真的吗？那我们现在上去看看吧。"),
+                ("S2", (0xfb, 0x92, 0x3c), "en", "Hold on, let me switch to a lighter avatar first.", "稍等，我先换个轻量一点的模型。"),
+                ("S1", (0x38, 0xbd, 0xf8), "ja", "あ、そのアバター可愛い！どこで買ったの？", "啊，那个模型好可爱！在哪买的？"),
+                ("S2", (0xfb, 0x92, 0x3c), "en", "Found it on Booth last night, it was on sale.", "昨晚在 Booth 上找到的，正好打折。"),
+                ("S3", (0xa7, 0x8b, 0xfa), "ko", "다들 준비됐으면 사진 찍어요!", "大家都准备好的话就来拍张照吧！"),
+                ("S1", (0x38, 0xbd, 0xf8), "ja", "オッケー、カメラ出すね！", "好嘞，我把相机拿出来！"),
+            ];
+            let items = Rc::new(VecModel::from(
+                sample_pairs
+                    .into_iter()
+                    .map(|(spk, (r, g, b), lang, orig, trans)| SubtitleItem {
+                        speaker_id: spk.into(),
+                        speaker_color: Color::from_rgb_u8(r, g, b),
+                        source_lang: lang.into(),
+                        original_text: orig.into(),
+                        translated_text: trans.into(),
+                        is_final: true,
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            host.ui.set_items(items.into());
+            host.surface
+                .render_if_needed()
+                .expect("render translate_hud_tall")
                 .to_vec()
         }
         "chatbox_preview" => {

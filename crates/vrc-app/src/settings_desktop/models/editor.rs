@@ -16,6 +16,7 @@ fn open_inline_editor_for_new(
     set_protocol(ui, provider.protocol_for(cap, None));
     ui.set_mgr_editor_model_name(prefill_model_name.into());
     ui.set_mgr_editor_display_name("".into());
+    ui.set_mgr_editor_description("".into());
     ui.set_mgr_editor_endpoint_override("".into());
     ui.set_mgr_editor_disable_thinking(provider.disable_thinking_by_default());
     ui.set_mgr_editor_show_advanced(false);
@@ -42,6 +43,7 @@ fn start_edit(ctx: &Context, ui: &SettingsWindow, model_id: SharedString) {
     set_protocol(ui, model.protocol);
     ui.set_mgr_editor_model_name(model.model_name.as_str().into());
     ui.set_mgr_editor_display_name(model.display_name.as_str().into());
+    ui.set_mgr_editor_description(model.description.as_str().into());
     ui.set_mgr_editor_endpoint_override(model.endpoint_override.as_str().into());
     ui.set_mgr_editor_disable_thinking(model.disable_thinking);
     ui.set_mgr_editor_show_advanced(!model.endpoint_override.trim().is_empty());
@@ -78,6 +80,7 @@ fn submit(ctx: &Context, ui: &SettingsWindow, pid: &str) -> Result<bool, ModelEd
     let edit = ModelEdit {
         model_name: ui.get_mgr_editor_model_name().to_string(),
         display_name: ui.get_mgr_editor_display_name().to_string(),
+        description: ui.get_mgr_editor_description().to_string(),
         protocol,
         endpoint_override: ui.get_mgr_editor_endpoint_override().to_string(),
         disable_thinking: ui.get_mgr_editor_disable_thinking(),

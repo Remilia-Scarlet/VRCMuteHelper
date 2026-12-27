@@ -76,7 +76,7 @@ fn start_capture<T: CaptureEvent>(
                 #[cfg(not(windows))]
                 let _ = event_tx.try_send(T::wrap(
                     0,
-                    AudioEvent::DeviceError("进程环回仅支持 Windows，未采集播放设备音频".into()),
+                    AudioEvent::DeviceError("进程抓取仅支持 Windows，未采集播放设备音频".into()),
                 ));
             }
         })
@@ -131,7 +131,7 @@ fn supervise_process<T: CaptureEvent>(
                 if let Err(err) = result {
                     warn!(%err, process = name, pid, "Process loopback failed; retrying process only");
                     output.emit(AudioEvent::DeviceError(format!(
-                        "{name} 进程环回失败，2 秒后重试；未采集播放设备音频：{err}"
+                        "{name} 进程抓取失败，2 秒后重试；未采集播放设备音频：{err}"
                     )));
                     // If multiple matching PIDs exist, rotate past the failed PID on the next try.
                     if candidates.len() > 1 {

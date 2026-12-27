@@ -7,7 +7,10 @@ use tokio::sync::mpsc;
 use vrc_core::{AppConfig, SharedUsageStore, UsageSnapshot};
 use vrc_render::{Model, ModelRc, SubtitleItem, TranslateHudHost, VecModel};
 
-use super::{TranslateCommand, TranslateSessionManager, TranslateUiUpdate, provider::Providers};
+use super::{
+    DEFAULT_SUBTITLE_BUFFER_CAPACITY, TranslateCommand, TranslateSessionManager, TranslateUiUpdate,
+    provider::Providers,
+};
 
 /// Main-thread handle driving the background `TranslateSessionManager` on the shared tokio runtime.
 pub struct TranslateController {
@@ -32,7 +35,6 @@ impl TranslateController {
 
         let audio_cfg = cfg.audio.clone();
         let tr_cfg = cfg.translate_provider.clone();
-        let max_lines = cfg.windows.translate.max_visible_lines;
 
         let live_model = cfg.models.active_translate_live();
         let cascade_asr_model = cfg.models.active_translate_cascade_asr();
@@ -47,7 +49,7 @@ impl TranslateController {
         let manager = TranslateSessionManager::new(
             audio_cfg,
             tr_cfg,
-            max_lines,
+            DEFAULT_SUBTITLE_BUFFER_CAPACITY,
             usage_store,
             providers,
             cmd_rx,
@@ -145,9 +147,9 @@ impl TranslateController {
     }
 
     /// Push a sample subtitle locally (used by `--preview` `Space` shortcut).
-    pub fn push_preview_sample(&self, item: SubtitleItem, max_visible_lines: usize) {
+    pub fn push_preview_sample(&self, item: SubtitleItem) {
         self.items_model.push(item);
-        while self.items_model.row_count() > max_visible_lines.max(1) {
+        while self.items_model.row_count() > DEFAULT_SUBTITLE_BUFFER_CAPACITY {
             self.items_model.remove(0);
         }
     }

@@ -72,6 +72,7 @@ export component ModelManagerDialog inherits ModalOverlay {
     in property <string> editor-protocol-hint: "";
     in-out property <string> editor-model-name: "";
     in-out property <string> editor-display-name: "";
+    in-out property <string> editor-description: "";
     in-out property <string> editor-endpoint-override: "";
     in-out property <bool> editor-disable-thinking: true;
     in-out property <bool> editor-show-advanced: false;
@@ -125,7 +126,7 @@ export component ModelManagerDialog inherits ModalOverlay {
 
             // Dialog Header
             Rectangle {
-                height: 56px;
+                height: 48px;
                 background: #172133;
 
                 HorizontalLayout {
@@ -138,24 +139,13 @@ export component ModelManagerDialog inherits ModalOverlay {
                     spacing: 12px;
                     alignment: space-between;
 
-                    VerticalLayout {
+                    Text {
                         horizontal-stretch: 1;
-                        alignment: center;
-                        spacing: 2px;
-
-                        Text {
-                            text: "服务商与模型管理";
-                            color: Theme.text-primary;
-                            font-size: 16px;
-                            font-weight: 700;
-                        }
-
-                        Text {
-                            text: "按服务商统一配置 Base URL、API Key 与模型协议（阿里百炼置顶推荐）";
-                            color: Theme.text-muted;
-                            font-size: 11px;
-                            overflow: elide;
-                        }
+                        text: "服务商与模型管理";
+                        color: Theme.text-primary;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
                     }
 
                     ActionButton {
@@ -906,6 +896,16 @@ export component ModelManagerDialog inherits ModalOverlay {
                                             horizontal-stretch: 1;
                                             text <=> root.editor-display-name;
                                             placeholder: "可选，留空则直接显示模型名称";
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 68px; text: "模型介绍"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                        DarkTextField {
+                                            horizontal-stretch: 1;
+                                            text <=> root.editor-description;
+                                            placeholder: "可选，留空不填";
                                         }
                                     }
 
