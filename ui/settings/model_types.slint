@@ -13,6 +13,7 @@ export struct ProviderListItem {
     id: string,
     name: string,
     is-bailian: bool,
+    is-local: bool,
     ready: bool,
     enabled: bool,
     model-count: int,
@@ -31,4 +32,28 @@ export struct ManagedModelRow {
     builtin: bool,
     endpoint-override: string,
     disable-thinking: bool,
+}
+
+export struct LocalModelRow {
+    id: string,
+    display-name: string,
+    capability: int,          // 0=Asr, 1=Translate, 2=LiveTranslate
+    capability-label: string,
+    size-text: string,
+    hardware-hint: string,
+    description: string,
+    installed: bool,
+    downloading: bool,
+    progress: float,
+    status-text: string,
+}
+
+export struct LocalRuntimeCardData {
+    status-text: string,
+    running: bool,
+    installed: bool,
+    invalid: bool,
+    downloading: bool,
+    progress: float,
+    hint-text: string,
 }

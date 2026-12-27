@@ -85,6 +85,13 @@ impl ProviderEdit {
                 &provider.base_url
             };
             (&provider.name, url)
+        } else if provider.is_local() {
+            let url = if provider.base_url.trim().is_empty() {
+                crate::local_models::DEFAULT_LOCAL_BASE_URL
+            } else {
+                &provider.base_url
+            };
+            (&provider.name, url)
         } else {
             let name = if self.name.trim().is_empty() {
                 &provider.name
@@ -165,7 +172,7 @@ impl ModelRegistry {
 
     /// Append a provider seeded from its preset, returning its unique ID. Bailian is a singleton.
     pub fn add_provider(&mut self, preset: ProviderPreset) -> Result<String, ModelEditError> {
-        if preset == ProviderPreset::Bailian {
+        if matches!(preset, ProviderPreset::Bailian | ProviderPreset::Local) {
             return Err(ModelEditError::BuiltinProviderProtected);
         }
         let id = self.next_provider_id(preset.as_id());
@@ -187,7 +194,7 @@ impl ModelRegistry {
             .iter()
             .position(|p| p.id == id)
             .ok_or(ModelEditError::ProviderNotFound)?;
-        if self.providers[index].is_bailian() {
+        if self.providers[index].is_bailian() || self.providers[index].is_local() {
             return Err(ModelEditError::BuiltinProviderProtected);
         }
         self.providers.remove(index);

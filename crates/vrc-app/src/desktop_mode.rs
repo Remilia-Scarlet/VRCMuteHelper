@@ -510,6 +510,13 @@ impl<'a> DesktopLoop<'a> {
     }
 
     fn poll_sessions(&mut self) {
+        self.session.local_lifecycle.sync(
+            &self.session.save.config(),
+            self.applied_speak_vis,
+            self.applied_translate_vis,
+            &self.session.speak_hud,
+            &self.session.translate_hud,
+        );
         self.input.poll(
             self.session.speak_ctrl,
             &self.session.speak_hud,

@@ -3,8 +3,8 @@
 //! All third-party and overseas providers (such as Groq, OpenAI, Deepgram, and custom relays)
 //! automatically route through the active Windows system proxy (or standard `HTTPS_PROXY` /
 //! `HTTP_PROXY` / `ALL_PROXY` environment variables) when one is enabled. Domestic direct
-//! providers (Alibaba Cloud Bailian / DashScope and `deepseek.com`) as well as loopback
-//! endpoints always bypass the proxy to avoid unnecessary proxy hops and latency.
+//! providers (Alibaba Cloud Bailian / DashScope, `deepseek.com`, and `modelscope.cn`) as well as
+//! loopback endpoints always bypass the proxy to avoid unnecessary proxy hops and latency.
 
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ const MAX_PROXY_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 /// Bypassed targets:
 /// - Alibaba Cloud Bailian / DashScope (`aliyuncs.com` and subdomains such as `dashscope.aliyuncs.com`)
 /// - DeepSeek official endpoints (`deepseek.com` and subdomains such as `api.deepseek.com`)
+/// - ModelScope domestic mirror (`modelscope.cn` and subdomains such as `www.modelscope.cn`)
 /// - Local loopback servers (`localhost`, `127.0.0.1`, `::1`)
 pub fn should_bypass_system_proxy(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
@@ -53,6 +54,8 @@ pub fn should_bypass_system_proxy(url: &str) -> bool {
         || host.ends_with(".aliyuncs.com")
         || host == "deepseek.com"
         || host.ends_with(".deepseek.com")
+        || host == "modelscope.cn"
+        || host.ends_with(".modelscope.cn")
 }
 
 /// Detect the active system HTTP/SOCKS proxy URL, if any.
@@ -169,8 +172,8 @@ fn ensure_socks_scheme(addr: &str) -> String {
 /// Build a [`reqwest::Client`] tailored for `target_url` with `timeout` and the standard
 /// `VRCMuteHelper` `User-Agent`.
 ///
-/// - If [`should_bypass_system_proxy`] is `true` (Bailian, `deepseek.com`, or loopback),
-///   explicitly disables all proxies (`no_proxy`) so requests always connect directly.
+/// - If [`should_bypass_system_proxy`] is `true` (Bailian, `deepseek.com`, `modelscope.cn`, or
+///   loopback), explicitly disables all proxies (`no_proxy`) so requests always connect directly.
 /// - Otherwise checks [`detect_system_http_proxy`] and routes through the system proxy when
 ///   enabled.
 pub fn build_http_client_for_url(
@@ -537,6 +540,13 @@ mod tests {
         assert!(should_bypass_system_proxy("https://deepseek.com/models"));
         assert!(should_bypass_system_proxy("https://API.DEEPSEEK.COM./v1"));
 
+        // ModelScope domestic mirror
+        assert!(should_bypass_system_proxy("https://modelscope.cn/models"));
+        assert!(should_bypass_system_proxy(
+            "https://www.modelscope.cn/api/v1/models"
+        ));
+        assert!(should_bypass_system_proxy("https://MODELSCOPE.CN./models"));
+
         // Local loopback
         assert!(should_bypass_system_proxy("http://127.0.0.1:8000/v1/models"));
         assert!(should_bypass_system_proxy("http://localhost:11434/v1/chat/completions"));
@@ -562,6 +572,10 @@ mod tests {
             "https://deepseek.com.evil.example/v1"
         ));
         assert!(!should_bypass_system_proxy("https://my-aliyuncs.com/v1"));
+        assert!(!should_bypass_system_proxy("https://not-modelscope.cn/models"));
+        assert!(!should_bypass_system_proxy(
+            "https://modelscope.cn.evil.example/models"
+        ));
 
         // Invalid / empty URLs default to false
         assert!(!should_bypass_system_proxy(""));

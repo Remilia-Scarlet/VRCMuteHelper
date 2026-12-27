@@ -5,10 +5,11 @@ use std::rc::Rc;
 use vrc_core::{ModelEditError, ModelRegistry, TranslateMode};
 use vrc_render::{ComponentHandle, SettingsWindow, Weak};
 
-use super::{ActionQueue, ConfigSave, ProbeSlot, SettingsAction, drafts::ManagerDrafts};
+use super::{ActionQueue, ConfigSave, LocalModelSlot, ProbeSlot, SettingsAction, drafts::ManagerDrafts};
 use crate::settings_actions::ActiveModels;
 
-/// Clones refer to one window's pending drafts and probe, without keeping the window alive.
+/// Clones refer to one window's pending drafts, probe slot, and optional local model slot,
+/// without keeping the window alive.
 #[derive(Clone)]
 pub(super) struct Context {
     ui: Weak<SettingsWindow>,
@@ -16,16 +17,23 @@ pub(super) struct Context {
     pub(super) save: ConfigSave,
     pub(super) drafts: Rc<RefCell<ManagerDrafts>>,
     pub(super) probe: ProbeSlot,
+    pub(super) local_slot: Option<LocalModelSlot>,
 }
 
 impl Context {
-    pub(super) fn new(ui: &SettingsWindow, save: &ConfigSave, actions: &ActionQueue) -> Self {
+    pub(super) fn new(
+        ui: &SettingsWindow,
+        save: &ConfigSave,
+        actions: &ActionQueue,
+        local_slot: Option<LocalModelSlot>,
+    ) -> Self {
         Self {
             ui: ui.as_weak(),
             save: save.clone(),
             actions: Rc::clone(actions),
             drafts: Rc::default(),
             probe: Rc::default(),
+            local_slot,
         }
     }
 
@@ -79,9 +87,11 @@ impl Context {
 
     fn publish(&self, before: ActiveModels, banner_message: Option<&'static str>) {
         let change = before.saved(&self.save.config(), banner_message);
-        self.actions
-            .borrow_mut()
-            .push(SettingsAction::Change(change));
+        self.push_action(SettingsAction::Change(change));
+    }
+
+    pub(super) fn push_action(&self, action: SettingsAction) {
+        self.actions.borrow_mut().push(action);
     }
 
     pub(super) fn show_banner_error(ui: &SettingsWindow, err: &ModelEditError) {

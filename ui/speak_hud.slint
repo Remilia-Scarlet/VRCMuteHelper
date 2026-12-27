@@ -160,6 +160,7 @@ export component SpeakHud inherits Window {
 
     in property <string> status-text: "待命";
     in property <int> status-level: 0; // 0=idle(gray), 1=recognizing(green), 2=warn(amber), 3=connecting/err(red)
+    in property <bool> local-model-loading: false;
     in property <string> error-detail: "";
     in-out property <int> footer-hint-index: 0;
     in property <string> mic-name: "";
@@ -196,6 +197,7 @@ export component SpeakHud inherits Window {
     in property <string> clear-hotkey-hint: "";
 
     property <bool> has-translation-target: root.translate-en || root.translate-ja || root.translate-ko;
+    property <string> display-status-text: root.local-model-loading ? "本地模型加载中" : root.status-text;
     property <bool> edit-blocked-by-lock: root.locked && !root.vr-mode;
     property <bool> auto-send-armed: root.editable-mode && root.auto-send && !root.edit-blocked-by-lock && root.preview-text == "";
     property <bool> is-editable: root.editable-mode && !root.edit-blocked-by-lock && (!root.auto-send || root.preview-text == "");
@@ -317,7 +319,8 @@ export component SpeakHud inherits Window {
                             height: 12px;
                             border-radius: 6px;
                             y: (parent.height - self.height) / 2;
-                            background: root.status-level == 1 ? Theme.status-ok
+                            background: root.local-model-loading ? Theme.status-warn
+                                : root.status-level == 1 ? Theme.status-ok
                                 : root.status-level == 2 ? Theme.status-warn
                                 : root.status-level == 3 ? Theme.status-err
                                 : Theme.status-idle;
@@ -327,8 +330,8 @@ export component SpeakHud inherits Window {
                             horizontal-stretch: 1;
                             min-width: 60px;
                             text: root.mic-name != ""
-                                ? ("Speak 窗口 · " + root.status-text + " · " + root.mic-name)
-                                : ("Speak 窗口 · " + root.status-text);
+                                ? ("Speak 窗口 · " + root.display-status-text + " · " + root.mic-name)
+                                : ("Speak 窗口 · " + root.display-status-text);
                             color: Theme.text-primary;
                             font-size: 18px;
                             font-weight: 600;
@@ -502,7 +505,9 @@ export component SpeakHud inherits Window {
 
                     // Upper read-only translation preview pane (only when translation target enabled & non-empty)
                     if root.show-edit-translation-pane : Rectangle {
-                        max-height: Math.max(44px, parent.height * 0.44);
+                        min-height: 36px;
+                        preferred-height: Math.min(trans-col.preferred-height + 12px, Math.max(44px, parent.height * 0.46));
+                        max-height: Math.max(44px, parent.height * 0.46);
                         border-radius: 8px;
                         background: #0d1526cc;
                         border-width: 1px;

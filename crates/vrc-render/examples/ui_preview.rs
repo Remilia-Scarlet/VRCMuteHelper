@@ -25,9 +25,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use vrc_render::{
-    ChatboxPreviewHost, Color, ManagedModelRow, ModelOptionRow, ModelUsageRow, ProviderListItem,
-    SettingsWindowHost, SharedString, SpeakHudHost, SubtitleItem, TranslateHudHost, VecModel,
-    VrcSlintPlatform,
+    ChatboxPreviewHost, Color, LocalModelRow, LocalRuntimeCardData, ManagedModelRow,
+    ModelOptionRow, ModelUsageRow, ProviderListItem, SettingsWindowHost, SharedString,
+    SpeakHudHost, SubtitleItem, TranslateHudHost, VecModel, VrcSlintPlatform,
 };
 
 /// Default output directory (already ignored by `.gitignore` under `/target/`).
@@ -90,6 +90,13 @@ const SCENES: &[SceneSpec] = &[
         default_w: 840,
         default_h: 720,
         description: "控制台 - 服务商与模型管理弹窗（自定义服务商与添加模型表单）",
+    },
+    SceneSpec {
+        name: "settings_local_models",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 本地模型管理弹窗（离线下载进度、硬件档位与引擎释放）",
     },
     SceneSpec {
         name: "settings_audio",
@@ -176,6 +183,13 @@ const SCENES: &[SceneSpec] = &[
         description: "Speak 悬浮窗 - 桌面标准宽度（草稿编辑 + 实时译文 + 语言开关）",
     },
     SceneSpec {
+        name: "speak_local_loading",
+        group: "speak",
+        default_w: 840,
+        default_h: 350,
+        description: "Speak 悬浮窗 - 本地模型加载中顶部提示条",
+    },
+    SceneSpec {
         name: "speak_narrow",
         group: "speak",
         default_w: 540,
@@ -202,6 +216,13 @@ const SCENES: &[SceneSpec] = &[
         default_w: 960,
         default_h: 540,
         description: "Translate 实时翻译字幕窗口（同传模式：多说话人 + 原文/译文）",
+    },
+    SceneSpec {
+        name: "translate_hud_local_loading",
+        group: "translate",
+        default_w: 960,
+        default_h: 540,
+        description: "Translate 实时翻译字幕窗口 - 本地模型加载中顶部提示条",
     },
     SceneSpec {
         name: "translate_hud_cascade",
@@ -564,15 +585,27 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                     id: "bailian".into(),
                     name: "阿里百炼".into(),
                     is_bailian: true,
+                    is_local: false,
                     ready: false,
                     enabled: true,
                     model_count: 7,
                     status_hint: "待填 Key".into(),
                 },
                 ProviderListItem {
+                    id: "local".into(),
+                    name: "本地模型".into(),
+                    is_bailian: false,
+                    is_local: true,
+                    ready: false,
+                    enabled: true,
+                    model_count: 0,
+                    status_hint: "未下载".into(),
+                },
+                ProviderListItem {
                     id: "openai-1".into(),
                     name: "我的中转站".into(),
                     is_bailian: false,
+                    is_local: false,
                     ready: true,
                     enabled: true,
                     model_count: 2,
@@ -634,6 +667,115 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 .expect("render settings_model_manager_bailian")
                 .to_vec()
         }
+        "settings_local_models" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_show_model_manager_dialog(true);
+            let providers = Rc::new(VecModel::from(vec![
+                ProviderListItem {
+                    id: "bailian".into(),
+                    name: "阿里百炼".into(),
+                    is_bailian: true,
+                    is_local: false,
+                    ready: true,
+                    enabled: true,
+                    model_count: 7,
+                    status_hint: "已就绪".into(),
+                },
+                ProviderListItem {
+                    id: "local".into(),
+                    name: "本地模型".into(),
+                    is_bailian: false,
+                    is_local: true,
+                    ready: true,
+                    enabled: true,
+                    model_count: 1,
+                    status_hint: "已就绪".into(),
+                },
+                ProviderListItem {
+                    id: "openai-1".into(),
+                    name: "我的中转站".into(),
+                    is_bailian: false,
+                    is_local: false,
+                    ready: true,
+                    enabled: true,
+                    model_count: 2,
+                    status_hint: "已就绪".into(),
+                },
+            ]));
+            host.ui.set_mgr_providers(providers.into());
+            host.ui.set_mgr_selected_provider_id("local".into());
+            host.ui.set_mgr_provider_name("本地模型".into());
+            host.ui.set_mgr_provider_is_bailian(false);
+            host.ui.set_mgr_provider_is_local(true);
+            host.ui.set_mgr_provider_ready(true);
+            host.ui.set_local_llama_card(LocalRuntimeCardData {
+                status_text: "翻译引擎：已就绪（待命，不占用内存与显存）".into(),
+                running: false,
+                installed: true,
+                invalid: false,
+                downloading: false,
+                progress: 0.0,
+                hint_text: "".into(),
+            });
+            host.ui.set_local_sherpa_card(LocalRuntimeCardData {
+                status_text: "语音引擎：运行中（Fun-ASR-Nano (INT8) · 127.0.0.1:54321）".into(),
+                running: true,
+                installed: true,
+                invalid: false,
+                downloading: false,
+                progress: 0.0,
+                hint_text: "".into(),
+            });
+            host.ui.set_local_download_source(0);
+            host.ui.set_local_hardware_profile(0);
+            host.ui.set_local_storage_dir("D:\\AI\\VRCMuteHelper\\local-models".into());
+            let local_rows = Rc::new(VecModel::from(vec![
+                LocalModelRow {
+                    id: "sherpa-sensevoice-small-int8".into(),
+                    display_name: "SenseVoice Small 极速版 (INT8)".into(),
+                    capability: 0,
+                    capability_label: "语音识别".into(),
+                    size_text: "228 MB".into(),
+                    hardware_hint: "纯 CPU 秒出".into(),
+                    description: "中英日韩粤 5 语种极速识别，低配机首选".into(),
+                    installed: true,
+                    downloading: false,
+                    progress: 0.0,
+                    status_text: "".into(),
+                },
+                LocalModelRow {
+                    id: "sherpa-funasr-nano-int8".into(),
+                    display_name: "Fun-ASR-Nano (INT8)".into(),
+                    capability: 0,
+                    capability_label: "语音识别".into(),
+                    size_text: "820 MB".into(),
+                    hardware_hint: "纯 CPU 运行 · 中高配流畅".into(),
+                    description: "推荐 · 31 语种 + 中文方言口音，背景噪音抗干扰强".into(),
+                    installed: false,
+                    downloading: true,
+                    progress: 0.62,
+                    status_text: "下载模型 [魔搭社区] 508.4 MB / 820.0 MB (62%) · 28.6 MB/s".into(),
+                },
+                LocalModelRow {
+                    id: "qwen3-1.7b-q4".into(),
+                    display_name: "Qwen3 1.7B (Q4)".into(),
+                    capability: 1,
+                    capability_label: "翻译".into(),
+                    size_text: "1.08 GB".into(),
+                    hardware_hint: "CPU可跑，GPU秒出".into(),
+                    description: "推荐 · 中英日韩通用意译，自动关闭思考模式".into(),
+                    installed: true,
+                    downloading: false,
+                    progress: 0.0,
+                    status_text: "".into(),
+                },
+            ]));
+            host.ui.set_local_models(local_rows.into());
+            host.surface
+                .render_if_needed()
+                .expect("render settings_local_models")
+                .to_vec()
+        }
         "settings_model_manager_thirdparty" => {
             let mut host = build_populated_settings(w, h);
             host.ui.set_active_tab(0);
@@ -643,15 +785,27 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                     id: "bailian".into(),
                     name: "阿里百炼".into(),
                     is_bailian: true,
+                    is_local: false,
                     ready: true,
                     enabled: true,
                     model_count: 7,
                     status_hint: "已就绪".into(),
                 },
                 ProviderListItem {
+                    id: "local".into(),
+                    name: "本地模型".into(),
+                    is_bailian: false,
+                    is_local: true,
+                    ready: false,
+                    enabled: true,
+                    model_count: 0,
+                    status_hint: "未下载".into(),
+                },
+                ProviderListItem {
                     id: "openai-1".into(),
                     name: "我的中转站".into(),
                     is_bailian: false,
+                    is_local: false,
                     ready: true,
                     enabled: true,
                     model_count: 2,
@@ -661,6 +815,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                     id: "groq-1".into(),
                     name: "Groq".into(),
                     is_bailian: false,
+                    is_local: false,
                     ready: false,
                     enabled: true,
                     model_count: 1,
@@ -869,10 +1024,19 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 .expect("render settings_config_tooltip")
                 .to_vec()
         }
-        "speak_desktop" | "speak_narrow" => {
+        "speak_desktop" | "speak_narrow" | "speak_local_loading" => {
             let mut host = SpeakHudHost::new(w, h).expect("create SpeakHudHost");
-            host.ui.set_status_text("识别中".into());
+            host.ui.set_status_text(
+                if name == "speak_local_loading" {
+                    "监听中"
+                } else {
+                    "识别中"
+                }
+                .into(),
+            );
             host.ui.set_status_level(1);
+            host.ui
+                .set_local_model_loading(name == "speak_local_loading");
             host.ui.set_mic_name("Steam Streaming Microphone".into());
             host.ui.set_vad_active(true);
             let bars = Rc::new(VecModel::from(vec![
@@ -936,8 +1100,13 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 .expect("render speak_vr_keyboard")
                 .to_vec()
         }
-        "translate_hud" | "translate_hud_tip2" | "translate_hud_error" => {
+        "translate_hud"
+        | "translate_hud_tip2"
+        | "translate_hud_error"
+        | "translate_hud_local_loading" => {
             let mut host = TranslateHudHost::new(w, h).expect("create TranslateHudHost");
+            host.ui
+                .set_local_model_loading(name == "translate_hud_local_loading");
             if name == "translate_hud_error" {
                 host.ui.set_status_text("权限/余额异常".into());
                 host.ui.set_status_level(3);

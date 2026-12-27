@@ -16,6 +16,8 @@ pub enum ProviderPreset {
     Groq,
     /// Deepgram official live streaming ASR (`wss://api.deepgram.com/v1/listen`, Nova-3).
     Deepgram,
+    /// Built-in offline local models managed by VRCMuteHelper (no API key required).
+    Local,
     /// Generic custom third-party provider.
     Custom,
 }
@@ -29,6 +31,7 @@ impl ProviderPreset {
             Self::DeepSeek => "DeepSeek 官方",
             Self::Groq => "Groq（高速 Whisper）",
             Self::Deepgram => "Deepgram（流式识别）",
+            Self::Local => "本地模型（离线免费）",
             Self::Custom => "自定义服务商",
         }
     }
@@ -41,6 +44,7 @@ impl ProviderPreset {
             Self::DeepSeek => "https://api.deepseek.com/v1",
             Self::Groq => "https://api.groq.com/openai/v1",
             Self::Deepgram => DEEPGRAM_LISTEN_WS_URL,
+            Self::Local => crate::local_models::DEFAULT_LOCAL_BASE_URL,
             Self::Custom => "",
         }
     }
@@ -52,6 +56,7 @@ impl ProviderPreset {
             "deepseek" => Self::DeepSeek,
             "groq" => Self::Groq,
             "deepgram" => Self::Deepgram,
+            "local" => Self::Local,
             "custom" => Self::Custom,
             _ => Self::OpenAiCompatible,
         }
@@ -65,6 +70,7 @@ impl ProviderPreset {
             Self::DeepSeek => "deepseek",
             Self::Groq => "groq",
             Self::Deepgram => "deepgram",
+            Self::Local => "local",
             Self::Custom => "custom",
         }
     }
@@ -84,6 +90,19 @@ impl ProviderConfig {
         }
     }
 
+    /// Construct the default built-in offline local model provider (pinned at index 1).
+    pub fn default_local() -> Self {
+        Self {
+            id: crate::local_models::LOCAL_PROVIDER_ID.to_string(),
+            name: "本地模型".to_string(),
+            preset: ProviderPreset::Local,
+            enabled: true,
+            base_url: crate::local_models::DEFAULT_LOCAL_BASE_URL.to_string(),
+            api_key: String::new(),
+            models: Vec::new(),
+        }
+    }
+
     /// Create a new third-party provider seeded with sensible defaults for `preset`.
     ///
     /// Official fixed-catalog providers (`Bailian`, `DeepSeek`, `Groq`, `Deepgram`) are seeded
@@ -100,6 +119,7 @@ impl ProviderConfig {
                 ProviderPreset::DeepSeek => "DeepSeek".to_string(),
                 ProviderPreset::Groq => "Groq".to_string(),
                 ProviderPreset::Deepgram => "Deepgram".to_string(),
+                ProviderPreset::Local => "本地模型".to_string(),
                 ProviderPreset::Custom => "自定义服务商".to_string(),
             });
 
@@ -153,7 +173,9 @@ impl ProviderConfig {
             ],
             // Generic relays and custom gateways have no guaranteed model catalog;
             // keep them empty so users add or fetch only models their endpoint supports.
-            ProviderPreset::OpenAiCompatible | ProviderPreset::Custom => Vec::new(),
+            ProviderPreset::OpenAiCompatible | ProviderPreset::Custom | ProviderPreset::Local => {
+                Vec::new()
+            }
         };
 
         Self {

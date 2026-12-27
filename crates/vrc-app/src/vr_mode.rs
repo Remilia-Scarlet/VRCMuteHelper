@@ -14,6 +14,7 @@ use crate::config_save::ConfigSave;
 use crate::hud_layout::{
     maybe_resize_speak_surface_for_layout, settings_pose_from_cfg, LIVE_RESIZE_INTERVAL,
 };
+use crate::local_lifecycle::LocalHudLifecycle;
 use crate::speak_session::SpeakController;
 use crate::translate_session::TranslateController;
 #[cfg(windows)]
@@ -53,6 +54,7 @@ struct VrLoop<'a> {
     signals: HudSignals,
     speak_ctrl: &'a mut SpeakController,
     translate_ctrl: &'a mut TranslateController,
+    local_lifecycle: LocalHudLifecycle,
     #[cfg(windows)]
     desktop_settings: DesktopSettingsHost,
     vr: SteamVrRuntime,
@@ -103,6 +105,7 @@ impl<'a> VrLoop<'a> {
             signals,
             speak_ctrl,
             translate_ctrl,
+            local_lifecycle,
             #[cfg(windows)]
             desktop_settings,
         } = session;
@@ -154,6 +157,7 @@ impl<'a> VrLoop<'a> {
             signals,
             speak_ctrl,
             translate_ctrl,
+            local_lifecycle,
             #[cfg(windows)]
             desktop_settings,
             vr,
@@ -310,6 +314,13 @@ impl<'a> VrLoop<'a> {
         if cur_translate != self.applied_translate_vis {
             self.sync_translate_visibility(cur_speak, cur_translate)?;
         }
+        self.local_lifecycle.sync(
+            &self.config_save.config(),
+            cur_speak,
+            cur_translate,
+            &self.speak_hud,
+            &self.translate_hud,
+        );
         self.translate_ctrl.set_listening(cur_translate);
         self.translate_ctrl.poll_ui(&self.translate_hud);
         #[cfg(windows)]

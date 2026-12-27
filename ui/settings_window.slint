@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { SidebarNavItem, ActionButton, ScrollbarTrack } from "components/settings_controls.slint";
 import { ModelsPage } from "settings/models_page.slint";
-import { ModelOptionRow, ProviderListItem, ManagedModelRow } from "settings/model_types.slint";
+import { ModelOptionRow, ProviderListItem, ManagedModelRow, LocalModelRow, LocalRuntimeCardData } from "settings/model_types.slint";
 import { ModelManagerDialog } from "settings/model_manager_dialog.slint";
 import { AudioPage } from "settings/audio_page.slint";
 import { VrPage } from "settings/vr_page.slint";
@@ -14,7 +14,7 @@ import { UpdateDialog } from "settings/update_dialog.slint";
 import { UsageDetailsDialog, ModelUsageRow } from "settings/usage_details_dialog.slint";
 import { MarkdownBlockItem } from "components/markdown_view.slint";
 
-export { ModelUsageRow, ModelOptionRow, ProviderListItem, ManagedModelRow, MarkdownBlockItem }
+export { ModelUsageRow, ModelOptionRow, ProviderListItem, ManagedModelRow, LocalModelRow, LocalRuntimeCardData, MarkdownBlockItem }
 
 export component SettingsWindow inherits Window {
     title: "VRCMuteHelper 控制台";
@@ -110,6 +110,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> mgr-show-add-provider-menu: false;
     in-out property <string> mgr-provider-name: "";
     in property <bool> mgr-provider-is-bailian: true;
+    in property <bool> mgr-provider-is-local: false;
     in property <bool> mgr-provider-ready: false;
     in-out property <bool> mgr-provider-enabled: true;
     in-out property <string> mgr-provider-base-url: "";
@@ -138,6 +139,33 @@ export component SettingsWindow inherits Window {
     in-out property <bool> mgr-editor-disable-thinking: true;
     in-out property <bool> mgr-editor-show-advanced: false;
     in-out property <string> mgr-editor-error: "";
+
+    // Local offline models panel state (rendered inside ModelManagerDialog when "local" is selected)
+    in property <LocalRuntimeCardData> local-llama-card: {
+        status-text: "推理引擎：未下载（首次下载模型时自动获取）",
+        running: false,
+        installed: false,
+        invalid: false,
+        downloading: false,
+        progress: 0.0,
+        hint-text: "",
+    };
+    in property <LocalRuntimeCardData> local-sherpa-card: {
+        status-text: "语音引擎：未安装（缺少 sherpa-onnx）",
+        running: false,
+        installed: false,
+        invalid: false,
+        downloading: false,
+        progress: 0.0,
+        hint-text: "",
+    };
+    in-out property <int> local-download-source: 0;
+    in-out property <int> local-hardware-profile: 0;
+    in property <string> local-storage-dir: "";
+    in property <[LocalModelRow]> local-models: [];
+    in property <string> local-status-text: "";
+    in property <int> local-status-level: 0;
+    in property <int> local-idle-unload-secs: 50;
 
     // Audio & local VAD configuration fields
     in property <[string]> mic-devices <=> audio-page.mic-devices;
@@ -186,6 +214,17 @@ export component SettingsWindow inherits Window {
 
     callback open-bailian-console;
     callback open-model-manager(int);
+    callback local-download-source-changed(int);
+    callback local-hardware-profile-changed(int);
+    callback local-open-storage-dir-clicked;
+    callback local-download-engine-clicked(string);
+    callback local-open-engine-releases-clicked(string);
+    callback local-open-engine-dir-clicked(string);
+    callback local-unload-engine-clicked(string);
+    callback local-refresh-clicked;
+    callback local-download-model-clicked(string);
+    callback local-cancel-download-clicked(string);
+    callback local-delete-model-clicked(string);
     callback apply-quickstart-bailian-key;
     callback select-speak-asr(string);
     callback select-speak-translate(string);
@@ -709,6 +748,7 @@ export component SettingsWindow inherits Window {
         show-add-provider-menu <=> root.mgr-show-add-provider-menu;
         provider-name <=> root.mgr-provider-name;
         provider-is-bailian: root.mgr-provider-is-bailian;
+        provider-is-local: root.mgr-provider-is-local;
         provider-ready: root.mgr-provider-ready;
         provider-enabled <=> root.mgr-provider-enabled;
         provider-base-url <=> root.mgr-provider-base-url;
@@ -755,6 +795,26 @@ export component SettingsWindow inherits Window {
         editor-protocol-changed(pid) => { root.mgr-editor-protocol-changed(pid); }
         save-model-clicked => { root.mgr-save-model-clicked(); }
         cancel-model-edit => { root.mgr-cancel-model-edit(); }
+        local-llama-card: root.local-llama-card;
+        local-sherpa-card: root.local-sherpa-card;
+        local-download-source <=> root.local-download-source;
+        local-hardware-profile <=> root.local-hardware-profile;
+        local-storage-dir: root.local-storage-dir;
+        local-models: root.local-models;
+        local-status-text: root.local-status-text;
+        local-status-level: root.local-status-level;
+        local-idle-unload-secs: root.local-idle-unload-secs;
+        local-download-source-changed(idx) => { root.local-download-source-changed(idx); }
+        local-hardware-profile-changed(idx) => { root.local-hardware-profile-changed(idx); }
+        local-open-storage-dir-clicked => { root.local-open-storage-dir-clicked(); }
+        local-download-engine-clicked(engine) => { root.local-download-engine-clicked(engine); }
+        local-open-engine-releases-clicked(engine) => { root.local-open-engine-releases-clicked(engine); }
+        local-open-engine-dir-clicked(engine) => { root.local-open-engine-dir-clicked(engine); }
+        local-unload-engine-clicked(engine) => { root.local-unload-engine-clicked(engine); }
+        local-refresh-clicked => { root.local-refresh-clicked(); }
+        local-download-model-clicked(id) => { root.local-download-model-clicked(id); }
+        local-cancel-download-clicked(id) => { root.local-cancel-download-clicked(id); }
+        local-delete-model-clicked(id) => { root.local-delete-model-clicked(id); }
         close-requested => { root.mgr-close-requested(); }
     }
 

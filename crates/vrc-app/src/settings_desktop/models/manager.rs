@@ -34,6 +34,8 @@ fn build_provider_list_items(cfg: &AppConfig, drafts: &ManagerDrafts) -> Vec<Pro
                 "已禁用"
             } else if ready {
                 "已就绪"
+            } else if p.is_local() {
+                "未下载"
             } else {
                 "待填 Key"
             };
@@ -41,6 +43,7 @@ fn build_provider_list_items(cfg: &AppConfig, drafts: &ManagerDrafts) -> Vec<Pro
                 id: p.id.as_str().into(),
                 name: display_name.into(),
                 is_bailian: p.is_bailian(),
+                is_local: p.is_local(),
                 ready,
                 enabled: p.enabled,
                 model_count: p.models.len() as i32,
@@ -78,6 +81,7 @@ pub(super) fn populate_manager_ui(
 
     if let Some(p) = cfg.models.provider(target_id) {
         ui.set_mgr_provider_is_bailian(p.is_bailian());
+        ui.set_mgr_provider_is_local(p.is_local());
         ui.set_mgr_provider_ready(p.is_ready());
         if let Some(draft) = drafts.connection.get(target_id) {
             // Restore exact unsaved connection inputs so switching tabs to copy URLs/models
@@ -230,11 +234,23 @@ pub(super) fn bind(ui: &SettingsWindow, ctx: &Context) {
         stash_current_provider_drafts(ui, &ctx.save.config(), &mut ctx.drafts.borrow_mut());
         switch_to(ctx, ui, Some(id.as_str()), ui.get_mgr_cap_filter());
     }));
+    bind_cap_filter(ui, ctx);
+    ui.on_mgr_close_requested(ctx.on(close));
+}
+
+/// Bind `on_mgr_cap_filter_changed` to synchronously refresh either the selected cloud provider's
+/// model list or the embedded local models list within the same UI click event.
+fn bind_cap_filter(ui: &SettingsWindow, ctx: &Context) {
     ui.on_mgr_cap_filter_changed(ctx.on_arg(|ctx, ui, filter| {
+        ui.set_mgr_cap_filter(filter);
         let id = ui.get_mgr_selected_provider_id();
-        if let Some(provider) = ctx.save.config().models.provider(id.as_str()) {
+        let cfg = ctx.save.config();
+        if id.as_str() == vrc_core::LOCAL_PROVIDER_ID {
+            if let Some(slot) = ctx.local_slot.as_ref() {
+                super::local::refresh_models_for_filter(filter, slot);
+            }
+        } else if let Some(provider) = cfg.models.provider(id.as_str()) {
             populate_manager_models_list(ui, provider, filter);
         }
     }));
-    ui.on_mgr_close_requested(ctx.on(close));
 }

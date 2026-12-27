@@ -113,7 +113,7 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
     let config = Rc::new(RefCell::new(cfg));
     let save = ConfigSave::new(config.clone(), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
     assert!(ui.get_has_ready_asr());
     assert_eq!(ui.get_quickstart_bailian_key().as_str(), "legacy-key");
 
@@ -121,11 +121,12 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
     // and add a custom ASR model under it.
     ui.invoke_open_model_manager(-1);
     assert!(ui.get_show_model_manager_dialog());
-    assert_eq!(ui.get_mgr_providers().row_count(), 1);
+    assert_eq!(ui.get_mgr_providers().row_count(), 2);
+    assert_eq!(ui.get_mgr_providers().row_data(1).unwrap().id.as_str(), "local");
     assert_eq!(ui.get_mgr_selected_provider_id().as_str(), "bailian");
 
     ui.invoke_mgr_add_provider_preset("openai_compatible".into());
-    assert_eq!(ui.get_mgr_providers().row_count(), 2);
+    assert_eq!(ui.get_mgr_providers().row_count(), 3);
     let relay_id = ui.get_mgr_selected_provider_id().to_string();
     assert_ne!(relay_id, "bailian");
 
@@ -228,7 +229,8 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
     ui.invoke_mgr_select_provider(relay_id.into());
     ui.invoke_mgr_delete_provider_clicked();
     let after_del = config.borrow().clone();
-    assert_eq!(after_del.models.providers.len(), 1);
+    assert_eq!(after_del.models.providers.len(), 2);
+    assert_eq!(after_del.models.providers[1].id, "local");
     assert_eq!(after_del.models.providers[0].id, "bailian");
     assert!(after_del.models.speak_translate_ref.is_none());
     assert!(after_del.models.translate_cascade_asr_ref.is_none());
@@ -246,7 +248,7 @@ fn model_mode_switch_publishes_legacy_fields_from_the_current_registry() {
     cfg.translate_provider.target_language = "ja".into();
     let save = ConfigSave::new(Rc::new(RefCell::new(cfg)), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
     ui.invoke_select_translate_mode(0);
     ui.invoke_select_translate_mode(0);
     let actions = actions.borrow();
@@ -268,7 +270,7 @@ fn model_noop_submissions_do_not_mask_a_persistence_failure() {
     let ui = &host.ui;
     let save = ConfigSave::new(Rc::default(), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
     ui.set_quickstart_bailian_key("key".into());
     ui.invoke_apply_quickstart_bailian_key();
     actions.borrow_mut().clear();
@@ -302,7 +304,7 @@ fn invalid_model_choices_and_unchanged_forms_never_publish_a_reload() {
     let ui = &host.ui;
     let save = ConfigSave::new(Rc::default(), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
     let before = save.config().clone();
     let reference = before.models.speak_asr_ref.as_deref().unwrap();
     ui.invoke_select_speak_asr(before.models.speak_translate_ref.as_deref().unwrap().into());
@@ -327,7 +329,7 @@ fn quickstart_bailian_key_enables_recommended_models_immediately() {
     let config = Rc::new(RefCell::new(AppConfig::default()));
     let save = ConfigSave::new(config.clone(), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
 
     ui.set_quickstart_bailian_key("  ".into());
     ui.invoke_apply_quickstart_bailian_key();
@@ -375,7 +377,8 @@ fn fetched_models_search_filter_and_bailian_builtin_base_url_work() {
     let config = Rc::new(RefCell::new(AppConfig::default()));
     let save = ConfigSave::new(config.clone(), Default::default());
     let actions = ActionQueue::default();
-    let probe_slot = models::bind(ui, &save, &actions);
+    let models_handle = models::bind(ui, &save, &actions, None);
+    let probe_slot = models_handle.probe_slot();
 
     // Bailian keeps its built-in endpoint even if mgr_provider_base_url is cleared in UI.
     ui.invoke_open_model_manager(-1);
@@ -402,7 +405,7 @@ fn fetched_models_search_filter_and_bailian_builtin_base_url_work() {
             ],
         },
     );
-    models::poll_probe(ui, &probe_slot);
+    models::poll_probe(ui, probe_slot);
     assert_eq!(ui.get_mgr_fetched_total_count(), 4);
     assert_eq!(ui.get_mgr_fetched_models().row_count(), 4);
 
@@ -452,7 +455,7 @@ fn fetched_models_search_filter_and_bailian_builtin_base_url_work() {
             models: many,
         },
     );
-    models::poll_probe(ui, &probe_slot);
+    models::poll_probe(ui, probe_slot);
     assert_eq!(ui.get_mgr_fetched_total_count(), 151);
     assert_eq!(ui.get_mgr_fetched_models().row_count(), 100);
     // Unsaved provider draft (name / base URL / API key) must survive adding or deleting models
@@ -507,7 +510,7 @@ fn closing_model_manager_auto_saves_unsaved_provider_draft() {
     let config = Rc::new(RefCell::new(AppConfig::default()));
     let save = ConfigSave::new(config.clone(), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
 
     ui.invoke_open_model_manager(-1);
     assert!(ui.get_show_model_manager_dialog());
@@ -558,7 +561,7 @@ fn audio_edits_survive_refresh_and_stay_private_until_audio_save() {
     let actions = ActionQueue::default();
     let inputs = Rc::new(RefCell::new(vec!["Mic".into()]));
     let outputs = Rc::new(RefCell::new(vec!["Speaker".into()]));
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
     audio::bind(
         ui,
         &save,
@@ -741,7 +744,7 @@ fn saving_duplicate_model_under_same_provider_and_capability_is_rejected() {
     let config = Rc::new(RefCell::new(AppConfig::default()));
     let save = ConfigSave::new(config.clone(), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
 
     ui.invoke_open_model_manager(-1);
     ui.invoke_mgr_add_provider_preset("deepseek".into());
@@ -826,7 +829,7 @@ fn switching_providers_stages_connection_and_model_editor_drafts() {
     let config = Rc::new(RefCell::new(AppConfig::default()));
     let save = ConfigSave::new(config.clone(), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
 
     ui.invoke_open_model_manager(-1);
 
@@ -922,7 +925,7 @@ fn closing_model_manager_skips_orphaned_drafts_and_saves_only_effective_changes(
         let config = Rc::new(RefCell::new(AppConfig::default()));
         let save = ConfigSave::new(config.clone(), Default::default());
         let actions = ActionQueue::default();
-        models::bind(ui, &save, &actions);
+        models::bind(ui, &save, &actions, None);
         ui.invoke_open_model_manager(-1);
         ui.invoke_mgr_add_provider_preset("custom".into());
         let id = ui.get_mgr_selected_provider_id();
@@ -954,7 +957,7 @@ fn closing_model_manager_auto_saves_staged_drafts_on_non_active_providers() {
     let config = Rc::new(RefCell::new(AppConfig::default()));
     let save = ConfigSave::new(config.clone(), Default::default());
     let actions = ActionQueue::default();
-    models::bind(ui, &save, &actions);
+    models::bind(ui, &save, &actions, None);
 
     ui.invoke_open_model_manager(-1);
     ui.invoke_mgr_add_provider_preset("openai_compatible".into());
@@ -985,4 +988,80 @@ fn closing_model_manager_auto_saves_staged_drafts_on_non_active_providers() {
             ..
         })]
     ));
+}
+
+#[test]
+fn local_refresh_preserves_staged_cloud_drafts_and_publishes_reload_on_disk_change() {
+    use crate::settings_actions::ModelChange;
+    use vrc_core::{LOCAL_PROVIDER_ID, find_local_model_spec, make_model_ref};
+    use vrc_speech::LocalGateway;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "vrc-local-refresh-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let spec = find_local_model_spec("qwen3-1.7b-q4").expect("qwen3-1.7b-q4 spec exists");
+
+    let mut cfg = AppConfig::default();
+    cfg.local_models.storage_dir = temp_dir.to_string_lossy().into_owned();
+    let model_path = cfg.local_models.model_file_path(spec);
+    std::fs::create_dir_all(model_path.parent().unwrap()).expect("create model dir");
+    std::fs::write(&model_path, b"GGUFdummy").expect("write dummy model");
+    cfg.models.sync_local_models(&cfg.local_models);
+    cfg.models.speak_translate_ref = Some(make_model_ref(LOCAL_PROVIDER_ID, spec.id));
+
+    let rt = tokio::runtime::Runtime::new().expect("create tokio runtime");
+    let gw = LocalGateway::start(rt.handle(), cfg.local_models.clone()).expect("start gateway");
+
+    let host = offscreen_settings();
+    let ui = &host.ui;
+    let config = Rc::new(RefCell::new(cfg));
+    let save = ConfigSave::new(config.clone(), Default::default());
+    let actions = ActionQueue::default();
+    let slot = models::LocalModelSlotState::new(gw.clone(), rt.handle().clone());
+    models::bind(ui, &save, &actions, Some(&slot));
+
+    let bailian_status = || {
+        let providers = ui.get_mgr_providers();
+        (0..providers.row_count())
+            .filter_map(|i| providers.row_data(i))
+            .find(|p| p.id.as_str() == "bailian")
+            .map(|p| p.status_hint.to_string())
+            .expect("bailian row present")
+    };
+
+    // Stage an unsaved cloud edit on Bailian, then switch to the Local panel.
+    ui.invoke_open_model_manager(-1);
+    ui.set_mgr_provider_api_key("sk-unsaved-bailian".into());
+    ui.invoke_mgr_select_provider("local".into());
+    assert_eq!(bailian_status(), "已暂存");
+
+    // Delete the model file from disk and click Refresh: staged cloud draft stays visible and
+    // a silent hot-reload action is dispatched with banner_message = None.
+    std::fs::remove_file(&model_path).expect("remove dummy model");
+    actions.borrow_mut().clear();
+    ui.invoke_local_refresh_clicked();
+
+    assert_eq!(bailian_status(), "已暂存");
+    assert!(matches!(
+        actions.borrow().as_slice(),
+        [SettingsAction::Change(SettingsChange::ModelsSaved {
+            mt_change: ModelChange::Reload,
+            banner_message: None,
+            ..
+        })]
+    ));
+
+    // Refreshing again with no further disk change must not emit a spurious reload.
+    actions.borrow_mut().clear();
+    ui.invoke_local_refresh_clicked();
+    assert!(actions.borrow().is_empty());
+    assert_eq!(bailian_status(), "已暂存");
+
+    rt.block_on(gw.shutdown());
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

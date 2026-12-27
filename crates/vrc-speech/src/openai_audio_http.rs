@@ -30,8 +30,10 @@ const MIN_UTTERANCE_PCM_BYTES: usize = 2_560;
 pub struct OpenAiAudioHttpConfig {
     /// Concrete `/audio/transcriptions` endpoint URL.
     pub endpoint_url: String,
-    /// Bearer API key (required for cloud/relay endpoints).
+    /// Bearer API key (required for cloud/relay endpoints; may be blank when `allow_empty_api_key` is set).
     pub api_key: String,
+    /// Permit blank API keys (used by the local loopback gateway).
+    pub allow_empty_api_key: bool,
     /// Wire model ID (e.g. `"whisper-1"`, `"whisper-large-v3-turbo"`).
     pub model_name: String,
     /// Optional ISO-639-1 language hint (only sent when a single hint is configured).
@@ -187,7 +189,7 @@ impl SpeechToTextProvider for OpenAiAudioHttpProvider {
         event_tx: mpsc::Sender<SttProviderEvent>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(), SpeechError> {
-        if self.cfg.api_key.trim().is_empty() {
+        if !self.cfg.allow_empty_api_key && self.cfg.api_key.trim().is_empty() {
             let err = SpeechError::MissingApiKey;
             let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
             return Err(err);
@@ -257,12 +259,13 @@ impl SpeechToTextProvider for OpenAiAudioHttpProvider {
             "Uploading utterance WAV to OpenAI-compatible Audio HTTP endpoint"
         );
 
-        let send_fut = client
+        let mut req = client
             .post(self.cfg.endpoint_url.trim())
-            .bearer_auth(self.cfg.api_key.trim())
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .body(body)
-            .send();
+            .header(reqwest::header::CONTENT_TYPE, content_type);
+        if !self.cfg.api_key.trim().is_empty() {
+            req = req.bearer_auth(self.cfg.api_key.trim());
+        }
+        let send_fut = req.body(body).send();
 
         let resp = tokio::select! {
             biased;
@@ -418,6 +421,7 @@ mod tests {
         let provider = OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
             endpoint_url: "https://api.example.com/v1/audio/transcriptions".into(),
             api_key: String::new(),
+            allow_empty_api_key: false,
             model_name: "whisper-1".into(),
             language_hint: None,
         });
@@ -470,6 +474,7 @@ mod tests {
             let provider = OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
                 endpoint_url: format!("http://{addr}/audio/transcriptions"),
                 api_key: "sk-test".into(),
+                allow_empty_api_key: false,
                 model_name: "whisper-1".into(),
                 language_hint: None,
             });
@@ -512,6 +517,7 @@ mod tests {
         let provider = OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
             endpoint_url: "http://127.0.0.1:9/audio/transcriptions".into(),
             api_key: "sk-test".into(),
+            allow_empty_api_key: false,
             model_name: "whisper-1".into(),
             language_hint: None,
         });

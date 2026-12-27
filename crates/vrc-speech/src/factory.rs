@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
-use vrc_core::{
-    ModelProtocol, ResolvedModel, SpeakProviderConfig, TranslateProviderConfig,
-};
+use vrc_core::{ModelProtocol, ResolvedModel, SpeakProviderConfig, TranslateProviderConfig};
 
 use crate::{
     DashScopeLiveTranslateProvider, DashScopeParaformerProvider, DashScopeTextTranslator,
@@ -88,7 +86,8 @@ pub fn build_stt_provider(
             error: SpeechError::ProviderDisabled(model.provider_name.clone()),
         });
     }
-    if model.api_key.trim().is_empty() {
+    let is_local = model.provider_preset == vrc_core::ProviderPreset::Local;
+    if !is_local && model.api_key.trim().is_empty() {
         return Arc::new(UnconfiguredSttProvider {
             error: SpeechError::MissingApiKey,
         });
@@ -109,6 +108,7 @@ pub fn build_stt_provider(
             Arc::new(OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
                 endpoint_url: model.endpoint_url.clone(),
                 api_key: model.api_key.clone(),
+                allow_empty_api_key: is_local,
                 model_name: model.model_name.clone(),
                 language_hint,
             }))
@@ -128,7 +128,8 @@ pub fn build_stt_provider(
     }
 }
 
-/// Build a streaming [`DashScopeTextTranslator`] for any resolved OpenAI Chat or DashScope MT model.
+/// Build a streaming [`DashScopeTextTranslator`] for any resolved OpenAI Chat or DashScope MT model
+/// (including local models routed through the loopback OpenAI-compatible gateway).
 pub fn build_text_translator(
     resolved: Option<&ResolvedModel>,
     target_language: &str,

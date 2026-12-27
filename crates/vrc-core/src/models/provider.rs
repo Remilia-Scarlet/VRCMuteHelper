@@ -114,14 +114,26 @@ impl ProviderConfig {
         self.id == BAILIAN_PROVIDER_ID || self.preset == ProviderPreset::Bailian
     }
 
+    /// Returns `true` for the built-in offline local model provider.
+    pub fn is_local(&self) -> bool {
+        self.id == crate::local_models::LOCAL_PROVIDER_ID || self.preset == ProviderPreset::Local
+    }
+
     /// Resolve effective API key strictly from persisted config (`self.api_key`).
     pub fn resolve_api_key(&self) -> Option<String> {
         let trimmed = self.api_key.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
-    /// Returns `true` when this provider is enabled and has credentials ready for calls.
+    /// Returns `true` when this provider is enabled and has credentials ready for calls
+    /// (local providers require no API key and are ready whenever enabled with models installed).
     pub fn is_ready(&self) -> bool {
-        self.enabled && self.resolve_api_key().is_some()
+        if !self.enabled {
+            return false;
+        }
+        if self.is_local() {
+            return !self.models.is_empty();
+        }
+        self.resolve_api_key().is_some()
     }
 }

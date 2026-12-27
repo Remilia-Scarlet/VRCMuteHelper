@@ -10,6 +10,11 @@
 //! - [`openai_audio_http`]: Utterance-segmented HTTP multipart `/audio/transcriptions` adapter.
 //! - [`probe`]: Provider connectivity testing and remote `/models` discovery.
 //! - [`proxy`]: Per-endpoint system proxy routing (direct for domestic official APIs).
+//! - [`local_gateway`]: Loopback OpenAI-compatible HTTP gateway backed by local runtimes.
+//! - [`local_runtime`]: Managed `llama-server` lifecycle for local translation models.
+//! - [`local_asr_runtime`]: Managed `sherpa-onnx` lifecycle and WebSocket client for local ASR.
+//! - [`local_download`]: Resumable multi-mirror downloader and archive extractor for runtimes/models.
+//! - `local_process`: Shared [`LocalRuntimeStatus`], loopback port picker, and `ManagedChild` guard.
 //! - `transport`: Explicit cancellation, interruptible WebSocket writes and bounded shutdown.
 
 pub mod dashscope_live_translate;
@@ -17,6 +22,11 @@ pub mod dashscope_paraformer;
 pub mod dashscope_text_translate;
 pub mod deepgram_asr;
 pub mod factory;
+pub mod local_asr_runtime;
+pub mod local_download;
+pub mod local_gateway;
+mod local_process;
+pub mod local_runtime;
 pub mod openai_audio_http;
 pub mod probe;
 pub mod proxy;
@@ -41,6 +51,14 @@ pub use deepgram_asr::{
     DeepgramServerEvent,
 };
 pub use factory::{build_live_translate_provider, build_stt_provider, build_text_translator};
+pub use local_asr_runtime::LocalSherpaManager;
+pub use local_download::{
+    delete_local_model, download_local_model, ensure_llama_runtime, ensure_sherpa_runtime,
+    ExpectedMagic, LocalDownloadProgress, LocalDownloadStage,
+};
+pub use local_gateway::{LocalGateway, DEFAULT_LOCAL_GATEWAY_PORT};
+pub use local_process::LocalRuntimeStatus;
+pub use local_runtime::{LocalLlamaEndpoint, LocalLlamaManager};
 pub use openai_audio_http::{
     build_multipart_transcription_body, parse_transcription_response, pcm16_to_wav,
     OpenAiAudioHttpConfig, OpenAiAudioHttpProvider,

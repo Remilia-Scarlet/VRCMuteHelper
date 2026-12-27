@@ -137,6 +137,8 @@ pub enum ThinkingDisableStyle {
     DashScopeEnableThinking,
     /// Attach `"thinking": { "type": "disabled" }` (DeepSeek official API convention).
     DeepSeekThinkingObject,
+    /// Attach `"chat_template_kwargs": { "enable_thinking": false }` (`llama-server` Qwen3 convention).
+    LlamaCppChatTemplateKwargs,
 }
 
 impl ThinkingDisableStyle {
@@ -150,7 +152,9 @@ impl ThinkingDisableStyle {
             return Self::None;
         }
         let endpoint_lower = resolved.endpoint_url.to_lowercase();
-        if resolved.provider_preset == ProviderPreset::DeepSeek
+        if resolved.provider_preset == ProviderPreset::Local {
+            Self::LlamaCppChatTemplateKwargs
+        } else if resolved.provider_preset == ProviderPreset::DeepSeek
             || endpoint_lower.contains("api.deepseek.com")
         {
             Self::DeepSeekThinkingObject
@@ -255,6 +259,12 @@ pub fn build_translate_request_body_with_thinking(
             ThinkingDisableStyle::DeepSeekThinkingObject => {
                 payload.insert("thinking".to_string(), json!({ "type": "disabled" }));
             }
+            ThinkingDisableStyle::LlamaCppChatTemplateKwargs => {
+                payload.insert(
+                    "chat_template_kwargs".to_string(),
+                    json!({ "enable_thinking": false }),
+                );
+            }
         }
         payload.insert("stream".to_string(), json!(true));
         payload.insert(
@@ -333,7 +343,7 @@ impl DashScopeTextTranslator {
         resolved: &ResolvedModel,
         target_language: &str,
     ) -> Result<Self, SpeechError> {
-        if resolved.api_key.trim().is_empty() {
+        if resolved.provider_preset != ProviderPreset::Local && resolved.api_key.trim().is_empty() {
             return Err(SpeechError::MissingApiKey);
         }
         Self::from_exact_endpoint(
@@ -491,12 +501,11 @@ impl DashScopeTextTranslator {
             recent_context,
         );
 
-        let send_fut = self
-            .client
-            .post(&self.endpoint)
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send();
+        let mut req = self.client.post(&self.endpoint).json(&body);
+        if !self.api_key.trim().is_empty() {
+            req = req.bearer_auth(&self.api_key);
+        }
+        let send_fut = req.send();
 
         let resp = tokio::select! {
             _ = wait_cancelled(&mut cancel) => {

@@ -113,6 +113,10 @@ pub(super) fn stash_current_provider_drafts(
     let Some(provider) = cfg.models.provider(&pid) else {
         return;
     };
+    if provider.is_local() {
+        drafts.remove_provider(&pid);
+        return;
+    }
 
     let conn_draft = capture_connection_draft(ui);
     if connection_draft_differs_raw(&conn_draft, provider) {

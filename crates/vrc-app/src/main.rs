@@ -21,6 +21,7 @@ mod desktop_mode;
 #[cfg(windows)]
 mod desktop_overlay;
 mod hud_layout;
+mod local_lifecycle;
 mod preview;
 mod provider_audio;
 mod session_common;
@@ -47,6 +48,7 @@ use anyhow::Result;
 use config_save::ConfigSave;
 use hud_callbacks::{bind_hud_callbacks, HudSignals};
 use hud_layout::{hud_pixel_size_for_pose, speak_pose_from_cfg, translate_pose_from_cfg};
+use local_lifecycle::LocalHudLifecycle;
 #[cfg(windows)]
 use settings_desktop::DesktopSettingsHost;
 use speak_session::SpeakController;
@@ -58,6 +60,7 @@ use translate_session::TranslateController;
 use vrc_core::{logging, AppConfig, SharedUsageStore, UsageStats};
 use vrc_openvr::{OpenVrError, SteamVrRuntime};
 use vrc_render::{SpeakHudHost, TranslateHudHost, VecModel, VrcSlintPlatform};
+use vrc_speech::LocalGateway;
 
 /// Slint models, callbacks and controllers for one host loop. The runtime and
 /// exit-save guard outlive this bundle, including on early return from a host.
@@ -68,6 +71,7 @@ struct UiSession<'a> {
     signals: HudSignals,
     speak_ctrl: &'a mut SpeakController,
     translate_ctrl: &'a mut TranslateController,
+    local_lifecycle: LocalHudLifecycle,
     #[cfg(windows)]
     desktop_settings: DesktopSettingsHost,
 }
@@ -105,7 +109,10 @@ fn main() -> Result<()> {
     }
 
     let config_path = config_path_result?;
-    let config = Rc::new(RefCell::new(AppConfig::load_or_create(&config_path)?));
+    let mut loaded_cfg = AppConfig::load_or_create(&config_path)?;
+    let local_cfg_snapshot = loaded_cfg.local_models.clone();
+    loaded_cfg.models.sync_local_models(&local_cfg_snapshot);
+    let config = Rc::new(RefCell::new(loaded_cfg));
     info!(path = %config_path.display(), "Loaded VRCMuteHelper config");
     info!(
         host = %config.borrow().osc.host,
@@ -121,6 +128,11 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let usage = SharedUsageStore::open(UsageStats::path_beside_config(&config_path));
+    let local_gateway = LocalGateway::start(runtime.handle(), config.borrow().local_models.clone())?;
+    config
+        .borrow_mut()
+        .models
+        .set_local_base_url(local_gateway.base_url());
     let mut speak = SpeakController::spawn(&config.borrow(), runtime.handle(), usage.clone());
     let mut translate = TranslateController::spawn(
         &config.borrow(),
@@ -135,10 +147,17 @@ fn main() -> Result<()> {
         force_desktop_overlay,
         &mut speak,
         &mut translate,
+        local_gateway.clone(),
+        runtime.handle().clone(),
     );
     // Stop both pipelines even when UI setup or a frame failed.
     let (speak_result, translate_result) =
-        runtime.block_on(async { tokio::join!(speak.shutdown(), translate.shutdown()) });
+        runtime.block_on(async {
+            let (s, t) = tokio::join!(speak.shutdown(), translate.shutdown());
+            local_gateway.shutdown().await;
+            (s, t)
+        });
+    local_gateway.shutdown_blocking();
     result?;
     speak_result?;
     translate_result?;
@@ -152,6 +171,8 @@ fn run_ui(
     force_desktop_overlay: bool,
     speak_ctrl: &mut SpeakController,
     translate_ctrl: &mut TranslateController,
+    local_gateway: LocalGateway,
+    tokio_handle: tokio::runtime::Handle,
 ) -> Result<()> {
     let cur_speak_pose = speak_pose_from_cfg(&config.borrow());
     let cur_translate_pose = translate_pose_from_cfg(&config.borrow());
@@ -204,11 +225,14 @@ fn run_ui(
         &config_save,
         preview_mode,
     );
+    let local_lifecycle = LocalHudLifecycle::new(local_gateway.clone(), tokio_handle.clone());
     #[cfg(windows)]
     let desktop_settings = DesktopSettingsHost::open(
         config_save.clone(),
         Rc::clone(&signals.speak_visible),
         Rc::clone(&signals.translate_visible),
+        local_gateway,
+        tokio_handle,
     )?;
 
     let session = UiSession {
@@ -218,6 +242,7 @@ fn run_ui(
         signals,
         speak_ctrl,
         translate_ctrl,
+        local_lifecycle,
         #[cfg(windows)]
         desktop_settings,
     };

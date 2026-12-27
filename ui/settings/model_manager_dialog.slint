@@ -1,38 +1,7 @@
 import { Theme } from "../theme.slint";
-import { ActionButton, DarkTextField, MaterialCheckBox, ModalOverlay, ScrollbarTrack } from "../components/settings_controls.slint";
-import { ProviderListItem, ManagedModelRow } from "model_types.slint";
-
-component SmallPillButton inherits Rectangle {
-    in property <string> label;
-    in property <bool> active: false;
-    in property <color> active-bg: Theme.accent-primary;
-    in property <color> active-fg: #09101a;
-    callback clicked;
-
-    height: 26px;
-    border-radius: 13px;
-    background: root.active ? root.active-bg : (touch.has-hover ? #25334d : #182235);
-    border-width: 1px;
-    border-color: root.active ? root.active-bg : (touch.has-hover ? Theme.border-active : #2b3a54);
-
-    touch := TouchArea {
-        clicked => { root.clicked(); }
-    }
-
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        alignment: center;
-
-        Text {
-            text: root.label;
-            color: root.active ? root.active-fg : Theme.text-secondary;
-            font-size: 11px;
-            font-weight: 600;
-            vertical-alignment: center;
-        }
-    }
-}
+import { ActionButton, CapabilityFilterBar, DarkTextField, MaterialCheckBox, ModalOverlay, ScrollbarTrack, SmallPillButton } from "../components/settings_controls.slint";
+import { ProviderListItem, ManagedModelRow, LocalModelRow, LocalRuntimeCardData } from "model_types.slint";
+import { LocalModelsPanel } from "local_models_panel.slint";
 
 export component ModelManagerDialog inherits ModalOverlay {
     // Left column: providers
@@ -43,6 +12,7 @@ export component ModelManagerDialog inherits ModalOverlay {
     // Right column: selected provider fields
     in-out property <string> provider-name: "";
     in property <bool> provider-is-bailian: true;
+    in property <bool> provider-is-local: false;
     in property <bool> provider-ready: false;
     in-out property <bool> provider-enabled: true;
     in-out property <string> provider-base-url: "";
@@ -78,6 +48,33 @@ export component ModelManagerDialog inherits ModalOverlay {
     in-out property <bool> editor-show-advanced: false;
     in-out property <string> editor-error: "";
 
+    // Embedded local models panel state (shown when `provider-is-local` is true)
+    in property <LocalRuntimeCardData> local-llama-card: {
+        status-text: "推理引擎：未下载（首次下载模型时自动获取）",
+        running: false,
+        installed: false,
+        invalid: false,
+        downloading: false,
+        progress: 0.0,
+        hint-text: "",
+    };
+    in property <LocalRuntimeCardData> local-sherpa-card: {
+        status-text: "语音引擎：未安装（缺少 sherpa-onnx）",
+        running: false,
+        installed: false,
+        invalid: false,
+        downloading: false,
+        progress: 0.0,
+        hint-text: "",
+    };
+    in-out property <int> local-download-source: 0;
+    in-out property <int> local-hardware-profile: 0;
+    in property <string> local-storage-dir: "";
+    in property <[LocalModelRow]> local-models: [];
+    in property <string> local-status-text: "";
+    in property <int> local-status-level: 0;
+    in property <int> local-idle-unload-secs: 50;
+
     callback select-provider(string);
     callback add-provider-preset(string); // "openai_compatible" | "deepseek" | "groq" | "custom"
     callback save-provider-clicked;
@@ -95,6 +92,17 @@ export component ModelManagerDialog inherits ModalOverlay {
     callback editor-protocol-changed(string);
     callback save-model-clicked;
     callback cancel-model-edit;
+    callback local-download-source-changed(int);
+    callback local-hardware-profile-changed(int);
+    callback local-open-storage-dir-clicked;
+    callback local-download-engine-clicked(string);
+    callback local-open-engine-releases-clicked(string);
+    callback local-open-engine-dir-clicked(string);
+    callback local-unload-engine-clicked(string);
+    callback local-refresh-clicked;
+    callback local-download-model-clicked(string);
+    callback local-cancel-download-clicked(string);
+    callback local-delete-model-clicked(string);
 
     // Scroll the right detail pane so the inline model editor is immediately visible when opened.
     function scroll-to-editor() {
@@ -247,12 +255,7 @@ export component ModelManagerDialog inherits ModalOverlay {
 
                                 Rectangle { height: 1px; background: #1f2b40; }
 
-                                Text {
-                                    text: "本地模型（即将支持）";
-                                    color: Theme.text-muted;
-                                    font-size: 11px;
-                                    horizontal-alignment: center;
-                                }
+                                // Built-in local models are pinned directly in the left provider list.
                             }
                         }
 
@@ -331,20 +334,20 @@ export component ModelManagerDialog inherits ModalOverlay {
                                                     }
                                                 }
 
-                                                if p.is-bailian : Rectangle {
+                                                if p.is-bailian || p.is-local : Rectangle {
                                                     height: 18px;
                                                     y: (parent.height - self.height) / 2;
                                                     border-radius: 9px;
-                                                    background: #17364e;
+                                                    background: p.is-local ? #14332a : #17364e;
                                                     border-width: 1px;
-                                                    border-color: #38bdf866;
+                                                    border-color: p.is-local ? #22c55e66 : #38bdf866;
 
                                                     HorizontalLayout {
                                                         padding-left: 6px;
                                                         padding-right: 6px;
                                                         Text {
                                                             text: "推荐";
-                                                            color: #7dd3fc;
+                                                            color: p.is-local ? #86efac : #7dd3fc;
                                                             font-size: 10px;
                                                             font-weight: 700;
                                                             vertical-alignment: center;
@@ -376,12 +379,39 @@ export component ModelManagerDialog inherits ModalOverlay {
                     }
                 }
 
-                // Right Detail Pane (Scrollable)
+                // Right Detail Pane (Local panel when "local" is selected, otherwise scrollable cloud pane)
                 detail-box := Rectangle {
                     horizontal-stretch: 1;
                     clip: true;
 
+                    if root.provider-is-local : LocalModelsPanel {
+                        llama-card: root.local-llama-card;
+                        sherpa-card: root.local-sherpa-card;
+                        download-source <=> root.local-download-source;
+                        hardware-profile <=> root.local-hardware-profile;
+                        storage-dir: root.local-storage-dir;
+                        models: root.local-models;
+                        cap-filter <=> root.cap-filter;
+                        status-text: root.local-status-text;
+                        status-level: root.local-status-level;
+                        idle-unload-secs: root.local-idle-unload-secs;
+
+                        cap-filter-changed(cap) => { root.cap-filter-changed(cap); }
+                        download-source-changed(idx) => { root.local-download-source-changed(idx); }
+                        hardware-profile-changed(idx) => { root.local-hardware-profile-changed(idx); }
+                        open-storage-dir-clicked => { root.local-open-storage-dir-clicked(); }
+                        download-engine-clicked(engine) => { root.local-download-engine-clicked(engine); }
+                        open-engine-releases-clicked(engine) => { root.local-open-engine-releases-clicked(engine); }
+                        open-engine-dir-clicked(engine) => { root.local-open-engine-dir-clicked(engine); }
+                        unload-engine-clicked(engine) => { root.local-unload-engine-clicked(engine); }
+                        refresh-clicked => { root.local-refresh-clicked(); }
+                        download-model-clicked(id) => { root.local-download-model-clicked(id); }
+                        cancel-download-clicked(id) => { root.local-cancel-download-clicked(id); }
+                        delete-model-clicked(id) => { root.local-delete-model-clicked(id); }
+                    }
+
                     detail-flick := Flickable {
+                        visible: !root.provider-is-local;
                         x: 0px;
                         y: 0px;
                         width: parent.width - 14px;
@@ -713,7 +743,7 @@ export component ModelManagerDialog inherits ModalOverlay {
                                                     }
                                                 }
 
-                                                ScrollbarTrack {
+                                                if !root.provider-is-local : ScrollbarTrack {
                                                     x: parent.width - 10px;
                                                     y: 0px;
                                                     height: parent.height;
@@ -732,42 +762,9 @@ export component ModelManagerDialog inherits ModalOverlay {
                                 spacing: 8px;
                                 alignment: space-between;
 
-                                HorizontalLayout {
-                                    spacing: 5px;
-                                    alignment: start;
-
-                                    SmallPillButton {
-                                        label: "全部";
-                                        active: root.cap-filter == -1;
-                                        clicked => {
-                                            root.cap-filter = -1;
-                                            root.cap-filter-changed(-1);
-                                        }
-                                    }
-                                    SmallPillButton {
-                                        label: "语音识别";
-                                        active: root.cap-filter == 0;
-                                        clicked => {
-                                            root.cap-filter = 0;
-                                            root.cap-filter-changed(0);
-                                        }
-                                    }
-                                    SmallPillButton {
-                                        label: "翻译";
-                                        active: root.cap-filter == 1;
-                                        clicked => {
-                                            root.cap-filter = 1;
-                                            root.cap-filter-changed(1);
-                                        }
-                                    }
-                                    SmallPillButton {
-                                        label: "同传";
-                                        active: root.cap-filter == 2;
-                                        clicked => {
-                                            root.cap-filter = 2;
-                                            root.cap-filter-changed(2);
-                                        }
-                                    }
+                                CapabilityFilterBar {
+                                    cap-filter <=> root.cap-filter;
+                                    cap-filter-changed(cap) => { root.cap-filter-changed(cap); }
                                 }
 
                                 ActionButton {
@@ -1126,7 +1123,7 @@ export component ModelManagerDialog inherits ModalOverlay {
                         }
                     }
 
-                    ScrollbarTrack {
+                    if !root.provider-is-local : ScrollbarTrack {
                         x: parent.width - 10px;
                         y: 4px;
                         height: parent.height - 8px;

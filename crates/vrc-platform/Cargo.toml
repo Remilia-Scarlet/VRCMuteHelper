@@ -10,7 +10,12 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [features]
 default = []
-process = ["windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_Threading"]
+process = [
+    "windows/Win32_Security",
+    "windows/Win32_System_Diagnostics_ToolHelp",
+    "windows/Win32_System_JobObjects",
+    "windows/Win32_System_Threading",
+]
 clipboard = [
     "windows/Win32_System_DataExchange",
     "windows/Win32_System_Memory",

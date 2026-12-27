@@ -1,0 +1,628 @@
+import { Theme } from "../theme.slint";
+import { ActionButton, CapabilityFilterBar, ScrollbarTrack } from "../components/settings_controls.slint";
+import { LocalModelRow, LocalRuntimeCardData } from "model_types.slint";
+
+component LocalRuntimeCard inherits Rectangle {
+    in property <LocalRuntimeCardData> card;
+
+    callback download-clicked;
+    callback open-releases-clicked;
+    callback open-dir-clicked;
+    callback unload-clicked;
+
+    border-radius: 6px;
+    background: #0d1320;
+    border-width: 1px;
+    border-color: root.card.invalid ? #ef444477
+        : (root.card.running ? #22c55e66
+        : (root.card.installed ? #22c55e44 : Theme.border-color));
+
+    VerticalLayout {
+        padding: 9px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 7px;
+
+        // Row 1: full-width status line so long model names & ports never elide.
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                y: 5px;
+                border-radius: 4px;
+                background: root.card.invalid ? Theme.status-err
+                    : (root.card.running || root.card.installed ? Theme.status-ok : Theme.status-warn);
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.card.status-text;
+                color: root.card.invalid ? #fda4af
+                    : (root.card.running || root.card.installed ? #86efac : Theme.text-secondary);
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        // Row 2: dedicated action bar with generous widths so button labels never truncate.
+        HorizontalLayout {
+            padding-left: 15px;
+            spacing: 6px;
+            alignment: start;
+
+            if !root.card.installed : ActionButton {
+                width: root.card.downloading ? 56px : 76px;
+                height: 26px;
+                label: root.card.downloading ? "取消" : "自动下载";
+                base-color: root.card.downloading ? #3a231c : Theme.accent-primary;
+                hover-color: root.card.downloading ? #4f2f25 : Theme.accent-primary-hover;
+                label-color: root.card.downloading ? #fca5a5 : #09101a;
+                clicked => { root.download-clicked(); }
+            }
+
+            ActionButton {
+                width: 76px;
+                height: 26px;
+                label: "手动下载";
+                clicked => { root.open-releases-clicked(); }
+            }
+
+            ActionButton {
+                width: 76px;
+                height: 26px;
+                label: "引擎目录";
+                clicked => { root.open-dir-clicked(); }
+            }
+
+            if root.card.running : ActionButton {
+                width: 112px;
+                height: 26px;
+                label: "释放内存/显存";
+                base-color: #3a231c;
+                hover-color: #4f2f25;
+                label-color: #fca5a5;
+                clicked => { root.unload-clicked(); }
+            }
+        }
+
+        if root.card.downloading : Rectangle {
+            height: 5px;
+            border-radius: 3px;
+            background: #1b2538;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                height: parent.height;
+                width: parent.width * max(0.02, min(1.0, root.card.progress));
+                border-radius: 3px;
+                background: Theme.accent-primary;
+            }
+        }
+
+        if (!root.card.installed || root.card.invalid) && root.card.hint-text != "" : Text {
+            text: root.card.hint-text;
+            color: root.card.invalid ? #fda4af : Theme.text-muted;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component LocalSegmentItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked;
+
+    horizontal-stretch: 1;
+    height: 26px;
+    border-radius: 5px;
+    background: root.active ? #1c324a : (touch.has-hover ? #182336 : transparent);
+    border-width: 1px;
+    border-color: root.active ? Theme.accent-primary : transparent;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        x: 6px;
+        y: 0px;
+        width: parent.width - 12px;
+        height: parent.height;
+        text: root.label;
+        color: root.active ? #7dd3fc : Theme.text-secondary;
+        font-size: 12px;
+        font-weight: root.active ? 700 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+/// Embedded right-hand detail panel rendered inside `ModelManagerDialog` when the pinned
+/// `"local"` provider is selected.
+export component LocalModelsPanel inherits Rectangle {
+    in property <LocalRuntimeCardData> llama-card: {
+        status-text: "翻译引擎：未安装（llama-server）",
+        running: false,
+        installed: false,
+        invalid: false,
+        downloading: false,
+        progress: 0.0,
+        hint-text: "",
+    };
+    in property <LocalRuntimeCardData> sherpa-card: {
+        status-text: "语音引擎：未安装（sherpa-onnx）",
+        running: false,
+        installed: false,
+        invalid: false,
+        downloading: false,
+        progress: 0.0,
+        hint-text: "",
+    };
+    in-out property <int> download-source: 0;   // 0=Auto, 1=ModelScope, 2=HuggingFace
+    in-out property <int> hardware-profile: 0;  // 0=CpuSafe, 1=Balanced, 2=GpuVulkan
+    in property <string> storage-dir: "";
+    in property <[LocalModelRow]> models: [];
+    in-out property <int> cap-filter: -1; // -1=全部, 0=语音识别, 1=翻译, 2=同传
+    in property <string> status-text: "";
+    in property <int> status-level: 0; // 0=neutral, 1=ok, 3=err
+    in property <int> idle-unload-secs: 50;
+
+    callback cap-filter-changed(int);
+    callback download-source-changed(int);
+    callback hardware-profile-changed(int);
+    callback open-storage-dir-clicked;
+    callback download-engine-clicked(string);      // "llama" | "sherpa"
+    callback open-engine-releases-clicked(string); // "llama" | "sherpa"
+    callback open-engine-dir-clicked(string);      // "llama" | "sherpa"
+    callback unload-engine-clicked(string);        // "llama" | "sherpa"
+    callback refresh-clicked;
+    callback download-model-clicked(string);
+    callback cancel-download-clicked(string);
+    callback delete-model-clicked(string);
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        // Top callout + Refresh button
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+
+                Text {
+                    text: "本地离线模型（零费用 · 免 API Key）";
+                    color: Theme.text-primary;
+                    font-size: 14px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: "从公开免费源一键下载引擎与权重，下载完成后自动加入语音识别与翻译模型列表";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+
+            ActionButton {
+                width: 58px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                label: "刷新";
+                clicked => { root.refresh-clicked(); }
+            }
+        }
+
+        // Scrollable main body (runtime cards + settings + filter + model list)
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            body-flick := Flickable {
+                x: 0px;
+                y: 0px;
+                width: parent.width - 12px;
+                height: parent.height;
+                content-width: self.width;
+                content-height: body-col.preferred-height + 6px;
+
+                body-col := VerticalLayout {
+                    width: body-flick.width;
+                    spacing: 9px;
+
+                    // Translation runtime card (llama-server)
+                    LocalRuntimeCard {
+                        card: root.llama-card;
+                        download-clicked => { root.download-engine-clicked("llama"); }
+                        open-releases-clicked => { root.open-engine-releases-clicked("llama"); }
+                        open-dir-clicked => { root.open-engine-dir-clicked("llama"); }
+                        unload-clicked => { root.unload-engine-clicked("llama"); }
+                    }
+
+                    // ASR runtime card (sherpa-onnx)
+                    LocalRuntimeCard {
+                        card: root.sherpa-card;
+                        download-clicked => { root.download-engine-clicked("sherpa"); }
+                        open-releases-clicked => { root.open-engine-releases-clicked("sherpa"); }
+                        open-dir-clicked => { root.open-engine-dir-clicked("sherpa"); }
+                        unload-clicked => { root.unload-engine-clicked("sherpa"); }
+                    }
+
+                    // Mirror, Hardware & Storage settings card
+                    Rectangle {
+                        border-radius: 6px;
+                        background: #0f1625;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    width: 78px;
+                                    text: "下载源";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: #0a0f1a;
+                                    border-width: 1px;
+                                    border-color: #25334a;
+
+                                    HorizontalLayout {
+                                        padding: 3px;
+                                        spacing: 4px;
+
+                                        LocalSegmentItem {
+                                            label: "自动(优先魔搭)";
+                                            active: root.download-source == 0;
+                                            clicked => { root.download-source-changed(0); }
+                                        }
+
+                                        LocalSegmentItem {
+                                            label: "魔搭直连";
+                                            active: root.download-source == 1;
+                                            clicked => { root.download-source-changed(1); }
+                                        }
+
+                                        LocalSegmentItem {
+                                            label: "Hugging Face";
+                                            active: root.download-source == 2;
+                                            clicked => { root.download-source-changed(2); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    width: 78px;
+                                    text: "翻译模型设置";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: #0a0f1a;
+                                    border-width: 1px;
+                                    border-color: #25334a;
+
+                                    HorizontalLayout {
+                                        padding: 3px;
+                                        spacing: 4px;
+
+                                        LocalSegmentItem {
+                                            label: "纯 CPU(推荐)";
+                                            active: root.hardware-profile == 0;
+                                            clicked => { root.hardware-profile-changed(0); }
+                                        }
+
+                                        LocalSegmentItem {
+                                            label: "一半参数上GPU";
+                                            active: root.hardware-profile == 1;
+                                            clicked => { root.hardware-profile-changed(1); }
+                                        }
+
+                                        LocalSegmentItem {
+                                            label: "所有参数上GPU";
+                                            active: root.hardware-profile == 2;
+                                            clicked => { root.hardware-profile-changed(2); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    width: 78px;
+                                    text: "存储目录";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 30px;
+                                    border-radius: 6px;
+                                    background: #0a0f1a;
+                                    border-width: 1px;
+                                    border-color: #25334a;
+
+                                    Text {
+                                        x: 10px;
+                                        y: 0px;
+                                        width: parent.width - 20px;
+                                        height: parent.height;
+                                        text: root.storage-dir;
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                ActionButton {
+                                    width: 76px;
+                                    height: 30px;
+                                    label: "打开目录";
+                                    clicked => { root.open-storage-dir-clicked(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Capability filter pills (shared component with cloud provider model list)
+                    CapabilityFilterBar {
+                        cap-filter <=> root.cap-filter;
+                        cap-filter-changed(cap) => { root.cap-filter-changed(cap); }
+                    }
+
+                    // Curated local model cards (inside body-col)
+                    if root.models.length == 0 : Rectangle {
+                        height: 68px;
+                        border-radius: 7px;
+                        background: #0d1320;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+
+                        Text {
+                            x: 12px;
+                            y: 0px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            text: root.cap-filter == 2
+                                ? "当前暂无本地端到端同传模型（可使用「先转文字后翻译」级联本地语音识别 + 本地翻译）"
+                                : "当前分类下暂无可用的本地模型";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    for item in root.models : Rectangle {
+                        border-radius: 7px;
+                        background: #0d1320;
+                        border-width: 1px;
+                        border-color: item.installed ? #22c55e55
+                            : (item.downloading ? #38bdf877 : Theme.border-color);
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+
+                                        Rectangle {
+                                            height: 19px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 4px;
+                                            background: item.capability == 0 ? #153147
+                                                : (item.capability == 1 ? #15382a : #2e1f47);
+
+                                            HorizontalLayout {
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                Text {
+                                                    text: item.capability-label;
+                                                    color: item.capability == 0 ? #7dd3fc
+                                                        : (item.capability == 1 ? #86efac : #c4b5fd);
+                                                    font-size: 10px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: item.display-name;
+                                            color: Theme.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            height: 19px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 9px;
+                                            background: #172338;
+                                            border-width: 1px;
+                                            border-color: #2c3f60;
+
+                                            HorizontalLayout {
+                                                padding-left: 7px;
+                                                padding-right: 7px;
+                                                Text {
+                                                    text: item.size-text;
+                                                    color: Theme.text-secondary;
+                                                    font-size: 10px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        if item.installed : Rectangle {
+                                            height: 19px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 9px;
+                                            background: #14332a;
+                                            border-width: 1px;
+                                            border-color: #22c55e55;
+
+                                            HorizontalLayout {
+                                                padding-left: 7px;
+                                                padding-right: 7px;
+                                                Text {
+                                                    text: "已安装";
+                                                    color: #86efac;
+                                                    font-size: 10px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: item.description + " · " + item.hardware-hint;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+
+                                    if item.downloading : ActionButton {
+                                        width: 64px;
+                                        height: 28px;
+                                        y: (parent.height - self.height) / 2;
+                                        label: "取消";
+                                        base-color: #3a231c;
+                                        hover-color: #4f2f25;
+                                        label-color: #fca5a5;
+                                        clicked => { root.cancel-download-clicked(item.id); }
+                                    }
+
+                                    if !item.downloading && !item.installed : ActionButton {
+                                        width: 74px;
+                                        height: 28px;
+                                        y: (parent.height - self.height) / 2;
+                                        label: "下载模型";
+                                        base-color: Theme.accent-primary;
+                                        hover-color: Theme.accent-primary-hover;
+                                        label-color: #09101a;
+                                        clicked => { root.download-model-clicked(item.id); }
+                                    }
+
+                                    if !item.downloading && item.installed : ActionButton {
+                                        width: 56px;
+                                        height: 28px;
+                                        y: (parent.height - self.height) / 2;
+                                        label: "删除";
+                                        base-color: #4c1d2a;
+                                        hover-color: #6b2538;
+                                        label-color: #fda4af;
+                                        clicked => { root.delete-model-clicked(item.id); }
+                                    }
+                                }
+                            }
+
+                            if item.downloading || item.status-text != "" : VerticalLayout {
+                                spacing: 4px;
+
+                                if item.downloading : Rectangle {
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: #1b2538;
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        height: parent.height;
+                                        width: parent.width * max(0.02, min(1.0, item.progress));
+                                        border-radius: 3px;
+                                        background: Theme.accent-primary;
+                                    }
+                                }
+
+                                if item.status-text != "" : Text {
+                                    text: item.status-text;
+                                    color: item.downloading ? #7dd3fc : Theme.text-secondary;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ScrollbarTrack {
+                x: parent.width - 8px;
+                y: 2px;
+                height: parent.height - 4px;
+                content-height: body-flick.content-height;
+                view-height: body-flick.height;
+                viewport-y <=> body-flick.content-y;
+            }
+        }
+
+        // Footer hint / status
+        Text {
+            text: root.status-text != "" ? root.status-text
+                : "提示：空闲 " + root.idle-unload-secs + " 秒后自动释放本地引擎；也可手动解压模型后点「刷新」。";
+            color: root.status-level == 3 ? #fda4af
+                : (root.status-level == 1 ? #86efac : Theme.text-muted);
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+}

@@ -11,6 +11,7 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::local_models::LocalModelsConfig;
 use crate::models::{ModelEditError, ModelRegistry};
 
 const DEFAULT_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
@@ -50,6 +51,7 @@ pub struct AppConfig {
     pub osc: OscConfig,
     pub audio: AudioConfig,
     pub models: ModelRegistry,
+    pub local_models: LocalModelsConfig,
     pub speak_provider: SpeakProviderConfig,
     pub translate_provider: TranslateProviderConfig,
     pub windows: WindowsConfig,
@@ -62,6 +64,7 @@ impl Default for AppConfig {
             osc: OscConfig::default(),
             audio: AudioConfig::default(),
             models: ModelRegistry::default(),
+            local_models: LocalModelsConfig::default(),
             speak_provider: SpeakProviderConfig::default(),
             translate_provider: TranslateProviderConfig::default(),
             windows: WindowsConfig::default(),

@@ -110,7 +110,7 @@ pub struct DesktopSettingsHost {
     drag_surface_pressed: Rc<Cell<bool>>,
     vr_frame_dirty: bool,
     last_usage: Rc<RefCell<UsageSnapshot>>,
-    model_probe: models::ProbeSlot,
+    models: models::ModelsHandle,
     updater: Rc<UpdateController>,
     rendered_release_notes: updates::ReleaseNotesCache,
     last_update_ui: (UpdateStage, u64, Option<u64>),
@@ -122,6 +122,8 @@ impl DesktopSettingsHost {
         save: ConfigSave,
         speak_visible: Rc<RefCell<bool>>,
         translate_visible: Rc<RefCell<bool>>,
+        local_gateway: vrc_speech::LocalGateway,
+        tokio_handle: tokio::runtime::Handle,
     ) -> Result<Self> {
         let window_title = format!("VRCMuteHelper 控制台 v{}", CURRENT_VERSION);
         let window = win32_settings::NativeSettingsWindow::create(
@@ -160,7 +162,8 @@ impl DesktopSettingsHost {
             });
         }
         let last_usage = usage::bind(&host.ui, save.path(), &actions);
-        let model_probe = models::bind(&host.ui, &save, &actions);
+        let local_models = models::LocalModelSlotState::new(local_gateway, tokio_handle);
+        let models = models::bind(&host.ui, &save, &actions, Some(&local_models));
         audio::bind(
             &host.ui,
             &save,
@@ -202,7 +205,7 @@ impl DesktopSettingsHost {
             drag_surface_pressed,
             vr_frame_dirty: true,
             last_usage,
-            model_probe,
+            models,
             updater,
             rendered_release_notes,
             last_update_ui: (UpdateStage::Idle, 0, None),
@@ -352,7 +355,7 @@ impl DesktopSettingsHost {
             return Vec::new();
         }
         self.sync_update_ui();
-        models::poll_probe(&self.host.ui, &self.model_probe);
+        self.models.poll(&self.host.ui);
         self.window
             .set_recording_hotkey(self.recording_slot.borrow().is_some());
         if pump_os_messages {

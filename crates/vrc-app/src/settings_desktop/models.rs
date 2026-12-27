@@ -5,6 +5,7 @@
 mod context;
 mod drafts;
 mod editor;
+mod local;
 mod manager;
 mod overview;
 mod probe;
@@ -13,16 +14,42 @@ mod quickstart;
 
 use super::{ActionQueue, ConfigSave, SettingsAction};
 use context::Context;
+pub(super) use local::{LocalModelSlot, LocalModelSlotState};
 #[cfg(test)]
-pub(super) use probe::inject_probe_result_for_test;
-pub(super) use probe::{ProbeSlot, poll_probe};
-use std::rc::Rc;
+pub(super) use probe::{inject_probe_result_for_test, poll_probe};
+pub(super) use probe::ProbeSlot;
 use vrc_core::BAILIAN_PROVIDER_ID;
 use vrc_render::SettingsWindow;
 
-/// Populate both surfaces and retain only a weak UI handle in the registered callbacks.
-pub(super) fn bind(ui: &SettingsWindow, save: &ConfigSave, actions: &ActionQueue) -> ProbeSlot {
-    let ctx = Context::new(ui, save, actions);
+/// Owner handle driving per-tick polling for both cloud provider probes and local model downloads.
+pub(super) struct ModelsHandle {
+    ctx: Context,
+}
+
+impl ModelsHandle {
+    /// Poll pending cloud discovery probes and local model download/runtime state.
+    pub(super) fn poll(&self, ui: &SettingsWindow) {
+        probe::poll_probe(ui, &self.ctx.probe);
+        if let Some(slot) = self.ctx.local_slot.as_ref() {
+            local::poll_local_models(ui, &self.ctx, slot);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_slot(&self) -> &ProbeSlot {
+        &self.ctx.probe
+    }
+}
+
+/// Populate both surfaces (and optional local model controls) under one shared `Context` so
+/// cloud drafts, capability filter clicks, and local refreshes stay coherent.
+pub(super) fn bind(
+    ui: &SettingsWindow,
+    save: &ConfigSave,
+    actions: &ActionQueue,
+    local_slot: Option<&LocalModelSlot>,
+) -> ModelsHandle {
+    let ctx = Context::new(ui, save, actions, local_slot.cloned());
     {
         let cfg = save.config();
         overview::populate_models_ui(ui, &cfg);
@@ -41,5 +68,8 @@ pub(super) fn bind(ui: &SettingsWindow, save: &ConfigSave, actions: &ActionQueue
     provider::bind(ui, &ctx);
     editor::bind(ui, &ctx);
     probe::bind(ui, &ctx);
-    Rc::clone(&ctx.probe)
+    if let Some(slot) = ctx.local_slot.as_ref() {
+        local::bind(ui, &ctx, slot);
+    }
+    ModelsHandle { ctx }
 }

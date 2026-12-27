@@ -429,6 +429,13 @@ impl<'a> PreviewLoop<'a> {
     }
 
     fn poll_sessions(&mut self, (cur_speak, cur_translate): (bool, bool)) {
+        self.scene_dirty |= self.session.local_lifecycle.sync(
+            &self.session.save.config(),
+            cur_speak,
+            cur_translate,
+            &self.session.speak_hud,
+            &self.session.translate_hud,
+        );
         if cur_speak != self.applied_speak_vis {
             self.applied_speak_vis = cur_speak;
             if cur_speak {

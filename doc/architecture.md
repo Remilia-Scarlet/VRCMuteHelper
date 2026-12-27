@@ -38,7 +38,7 @@
 | `crates/vrc-openvr` | SteamVR 接入与 VR 交互：前置进程探测、Overlay/动作清单管理、手柄射线求交与拖拽/缩放状态机 | `vrc-core`、`vrc-platform` (`openvr`) |
 | `crates/vrc-render` | Slint 单进程统一软渲染平台，编译期绑定 `ui/*.slint`，托管 HUD 与设置窗离屏缓冲并提供离线 UI 预览工具 | `vrc-core`、`vrc-platform` (`clipboard`) |
 | `crates/vrc-audio` | 音频采集与前端管线：麦克风与进程/设备环回采集、单声道重采样、电平计量与本地轻量神经网络 VAD 门控 | `vrc-core`、`vrc-platform` (`process`, `wasapi`) |
-| `crates/vrc-speech` | 语音识别与翻译抽象层：STT / 同传 / 文本翻译 Trait、多协议适配器、代理路由与服务商连通性探测 | `vrc-core`、`vrc-platform` (`proxy`) |
+| `crates/vrc-speech` | 语音识别与翻译抽象层：STT / 同传 / 文本翻译 Trait、多协议适配器、代理路由、服务商连通性探测，以及本地离线推理网关与本地引擎/模型管理 | `vrc-core`、`vrc-platform` (`process`, `proxy`) |
 | `crates/vrc-app` | 可执行程序入口与编排层：VR / 桌面悬浮窗 / 3D 预览三宿主、Speak 与 Translate 会话控制器、草稿与 VR 输入法桥接、原生控制窗与更新器 | 全部上述 crate |
 | `ui/` · `assets/` · `scripts/` | 声明式 `.slint` 界面、OpenVR 清单/默认绑定/应用图标、以及 Windows Release 打包与开源许可生成脚本 | — |
 

@@ -510,3 +510,78 @@ export component ModalOverlay inherits Rectangle {
     }
     @children
 }
+
+// Compact rounded pill button used in model filters and protocol pickers.
+export component SmallPillButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> active-bg: Theme.accent-primary;
+    in property <color> active-fg: #09101a;
+    callback clicked;
+
+    height: 26px;
+    border-radius: 13px;
+    background: root.active ? root.active-bg : (touch.has-hover ? #25334d : #182235);
+    border-width: 1px;
+    border-color: root.active ? root.active-bg : (touch.has-hover ? Theme.border-active : #2b3a54);
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? root.active-fg : Theme.text-secondary;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Shared capability filter bar ("全部 / 语音识别 / 翻译 / 同传") reused by both cloud and local panels.
+export component CapabilityFilterBar inherits HorizontalLayout {
+    in-out property <int> cap-filter: -1; // -1=全部, 0=语音识别, 1=翻译, 2=同传
+    callback cap-filter-changed(int);
+
+    spacing: 5px;
+    alignment: start;
+
+    SmallPillButton {
+        label: "全部";
+        active: root.cap-filter == -1;
+        clicked => {
+            root.cap-filter = -1;
+            root.cap-filter-changed(-1);
+        }
+    }
+    SmallPillButton {
+        label: "语音识别";
+        active: root.cap-filter == 0;
+        clicked => {
+            root.cap-filter = 0;
+            root.cap-filter-changed(0);
+        }
+    }
+    SmallPillButton {
+        label: "翻译";
+        active: root.cap-filter == 1;
+        clicked => {
+            root.cap-filter = 1;
+            root.cap-filter-changed(1);
+        }
+    }
+    SmallPillButton {
+        label: "同传";
+        active: root.cap-filter == 2;
+        clicked => {
+            root.cap-filter = 2;
+            root.cap-filter-changed(2);
+        }
+    }
+}

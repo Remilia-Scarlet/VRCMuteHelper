@@ -91,7 +91,7 @@ pub struct ModelRegistry {
 impl Default for ModelRegistry {
     fn default() -> Self {
         Self {
-            providers: vec![ProviderConfig::default_bailian()],
+            providers: vec![ProviderConfig::default_bailian(), ProviderConfig::default_local()],
             speak_asr_ref: Some(make_model_ref(
                 BAILIAN_PROVIDER_ID,
                 "qwen-audio-3.1-asr-flash-streaming",
@@ -147,6 +147,29 @@ impl ModelRegistry {
                 bailian.models.push(builtin);
             }
         }
+
+        // Ensure built-in "local" provider always exists and sits pinned at index 1.
+        if let Some(pos) = self
+            .providers
+            .iter()
+            .position(|p| p.id == crate::local_models::LOCAL_PROVIDER_ID)
+        {
+            if pos != 1 {
+                let local = self.providers.remove(pos);
+                self.providers.insert(1, local);
+            }
+        } else {
+            self.providers.insert(1, ProviderConfig::default_local());
+        }
+        let local = &mut self.providers[1];
+        local.preset = ProviderPreset::Local;
+        if local.name.trim().is_empty() {
+            local.name = "本地模型".to_string();
+        }
+        if local.base_url.trim().is_empty() {
+            local.base_url = crate::local_models::DEFAULT_LOCAL_BASE_URL.to_string();
+        }
+        local.api_key.clear();
 
         // Normalize every model's capability to match its protocol and ensure non-empty IDs.
         for provider in &mut self.providers {
@@ -278,10 +301,47 @@ impl ModelRegistry {
         self.readiness().asr_ready > 0
     }
 
+    /// Synchronize the pinned built-in `"local"` provider (index 1) with models currently installed
+    /// on disk under `local_cfg`, pruning any dangling bindings when a model is deleted.
+    pub fn sync_local_models(&mut self, local_cfg: &crate::local_models::LocalModelsConfig) {
+        self.ensure_invariants();
+        let installed: Vec<ModelConfig> = crate::local_models::builtin_local_models()
+            .iter()
+            .filter(|spec| local_cfg.is_model_installed(spec))
+            .map(|spec| spec.to_model_config())
+            .collect();
+
+        if let Some(local) = self
+            .providers
+            .iter_mut()
+            .find(|p| p.id == crate::local_models::LOCAL_PROVIDER_ID)
+        {
+            local.preset = ProviderPreset::Local;
+            if local.name.trim().is_empty() {
+                local.name = "本地模型".to_string();
+            }
+            local.models = installed;
+        }
+        self.prune_dangling_refs();
+    }
+
+    /// Update the loopback OpenAI-compatible base URL of the pinned `"local"` provider
+    /// (called once the in-process local gateway binds its loopback port).
+    pub fn set_local_base_url(&mut self, base_url: &str) {
+        self.ensure_invariants();
+        if let Some(local) = self
+            .providers
+            .iter_mut()
+            .find(|p| p.id == crate::local_models::LOCAL_PROVIDER_ID)
+        {
+            local.base_url = base_url.trim().to_string();
+        }
+    }
+
     fn build_resolved(provider: &ProviderConfig, model: &ModelConfig) -> ResolvedModel {
         let resolved_key = provider.resolve_api_key().unwrap_or_default();
-        let is_ready =
-            provider.enabled && !resolved_key.is_empty() && !model.model_name.trim().is_empty();
+        let has_auth = provider.is_local() || !resolved_key.is_empty();
+        let is_ready = provider.enabled && has_auth && !model.model_name.trim().is_empty();
         ResolvedModel {
             ref_id: make_model_ref(&provider.id, &model.id),
             provider_id: provider.id.clone(),
@@ -313,15 +373,17 @@ mod tests {
     #[test]
     fn default_registry_pins_bailian_with_all_recommended_models() {
         let reg = ModelRegistry::default();
-        assert_eq!(reg.providers.len(), 1);
+        assert_eq!(reg.providers.len(), 2);
         assert_eq!(reg.providers[0].id, BAILIAN_PROVIDER_ID);
         assert_eq!(reg.providers[0].preset, ProviderPreset::Bailian);
+        assert_eq!(reg.providers[1].id, crate::local_models::LOCAL_PROVIDER_ID);
+        assert_eq!(reg.providers[1].preset, ProviderPreset::Local);
 
         let r = reg.readiness();
         assert_eq!(r.asr_total, 2);
         assert_eq!(r.translate_total, 4);
         assert_eq!(r.live_total, 1);
-        assert_eq!(r.total_providers, 1);
+        assert_eq!(r.total_providers, 2);
 
         let asr = reg.active_speak_asr().expect("default speak asr");
         assert_eq!(asr.model_name, "qwen-audio-3.1-asr-flash-streaming");
@@ -353,12 +415,14 @@ mod tests {
         };
         reg.ensure_invariants();
         assert_eq!(reg.providers[0].id, BAILIAN_PROVIDER_ID);
-        assert_eq!(reg.providers[1].id, "relay-1");
+        assert_eq!(reg.providers[1].id, crate::local_models::LOCAL_PROVIDER_ID);
+        assert_eq!(reg.providers[2].id, "relay-1");
 
         // Even if bailian is removed manually, ensure_invariants restores it at index 0.
         reg.providers.remove(0);
         reg.ensure_invariants();
         assert_eq!(reg.providers[0].id, BAILIAN_PROVIDER_ID);
+        assert_eq!(reg.providers[1].id, crate::local_models::LOCAL_PROVIDER_ID);
     }
 
     #[test]
