@@ -19,20 +19,13 @@ pub(crate) struct WindowLocalReqs {
     pub(crate) open: bool,
     pub(crate) asr_model_id: Option<String>,
     pub(crate) mt_model_id: Option<String>,
-    pub(crate) hardware_profile: LocalHardwareProfile,
 }
 
 impl WindowLocalReqs {
     /// Resolve the local ASR / MT models needed by the Speak HUD under `cfg`.
     pub(crate) fn for_speak(cfg: &AppConfig, open: bool) -> Self {
-        let hardware_profile = cfg.local_models.hardware_profile;
         if !open {
-            return Self {
-                open: false,
-                asr_model_id: None,
-                mt_model_id: None,
-                hardware_profile,
-            };
+            return Self::default();
         }
         let asr_model_id = cfg
             .models
@@ -54,20 +47,13 @@ impl WindowLocalReqs {
             open: true,
             asr_model_id,
             mt_model_id,
-            hardware_profile,
         }
     }
 
     /// Resolve the local ASR / MT models needed by the Translate HUD under `cfg`.
     pub(crate) fn for_translate(cfg: &AppConfig, open: bool) -> Self {
-        let hardware_profile = cfg.local_models.hardware_profile;
         if !open {
-            return Self {
-                open: false,
-                asr_model_id: None,
-                mt_model_id: None,
-                hardware_profile,
-            };
+            return Self::default();
         }
         let (asr_model_id, mt_model_id) = match cfg.translate_provider.mode {
             TranslateMode::CascadeAsrMt => (
@@ -86,7 +72,6 @@ impl WindowLocalReqs {
             open: true,
             asr_model_id,
             mt_model_id,
-            hardware_profile,
         }
     }
 }
@@ -117,7 +102,7 @@ pub(crate) struct LocalHudLifecycle {
     last_pinned_asr: HashSet<String>,
     last_speak_reqs: WindowLocalReqs,
     last_translate_reqs: WindowLocalReqs,
-    last_hardware_profile: LocalHardwareProfile,
+    last_hardware_profile: Option<LocalHardwareProfile>,
     asr_preloads: HashMap<String, InFlightPreload>,
     mt_preload: Option<InFlightPreload>,
     applied_speak_loading: bool,
@@ -134,7 +119,7 @@ impl LocalHudLifecycle {
             last_pinned_asr: HashSet::new(),
             last_speak_reqs: WindowLocalReqs::default(),
             last_translate_reqs: WindowLocalReqs::default(),
-            last_hardware_profile: LocalHardwareProfile::default(),
+            last_hardware_profile: None,
             asr_preloads: HashMap::new(),
             mt_preload: None,
             applied_speak_loading: false,
@@ -226,40 +211,24 @@ impl LocalHudLifecycle {
         for asr_id in plan.asr_models {
             self.ensure_asr_preloaded(&asr_id, hw);
         }
-        if let Some((mt_id, force_restart)) = plan.mt_target {
-            self.ensure_mt_preloaded(&mt_id, hw, force_restart);
+        if let Some(target) = plan.mt_target {
+            self.ensure_mt_preloaded(&target.model_id, hw, target.force_restart);
         }
 
         self.last_speak_reqs = speak_reqs.clone();
         self.last_translate_reqs = translate_reqs.clone();
-        self.last_hardware_profile = hw;
+        self.last_hardware_profile = next_recorded_hardware_profile(
+            self.last_hardware_profile,
+            hw,
+            any_open,
+            speak_reqs.mt_model_id.is_some() || translate_reqs.mt_model_id.is_some(),
+            running_mt.is_some(),
+        );
 
         // 4. Reflect live loading status on each open HUD strictly for its own models.
         let llama_status = self.gateway.status_snapshot();
-
-        let speak_asr_loading = speak_reqs.asr_model_id.as_deref().is_some_and(|id| {
-            let st = self.gateway.sherpa_model_status_snapshot(id);
-            is_model_loading(Some(id), &st, self.asr_preloads.get(id))
-        });
-        let speak_loading = speak_reqs.open
-            && (speak_asr_loading
-                || is_model_loading(
-                    speak_reqs.mt_model_id.as_deref(),
-                    &llama_status,
-                    self.mt_preload.as_ref(),
-                ));
-
-        let translate_asr_loading = translate_reqs.asr_model_id.as_deref().is_some_and(|id| {
-            let st = self.gateway.sherpa_model_status_snapshot(id);
-            is_model_loading(Some(id), &st, self.asr_preloads.get(id))
-        });
-        let translate_loading = translate_reqs.open
-            && (translate_asr_loading
-                || is_model_loading(
-                    translate_reqs.mt_model_id.as_deref(),
-                    &llama_status,
-                    self.mt_preload.as_ref(),
-                ));
+        let speak_loading = self.is_window_loading(&speak_reqs, &llama_status);
+        let translate_loading = self.is_window_loading(&translate_reqs, &llama_status);
 
         let mut changed = false;
         if speak_loading != self.applied_speak_loading {
@@ -273,6 +242,22 @@ impl LocalHudLifecycle {
             changed = true;
         }
         changed
+    }
+
+    fn is_window_loading(&self, reqs: &WindowLocalReqs, llama_status: &LocalRuntimeStatus) -> bool {
+        if !reqs.open {
+            return false;
+        }
+        let asr_loading = reqs.asr_model_id.as_deref().is_some_and(|id| {
+            let st = self.gateway.sherpa_model_status_snapshot(id);
+            is_model_loading(Some(id), &st, self.asr_preloads.get(id))
+        });
+        asr_loading
+            || is_model_loading(
+                reqs.mt_model_id.as_deref(),
+                llama_status,
+                self.mt_preload.as_ref(),
+            )
     }
 
     fn ensure_asr_preloaded(&mut self, model_id: &str, hardware_profile: LocalHardwareProfile) {
@@ -349,10 +334,17 @@ impl LocalHudLifecycle {
     }
 }
 
+/// Target local translation model to preload or restart via `llama-server`.
+#[derive(Debug, PartialEq, Eq)]
+struct MtPreloadTarget {
+    model_id: String,
+    force_restart: bool,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PreloadPlan {
     asr_models: Vec<String>,
-    mt_target: Option<(String, bool)>,
+    mt_target: Option<MtPreloadTarget>,
 }
 
 /// Independently diff Speak/Translate ASR slots, MT slots, and hardware profile so unrelated
@@ -362,57 +354,101 @@ fn plan_preload_actions(
     curr_speak: &WindowLocalReqs,
     prev_translate: &WindowLocalReqs,
     curr_translate: &WindowLocalReqs,
-    prev_hw: LocalHardwareProfile,
+    prev_hw: Option<LocalHardwareProfile>,
     curr_hw: LocalHardwareProfile,
     running_mt: Option<&str>,
 ) -> PreloadPlan {
     let mut asr_models = Vec::new();
-    if curr_speak.asr_model_id != prev_speak.asr_model_id {
-        if let Some(id) = curr_speak.asr_model_id.as_ref() {
-            asr_models.push(id.clone());
-        }
-    }
-    if curr_translate.asr_model_id != prev_translate.asr_model_id {
-        if let Some(id) = curr_translate.asr_model_id.as_ref() {
-            if !asr_models.contains(id) {
-                asr_models.push(id.clone());
+    for (prev, curr) in [
+        (&prev_speak.asr_model_id, &curr_speak.asr_model_id),
+        (&prev_translate.asr_model_id, &curr_translate.asr_model_id),
+    ] {
+        if curr != prev {
+            if let Some(id) = curr.as_ref() {
+                if !asr_models.contains(id) {
+                    asr_models.push(id.clone());
+                }
             }
         }
     }
 
-    let speak_mt_changed = curr_speak.mt_model_id != prev_speak.mt_model_id;
-    let translate_mt_changed = curr_translate.mt_model_id != prev_translate.mt_model_id;
     let any_open = curr_speak.open || curr_translate.open;
-    let hw_changed = any_open && curr_hw != prev_hw;
-
-    let mt_target = if speak_mt_changed || translate_mt_changed {
-        let picked = if speak_mt_changed {
-            curr_speak
-                .mt_model_id
-                .as_ref()
-                .or_else(|| translate_mt_changed.then_some(curr_translate.mt_model_id.as_ref()).flatten())
-        } else {
-            curr_translate.mt_model_id.as_ref()
-        };
-        picked.map(|id| (id.clone(), hw_changed))
-    } else if hw_changed {
-        let active_matching = running_mt.filter(|id| {
-            curr_speak.mt_model_id.as_deref() == Some(*id)
-                || curr_translate.mt_model_id.as_deref() == Some(*id)
-        });
-        active_matching
-            .map(str::to_string)
-            .or_else(|| curr_speak.mt_model_id.clone())
-            .or_else(|| curr_translate.mt_model_id.clone())
-            .map(|id| (id, true))
-    } else {
-        None
-    };
+    let hw_changed = any_open && prev_hw.is_some_and(|prev| prev != curr_hw);
+    let mt_target = desired_mt_model(
+        prev_speak.mt_model_id.as_deref(),
+        curr_speak.mt_model_id.as_deref(),
+        prev_translate.mt_model_id.as_deref(),
+        curr_translate.mt_model_id.as_deref(),
+        hw_changed,
+        running_mt,
+    );
 
     PreloadPlan {
         asr_models,
         mt_target,
     }
+}
+
+/// Compute the next `last_hardware_profile` snapshot after a `sync` tick.
+///
+/// Preserves the previous profile when:
+/// - Both HUDs are closed (so profile edits during the idle grace window still restart on reopen).
+/// - A HUD is open without any local MT requirement while `llama-server` is still active under the
+///   older profile (pinned by `any_open`), so re-enabling local MT still triggers an eager restart.
+fn next_recorded_hardware_profile(
+    prev_hw: Option<LocalHardwareProfile>,
+    curr_hw: LocalHardwareProfile,
+    any_open: bool,
+    any_mt_wanted: bool,
+    llama_active: bool,
+) -> Option<LocalHardwareProfile> {
+    if any_open && (any_mt_wanted || !llama_active) {
+        Some(curr_hw)
+    } else {
+        prev_hw
+    }
+}
+
+/// Decide whether the shared single-instance `llama-server` needs a preload or forced restart.
+///
+/// Priority:
+/// 1. A window that just enabled or switched to a concrete local MT model (Speak before
+///    Translate). If `hw_changed` is also true, force a restart under the new profile.
+/// 2. Otherwise, only when `hw_changed` is true, force-restart the currently running MT model if
+///    still required by either HUD; if not, fall back to Speak -> Translate.
+fn desired_mt_model(
+    prev_speak_mt: Option<&str>,
+    curr_speak_mt: Option<&str>,
+    prev_translate_mt: Option<&str>,
+    curr_translate_mt: Option<&str>,
+    hw_changed: bool,
+    running_mt: Option<&str>,
+) -> Option<MtPreloadTarget> {
+    let newly_selected = if curr_speak_mt != prev_speak_mt && curr_speak_mt.is_some() {
+        curr_speak_mt
+    } else if curr_translate_mt != prev_translate_mt && curr_translate_mt.is_some() {
+        curr_translate_mt
+    } else {
+        None
+    };
+    if let Some(model_id) = newly_selected {
+        return Some(MtPreloadTarget {
+            model_id: model_id.to_string(),
+            force_restart: hw_changed,
+        });
+    }
+
+    if !hw_changed {
+        return None;
+    }
+
+    let active_running =
+        running_mt.filter(|id| curr_speak_mt == Some(*id) || curr_translate_mt == Some(*id));
+    let model_id = active_running.or(curr_speak_mt).or(curr_translate_mt)?;
+    Some(MtPreloadTarget {
+        model_id: model_id.to_string(),
+        force_restart: true,
+    })
 }
 
 fn is_model_loading(
@@ -511,13 +547,11 @@ mod tests {
             open: true,
             asr_model_id: Some("sherpa-funasr-nano-int8".to_string()),
             mt_model_id: None,
-            hardware_profile: LocalHardwareProfile::CpuSafe,
         };
         let prev_translate = WindowLocalReqs {
             open: true,
             asr_model_id: Some("sherpa-sensevoice-small-int8".to_string()),
             mt_model_id: None,
-            hardware_profile: LocalHardwareProfile::CpuSafe,
         };
 
         // 1) Toggling Speak translation on must preload MT only, never touching either ASR.
@@ -530,31 +564,37 @@ mod tests {
             &speak_with_mt,
             &prev_translate,
             &prev_translate,
-            LocalHardwareProfile::CpuSafe,
+            Some(LocalHardwareProfile::CpuSafe),
             LocalHardwareProfile::CpuSafe,
             None,
         );
         assert!(plan.asr_models.is_empty());
-        assert_eq!(plan.mt_target, Some(("qwen3-1.7b-q4".to_string(), false)));
+        assert_eq!(
+            plan.mt_target,
+            Some(MtPreloadTarget {
+                model_id: "qwen3-1.7b-q4".to_string(),
+                force_restart: false,
+            })
+        );
 
         // 2) Changing hardware profile restarts only MT, never ASR.
         let hw_plan = plan_preload_actions(
             &speak_with_mt,
-            &WindowLocalReqs {
-                hardware_profile: LocalHardwareProfile::GpuVulkan,
-                ..speak_with_mt.clone()
-            },
+            &speak_with_mt,
             &prev_translate,
-            &WindowLocalReqs {
-                hardware_profile: LocalHardwareProfile::GpuVulkan,
-                ..prev_translate.clone()
-            },
-            LocalHardwareProfile::CpuSafe,
+            &prev_translate,
+            Some(LocalHardwareProfile::CpuSafe),
             LocalHardwareProfile::GpuVulkan,
             Some("qwen3-1.7b-q4"),
         );
         assert!(hw_plan.asr_models.is_empty());
-        assert_eq!(hw_plan.mt_target, Some(("qwen3-1.7b-q4".to_string(), true)));
+        assert_eq!(
+            hw_plan.mt_target,
+            Some(MtPreloadTarget {
+                model_id: "qwen3-1.7b-q4".to_string(),
+                force_restart: true,
+            })
+        );
 
         // 3) Opening both HUDs with different local ASR models preloads both independently.
         let closed = WindowLocalReqs::default();
@@ -563,7 +603,7 @@ mod tests {
             &prev_speak,
             &closed,
             &prev_translate,
-            LocalHardwareProfile::CpuSafe,
+            None,
             LocalHardwareProfile::CpuSafe,
             None,
         );
@@ -575,6 +615,231 @@ mod tests {
             ]
         );
         assert!(both_open.mt_target.is_none());
+    }
+
+    #[test]
+    fn first_open_with_gpu_profile_does_not_trigger_fake_hw_restart() {
+        let closed = WindowLocalReqs::default();
+        let speak_open = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: Some("qwen3-1.7b-q4".to_string()),
+        };
+        let plan = plan_preload_actions(
+            &closed,
+            &speak_open,
+            &closed,
+            &closed,
+            None,
+            LocalHardwareProfile::GpuVulkan,
+            None,
+        );
+        assert_eq!(
+            plan.mt_target,
+            Some(MtPreloadTarget {
+                model_id: "qwen3-1.7b-q4".to_string(),
+                force_restart: false,
+            })
+        );
+    }
+
+    #[test]
+    fn hw_change_while_other_window_disables_mt_still_restarts_remaining_mt() {
+        let prev_speak = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: Some("model-speak".to_string()),
+        };
+        let curr_speak = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: None,
+        };
+        let translate_reqs = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: Some("model-translate".to_string()),
+        };
+        let plan = plan_preload_actions(
+            &prev_speak,
+            &curr_speak,
+            &translate_reqs,
+            &translate_reqs,
+            Some(LocalHardwareProfile::CpuSafe),
+            LocalHardwareProfile::GpuVulkan,
+            Some("model-translate"),
+        );
+        assert_eq!(
+            plan.mt_target,
+            Some(MtPreloadTarget {
+                model_id: "model-translate".to_string(),
+                force_restart: true,
+            })
+        );
+    }
+
+    #[test]
+    fn hw_change_prefers_currently_running_mt_over_other_window() {
+        let speak = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: Some("model-speak".to_string()),
+        };
+        let translate = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: Some("model-translate".to_string()),
+        };
+
+        // Currently running Translate model stays selected on profile change.
+        let plan_running = plan_preload_actions(
+            &speak,
+            &speak,
+            &translate,
+            &translate,
+            Some(LocalHardwareProfile::CpuSafe),
+            LocalHardwareProfile::GpuVulkan,
+            Some("model-translate"),
+        );
+        assert_eq!(
+            plan_running.mt_target,
+            Some(MtPreloadTarget {
+                model_id: "model-translate".to_string(),
+                force_restart: true,
+            })
+        );
+
+        // Stale or absent running model falls back to Speak -> Translate order.
+        let plan_stale = plan_preload_actions(
+            &speak,
+            &speak,
+            &translate,
+            &translate,
+            Some(LocalHardwareProfile::CpuSafe),
+            LocalHardwareProfile::GpuVulkan,
+            Some("model-obsolete"),
+        );
+        assert_eq!(
+            plan_stale.mt_target,
+            Some(MtPreloadTarget {
+                model_id: "model-speak".to_string(),
+                force_restart: true,
+            })
+        );
+
+        let closed = WindowLocalReqs::default();
+        let plan_translate_only = plan_preload_actions(
+            &closed,
+            &closed,
+            &translate,
+            &translate,
+            Some(LocalHardwareProfile::CpuSafe),
+            LocalHardwareProfile::GpuVulkan,
+            None,
+        );
+        assert_eq!(
+            plan_translate_only.mt_target,
+            Some(MtPreloadTarget {
+                model_id: "model-translate".to_string(),
+                force_restart: true,
+            })
+        );
+    }
+
+    #[test]
+    fn closing_one_window_mt_without_hw_change_does_not_touch_other_window() {
+        let prev_speak = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: Some("model-speak".to_string()),
+        };
+        let curr_speak = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: None,
+        };
+        let translate = WindowLocalReqs {
+            open: true,
+            asr_model_id: None,
+            mt_model_id: Some("model-translate".to_string()),
+        };
+        let plan = plan_preload_actions(
+            &prev_speak,
+            &curr_speak,
+            &translate,
+            &translate,
+            Some(LocalHardwareProfile::CpuSafe),
+            LocalHardwareProfile::CpuSafe,
+            Some("model-speak"),
+        );
+        assert!(plan.mt_target.is_none());
+    }
+
+    #[test]
+    fn hw_change_while_mt_disabled_and_llama_still_active_restarts_on_reenable() {
+        let speak_no_mt = WindowLocalReqs {
+            open: true,
+            asr_model_id: Some("sherpa-funasr-nano-int8".to_string()),
+            mt_model_id: None,
+        };
+        let speak_with_mt = WindowLocalReqs {
+            mt_model_id: Some("qwen3-1.7b-q4".to_string()),
+            ..speak_no_mt.clone()
+        };
+        let closed = WindowLocalReqs::default();
+
+        // While Speak is open without MT and llama-server is still running on CpuSafe,
+        // switching hardware profile to GpuVulkan must not overwrite `last_hardware_profile`.
+        let recorded = next_recorded_hardware_profile(
+            Some(LocalHardwareProfile::CpuSafe),
+            LocalHardwareProfile::GpuVulkan,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(recorded, Some(LocalHardwareProfile::CpuSafe));
+
+        // When both HUDs are closed, profile edits must also preserve the previous profile.
+        assert_eq!(
+            next_recorded_hardware_profile(
+                Some(LocalHardwareProfile::CpuSafe),
+                LocalHardwareProfile::GpuVulkan,
+                false,
+                false,
+                true,
+            ),
+            Some(LocalHardwareProfile::CpuSafe)
+        );
+
+        // When llama-server is stopped (inactive), an open HUD without MT records the new profile.
+        assert_eq!(
+            next_recorded_hardware_profile(
+                Some(LocalHardwareProfile::CpuSafe),
+                LocalHardwareProfile::GpuVulkan,
+                true,
+                false,
+                false,
+            ),
+            Some(LocalHardwareProfile::GpuVulkan)
+        );
+
+        // Re-enabling Speak MT now sees the profile mismatch and forces an eager restart.
+        let plan = plan_preload_actions(
+            &speak_no_mt,
+            &speak_with_mt,
+            &closed,
+            &closed,
+            recorded,
+            LocalHardwareProfile::GpuVulkan,
+            Some("qwen3-1.7b-q4"),
+        );
+        assert_eq!(
+            plan.mt_target,
+            Some(MtPreloadTarget {
+                model_id: "qwen3-1.7b-q4".to_string(),
+                force_restart: true,
+            })
+        );
     }
 
     #[test]

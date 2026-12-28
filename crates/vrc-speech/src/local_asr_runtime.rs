@@ -661,74 +661,6 @@ pub fn strip_sensevoice_tags(input: &str) -> String {
     out.trim().to_string()
 }
 
-/// Parse a standard RIFF/WAVE PCM16 buffer into `(sample_rate, mono_pcm16_le_bytes)`.
-pub fn parse_wav_pcm16(wav: &[u8]) -> Result<(u32, Vec<u8>), String> {
-    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
-        return Err("无效的 WAV 文件头（需要 RIFF/WAVE PCM16 格式）".to_string());
-    }
-
-    let mut offset = 12usize;
-    let mut sample_rate: Option<u32> = None;
-    let mut channels: Option<u16> = None;
-    let mut bits_per_sample: Option<u16> = None;
-    let mut audio_format: Option<u16> = None;
-    let mut data_slice: Option<&[u8]> = None;
-
-    while offset + 8 <= wav.len() {
-        let chunk_id = &wav[offset..offset + 4];
-        let chunk_size = u32::from_le_bytes([
-            wav[offset + 4],
-            wav[offset + 5],
-            wav[offset + 6],
-            wav[offset + 7],
-        ]) as usize;
-        offset += 8;
-        let end = offset.saturating_add(chunk_size).min(wav.len());
-        let chunk = &wav[offset..end];
-
-        if chunk_id == b"fmt " && chunk.len() >= 16 {
-            audio_format = Some(u16::from_le_bytes([chunk[0], chunk[1]]));
-            channels = Some(u16::from_le_bytes([chunk[2], chunk[3]]));
-            sample_rate = Some(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
-            bits_per_sample = Some(u16::from_le_bytes([chunk[14], chunk[15]]));
-        } else if chunk_id == b"data" {
-            data_slice = Some(chunk);
-            break;
-        }
-
-        // RIFF chunks are word-aligned (2 bytes).
-        offset = end + (chunk_size % 2);
-    }
-
-    let sr = sample_rate.ok_or("WAV 缺少 fmt 采样率信息")?;
-    let ch = channels.ok_or("WAV 缺少声道数信息")?;
-    let bps = bits_per_sample.ok_or("WAV 缺少位深信息")?;
-    let fmt = audio_format.unwrap_or(0);
-    if fmt != 1 || bps != 16 || sr == 0 || ch == 0 {
-        return Err(format!(
-            "仅支持 PCM16 WAV（当前格式={fmt}, 位深={bps}, 声道={ch}, 采样率={sr}）"
-        ));
-    }
-    let data = data_slice.ok_or("WAV 缺少 data 音频块")?;
-
-    if ch == 1 {
-        return Ok((sr, data.to_vec()));
-    }
-
-    // Downmix multi-channel PCM16 to mono by averaging each frame.
-    let frame_bytes = usize::from(ch) * 2;
-    let mut mono = Vec::with_capacity(data.len() / usize::from(ch));
-    for frame in data.chunks_exact(frame_bytes) {
-        let mut sum: i32 = 0;
-        for c in 0..usize::from(ch) {
-            sum += i32::from(i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]));
-        }
-        let avg = (sum / i32::from(ch)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        mono.extend_from_slice(&avg.to_le_bytes());
-    }
-    Ok((sr, mono))
-}
-
 async fn transcribe_ws_cancellable(
     url: &str,
     payload: Vec<u8>,
@@ -780,7 +712,6 @@ async fn transcribe_ws_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai_audio_http::pcm16_to_wav;
 
     #[test]
     fn strip_sensevoice_tags_removes_metadata_prefixes() {
@@ -811,26 +742,6 @@ mod tests {
         let s1 = f32::from_le_bytes(buf[12..16].try_into().unwrap());
         assert!((s0 - 0.5).abs() < 1e-5);
         assert!((s1 - (-1.0)).abs() < 1e-5);
-    }
-
-    #[test]
-    fn parse_wav_pcm16_round_trips_mono_and_downmixes_stereo() {
-        let mono_pcm = vec![0x01, 0x02, 0xFF, 0x7F];
-        let wav = pcm16_to_wav(&mono_pcm, 16_000, 1);
-        let (sr, out) = parse_wav_pcm16(&wav).unwrap();
-        assert_eq!(sr, 16_000);
-        assert_eq!(out, mono_pcm);
-
-        // Stereo frame: (1000, 3000) -> average 2000
-        let mut stereo = Vec::new();
-        stereo.extend_from_slice(&1000i16.to_le_bytes());
-        stereo.extend_from_slice(&3000i16.to_le_bytes());
-        let stereo_wav = pcm16_to_wav(&stereo, 16_000, 2);
-        let (sr2, mono_out) = parse_wav_pcm16(&stereo_wav).unwrap();
-        assert_eq!(sr2, 16_000);
-        assert_eq!(i16::from_le_bytes(mono_out[0..2].try_into().unwrap()), 2000);
-
-        assert!(parse_wav_pcm16(b"not a wav").is_err());
     }
 
     #[test]
