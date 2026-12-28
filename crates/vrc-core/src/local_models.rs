@@ -259,7 +259,7 @@ impl LocalModelMirrorFile {
     }
 }
 
-/// Required files for `SenseVoice Small (INT8)` on ModelScope (`mariolux/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`).
+/// Required files for `SenseVoice Small (INT8)` on ModelScope (`pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue`).
 const SENSEVOICE_MODELSCOPE_FILES: &[LocalModelMirrorFile] = &[
     LocalModelMirrorFile::same_path("model.int8.onnx", 239_233_841),
     LocalModelMirrorFile::same_path("tokens.txt", 315_894),
@@ -397,7 +397,7 @@ pub const BUILTIN_LOCAL_MODELS: &[LocalModelSpec] = &[
         disable_thinking: false,
         recommended_hardware: "纯 CPU 秒出",
         description: "中英日韩粤 5 语种极速识别，低配机首选",
-        modelscope_url: "https://modelscope.cn/models/mariolux/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/master",
+        modelscope_url: "https://modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master",
         modelscope_files: SENSEVOICE_MODELSCOPE_FILES,
         huggingface_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
     },
@@ -785,7 +785,7 @@ mod tests {
         let sv = find_local_model_spec("sherpa-sensevoice-small-int8").unwrap();
         assert_eq!(
             sv.modelscope_file_url("model.int8.onnx"),
-            "https://modelscope.cn/models/mariolux/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/master/model.int8.onnx"
+            "https://modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/model.int8.onnx"
         );
     }
 

@@ -69,7 +69,12 @@ VR 模式自带内置虚拟键盘能直接调用**系统输入法**，如微软�
   <img src="doc/pic/model_manager.png" alt="控制台 - 服务商与模型管理" width="700" />
 </p>
 
+<p align="center">
+  <img src="doc/pic/local_models.png" alt="控制台 - 本地离线模型管理" width="700" />
+</p>
+
 - **阿里百炼开箱即用，也支持多服务商扩展**：首次粘贴阿里云百炼 API Key 点 **「立即启用」** 即可一键开启全部推荐模型，也可点 **「管理服务商」** 接入 OpenAI 兼容中转站、DeepSeek、Groq、Deepgram 或自定义服务商，并支持一键测试连接与拉取模型列表（百炼与 DeepSeek 官方直连，其他海外/中转服务商自动走系统代理）。
+- **本地离线模型（零费用 · 免 API Key）**：在 **「管理服务商」→「本地模型」** 中可按需一键下载本地推理引擎与模型权重（默认优先魔搭社区国内直连，也可切换 Hugging Face / GitHub），涵盖本地语音识别（`SenseVoice Small` / `Fun-ASR-Nano` / `Qwen3-ASR 1.7B`）与本地翻译（`Qwen3 1.7B`）；翻译引擎支持 **纯 CPU（不抢 VRChat 显存）** 或 **Vulkan GPU 加速**，且在关闭悬浮窗空闲后自动释放内存与显存。
 - **模型按需自由搭配**：
   - **自身语音转文字**：可分别选择语音识别模型（默认 `qwen-audio-3.1-asr-flash-streaming`）和翻译模型（默认 `deepseek-v4.1-flash`，可选 `qwen-mt-flash` 或其他服务商模型）。
   - **实时翻译他人语音**：可在 **「同传模式」**（`qwen3.8-livetranslate-flash-realtime`）和 **「先转文字后翻译模式」**（分别选择识别与翻译模型）之间直接切换。
@@ -146,6 +151,8 @@ VR 模式自带内置虚拟键盘能直接调用**系统输入法**，如微软�
 
 ### 第三方组件署名
 
+#### 界面框架（Slint）
+
 本项目的桌面/VR 界面基于 [Slint](https://slint.dev) 构建，并依据 **Slint Royalty-free Desktop, Mobile, and Web Applications License v2.0** 分发：
 
 <p>
@@ -153,3 +160,16 @@ VR 模式自带内置虚拟键盘能直接调用**系统输入法**，如微软�
     <img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="200" />
   </a>
 </p>
+
+#### 可选本地推理引擎与模型（按需下载）
+
+本项目的本地离线语音识别与翻译功能所调用的推理引擎与模型权重均由用户端按需从公开源下载，**不包含在本项目发行包内**；其版权与使用条款均归各自上游项目所有，不受本项目 `MITNC-1.0` 限制：
+
+| 组件 | 归属 / 来源 | 许可证 |
+| :--- | :--- | :--- |
+| **[llama.cpp](https://github.com/ggml-org/llama.cpp)** | ggml-org | MIT License |
+| **[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)** | k2-fsa | Apache License 2.0 |
+| **[SenseVoiceSmall](https://github.com/FunAudioLLM/SenseVoice)** | SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group | FunASR Model License v1.1 |
+| **[Fun-ASR-Nano](https://github.com/FunAudioLLM/Fun-ASR)** | FunAudioLLM / FunASR, Alibaba Group（含 Qwen3-0.6B） | Apache License 2.0 |
+| **[Qwen3-ASR-1.7B](https://github.com/QwenLM/Qwen3-ASR)** | Qwen, Alibaba Group | Apache License 2.0 |
+| **[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B)** | Qwen, Alibaba Group（GGUF 量化由 [Unsloth](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF) 提供） | Apache License 2.0 |

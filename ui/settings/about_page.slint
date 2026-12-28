@@ -1,8 +1,88 @@
 import { Theme } from "../theme.slint";
 import { GroupBox, ActionButton } from "../components/settings_controls.slint";
 
+component AttributionRow inherits Rectangle {
+    in property <string> name;
+    in property <string> author;
+    in property <string> license-name;
+    in property <string> url: "";
+    callback open-url(string);
+
+    border-radius: 6px;
+    background: #0d1320;
+    border-width: 1px;
+    border-color: Theme.border-color;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 10px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 3px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: root.name;
+                    color: Theme.text-primary;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    height: 19px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: #172338;
+                    border-width: 1px;
+                    border-color: #2c3f60;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: root.license-name;
+                            color: #7dd3fc;
+                            font-size: 10px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.author;
+                color: Theme.text-muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.url != "" : VerticalLayout {
+            alignment: center;
+
+            ActionButton {
+                width: 64px;
+                height: 28px;
+                label: "主页";
+                clicked => { root.open-url(root.url); }
+            }
+        }
+    }
+}
+
 export component AboutPage inherits VerticalLayout {
     callback copy-qq-group-clicked;
+    callback open-external-url(string);
 
     spacing: 14px;
 
@@ -46,6 +126,149 @@ export component AboutPage inherits VerticalLayout {
                         clicked => { root.copy-qq-group-clicked(); }
                     }
                 }
+            }
+        }
+    }
+
+    GroupBox {
+        title: "界面框架署名（Slint）";
+
+        Rectangle {
+            border-radius: 6px;
+            background: #0d1320;
+            border-width: 1px;
+            border-color: Theme.border-color;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 12px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        Text {
+                            text: "Made with Slint";
+                            color: Theme.text-primary;
+                            font-size: 14px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            height: 19px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 9px;
+                            background: #14332a;
+                            border-width: 1px;
+                            border-color: #22c55e55;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: "Slint Royalty-free License v2.0";
+                                    color: #86efac;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "本应用的桌面与 VR 界面基于 Slint 构建，并依据 Slint Royalty-free Desktop, Mobile, and Web Applications License v2.0 分发。";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    ActionButton {
+                        width: 84px;
+                        height: 30px;
+                        label: "Slint 官网";
+                        base-color: #1c324a;
+                        hover-color: #254466;
+                        label-color: #7dd3fc;
+                        clicked => { root.open-external-url("https://slint.dev"); }
+                    }
+                }
+            }
+        }
+    }
+
+    GroupBox {
+        title: "可选本地推理引擎与模型署名";
+
+        VerticalLayout {
+            spacing: 8px;
+
+            Text {
+                text: "以下本地推理引擎与模型均由用户按需从公开源下载，不随本程序发行包内置，各自受其原始开源 / 模型协议约束：";
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            AttributionRow {
+                name: "llama.cpp";
+                author: "ggml-org（本地翻译推理引擎）";
+                license-name: "MIT";
+                url: "https://github.com/ggml-org/llama.cpp";
+                open-url(u) => { root.open-external-url(u); }
+            }
+
+            AttributionRow {
+                name: "sherpa-onnx";
+                author: "k2-fsa（本地离线语音识别引擎）";
+                license-name: "Apache-2.0";
+                url: "https://github.com/k2-fsa/sherpa-onnx";
+                open-url(u) => { root.open-external-url(u); }
+            }
+
+            AttributionRow {
+                name: "SenseVoiceSmall";
+                author: "SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group";
+                license-name: "FunASR Model License v1.1";
+                url: "https://github.com/FunAudioLLM/SenseVoice";
+                open-url(u) => { root.open-external-url(u); }
+            }
+
+            AttributionRow {
+                name: "Fun-ASR-Nano";
+                author: "FunAudioLLM / FunASR, Alibaba Group（含 Qwen3-0.6B）";
+                license-name: "Apache-2.0";
+                url: "https://github.com/FunAudioLLM/Fun-ASR";
+                open-url(u) => { root.open-external-url(u); }
+            }
+
+            AttributionRow {
+                name: "Qwen3-ASR-1.7B";
+                author: "Qwen, Alibaba Group";
+                license-name: "Apache-2.0";
+                url: "https://github.com/QwenLM/Qwen3-ASR";
+                open-url(u) => { root.open-external-url(u); }
+            }
+
+            AttributionRow {
+                name: "Qwen3-1.7B";
+                author: "Qwen, Alibaba Group（GGUF 量化由 Unsloth 提供）";
+                license-name: "Apache-2.0";
+                url: "https://huggingface.co/Qwen/Qwen3-1.7B";
+                open-url(u) => { root.open-external-url(u); }
             }
         }
     }

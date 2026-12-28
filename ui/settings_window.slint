@@ -644,6 +644,7 @@ export component SettingsWindow inherits Window {
                     about-page := AboutPage {
                         visible: root.active-tab == 4;
                         width: body-flick.width;
+                        open-external-url(url) => { root.open-external-url(url); }
                     }
                 }
 
