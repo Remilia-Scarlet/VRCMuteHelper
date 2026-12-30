@@ -57,7 +57,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use tracing::{info, warn};
 use translate_session::TranslateController;
-use vrc_core::{logging, AppConfig, SharedUsageStore, UsageStats};
+use vrc_core::{
+    history_dir_beside_config, logging, AppConfig, SharedHistoryStore, SharedUsageStore, UsageStats,
+};
 use vrc_openvr::{OpenVrError, SteamVrRuntime};
 use vrc_render::{SpeakHudHost, TranslateHudHost, VecModel, VrcSlintPlatform};
 use vrc_speech::LocalGateway;
@@ -128,21 +130,36 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let usage = SharedUsageStore::open(UsageStats::path_beside_config(&config_path));
+    let history = {
+        let hist_cfg = config.borrow().history.clone();
+        SharedHistoryStore::open(
+            history_dir_beside_config(&config_path),
+            hist_cfg.enabled,
+            hist_cfg.retention_days,
+        )
+    };
     let local_gateway = LocalGateway::start(runtime.handle(), config.borrow().local_models.clone())?;
     config
         .borrow_mut()
         .models
         .set_local_base_url(local_gateway.base_url());
-    let mut speak = SpeakController::spawn(&config.borrow(), runtime.handle(), usage.clone());
+    let mut speak = SpeakController::spawn(
+        &config.borrow(),
+        runtime.handle(),
+        usage.clone(),
+        history.clone(),
+    );
     let mut translate = TranslateController::spawn(
         &config.borrow(),
         runtime.handle(),
         usage,
+        history.clone(),
         Rc::new(VecModel::default()),
     );
     let result = run_ui(
         config,
         config_path,
+        history,
         preview_mode,
         force_desktop_overlay,
         &mut speak,
@@ -167,6 +184,7 @@ fn main() -> Result<()> {
 fn run_ui(
     config: Rc<RefCell<AppConfig>>,
     config_path: PathBuf,
+    history_store: SharedHistoryStore,
     preview_mode: bool,
     force_desktop_overlay: bool,
     speak_ctrl: &mut SpeakController,
@@ -229,6 +247,7 @@ fn run_ui(
     #[cfg(windows)]
     let desktop_settings = DesktopSettingsHost::open(
         config_save.clone(),
+        history_store,
         Rc::clone(&signals.speak_visible),
         Rc::clone(&signals.translate_visible),
         local_gateway,
@@ -294,9 +313,14 @@ mod tests {
         let usage = SharedUsageStore::open(
             std::env::temp_dir().join(format!("vrc-shutdown-{}.json", std::process::id())),
         );
+        let history = SharedHistoryStore::open(
+            std::env::temp_dir().join(format!("vrc-shutdown-hist-{}", std::process::id())),
+            false,
+            30,
+        );
         let runtime = tokio::runtime::Handle::current();
-        let speak = SpeakController::spawn(&cfg, &runtime, usage.clone());
-        let translate = TranslateController::spawn(&cfg, &runtime, usage, Rc::default());
+        let speak = SpeakController::spawn(&cfg, &runtime, usage.clone(), history.clone());
+        let translate = TranslateController::spawn(&cfg, &runtime, usage, history, Rc::default());
         let speak_tx = speak.command_sender();
         let translate_tx = translate.command_sender();
         let (a, b) = tokio::time::timeout(Duration::from_secs(3), async {

@@ -316,6 +316,10 @@ impl<'a> DesktopLoop<'a> {
         if self.session.signals.settings_btn_clicked.take() {
             self.session.desktop_settings.bring_to_front();
         }
+        if let Some(filter) = self.session.signals.history_btn_clicked.borrow_mut().take() {
+            self.session.desktop_settings.open_history_tab(filter);
+            self.session.desktop_settings.bring_to_front();
+        }
         false
     }
 

@@ -102,6 +102,7 @@ fn manager(mode: TranslateMode) -> TranslateSessionManager {
             std::process::id(),
             std::thread::current().id()
         ))),
+        None,
         providers,
         mpsc::unbounded_channel().1,
         mpsc::unbounded_channel().0,
@@ -971,4 +972,122 @@ fn provider_error_emits_detailed_footer_and_recovery_clears_it() {
         }
     }
     assert_eq!(cleared, Some((0, String::new())));
+}
+
+#[test]
+fn finalized_and_cleared_subtitles_are_recorded_once_in_history() {
+    let dir = std::env::temp_dir().join(format!(
+        "vrc-translate-hist-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = SharedHistoryStore::open(dir.clone(), true, 30);
+
+    let mut m = manager(TranslateMode::LiveTranslate);
+    m.history_store = Some(store.clone());
+
+    // Partial subtitle must not be recorded yet.
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "u1".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "こん".into(),
+            translated_text: "你".into(),
+            is_final: false,
+        },
+    );
+    assert!(store.list_dates().is_empty());
+
+    // Finalizing records once; a duplicate final event does not append a second line.
+    let final_ev = TranslateEvent {
+        utterance_id: "u1".into(),
+        speaker_id: "S1".into(),
+        source_lang: "ja".into(),
+        original_text: "こんばんは".into(),
+        translated_text: "晚上好".into(),
+        is_final: true,
+    };
+    m.on_live_update(1, final_ev.clone());
+    m.on_live_update(1, final_ev);
+
+    // A pending subtitle is finalized and saved when Clear is triggered.
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "u2".into(),
+            speaker_id: "S2".into(),
+            source_lang: "en".into(),
+            original_text: "See you tomorrow".into(),
+            translated_text: "明天见".into(),
+            is_final: false,
+        },
+    );
+    m.handle_command(TranslateCommand::Clear);
+
+    let dates = store.list_dates();
+    assert_eq!(dates.len(), 1);
+    let entries = store.read_date(&dates[0]);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].translated_text, "晚上好");
+    assert_eq!(entries[1].translated_text, "明天见");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recorded_utterances_eviction_does_not_skip_pending_subtitles() {
+    let dir = std::env::temp_dir().join(format!(
+        "vrc-translate-hist-evict-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = SharedHistoryStore::open(dir.clone(), true, 30);
+
+    let mut m = manager(TranslateMode::LiveTranslate);
+    m.history_store = Some(store.clone());
+
+    // Pre-populate over the 4096 eviction threshold with historical IDs.
+    for i in 0..4097 {
+        m.recorded_utterances.insert(format!("old_{i}"));
+    }
+
+    // A partial subtitle arrives and triggers eviction during emit_subtitles().
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "pending_u1".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "おは".into(),
+            translated_text: "早".into(),
+            is_final: false,
+        },
+    );
+    assert!(store.list_dates().is_empty());
+    assert!(m.recorded_utterances.is_empty());
+
+    // Once finalized, it must still be recorded instead of being skipped.
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "pending_u1".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "おはよう".into(),
+            translated_text: "早上好".into(),
+            is_final: true,
+        },
+    );
+
+    let dates = store.list_dates();
+    assert_eq!(dates.len(), 1);
+    let entries = store.read_date(&dates[0]);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].translated_text, "早上好");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

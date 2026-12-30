@@ -337,6 +337,13 @@ impl<'a> VrLoop<'a> {
             );
         }
 
+        if let Some(filter) = self.signals.history_btn_clicked.borrow_mut().take() {
+            #[cfg(windows)]
+            self.desktop_settings.open_history_tab(filter);
+            self.settings_vr_visible = true;
+            info!(filter, "Opened in-VR Settings overlay on History tab");
+        }
+
         if self.settings_vr_visible != self.applied_settings_vis {
             self.sync_settings_visibility()?;
         }

@@ -56,6 +56,7 @@ pub struct AppConfig {
     pub translate_provider: TranslateProviderConfig,
     pub windows: WindowsConfig,
     pub desktop: DesktopModeConfig,
+    pub history: HistoryConfig,
 }
 
 impl Default for AppConfig {
@@ -69,6 +70,26 @@ impl Default for AppConfig {
             translate_provider: TranslateProviderConfig::default(),
             windows: WindowsConfig::default(),
             desktop: DesktopModeConfig::default(),
+            history: HistoryConfig::default(),
+        }
+    }
+}
+
+/// Persistent settings for local Speak & Translate history recording.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HistoryConfig {
+    /// Master switch for recording finalized Speak utterances and Translate subtitles.
+    pub enabled: bool,
+    /// Number of days to retain daily `.jsonl` files (`0` = keep forever; default `30`).
+    pub retention_days: u32,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: 30,
         }
     }
 }

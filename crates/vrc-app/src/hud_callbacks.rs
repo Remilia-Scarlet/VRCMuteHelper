@@ -13,6 +13,8 @@ pub(crate) struct HudSignals {
     pub speak_visible: Rc<RefCell<bool>>,
     pub translate_visible: Rc<RefCell<bool>>,
     pub settings_btn_clicked: Rc<RefCell<bool>>,
+    /// Requested History tab filter when a HUD's "历史" shortcut is clicked (`1=speak, 2=translate`).
+    pub history_btn_clicked: Rc<RefCell<Option<i32>>>,
     pub speak_drag_pressed: Rc<Cell<bool>>,
     pub translate_drag_pressed: Rc<Cell<bool>>,
     pub is_desktop_mode: Rc<RefCell<bool>>,
@@ -30,6 +32,7 @@ pub(crate) fn bind_hud_callbacks(
     let speak_visible = Rc::new(RefCell::new(preview_mode));
     let translate_visible = Rc::new(RefCell::new(preview_mode));
     let settings_btn_clicked = Rc::new(RefCell::new(false));
+    let history_btn_clicked = Rc::new(RefCell::new(None));
     let speak_drag_pressed = Rc::new(Cell::new(false));
     let translate_drag_pressed = Rc::new(Cell::new(false));
     let is_desktop_mode = Rc::new(RefCell::new(false));
@@ -204,6 +207,20 @@ pub(crate) fn bind_hud_callbacks(
         });
     }
     {
+        let flag = Rc::clone(&history_btn_clicked);
+        speak_hud.ui.on_history_clicked(move || {
+            info!("Slint callback fired: SpeakHud::history_clicked");
+            *flag.borrow_mut() = Some(1);
+        });
+    }
+    {
+        let flag = Rc::clone(&history_btn_clicked);
+        translate_hud.ui.on_history_clicked(move || {
+            info!("Slint callback fired: TranslateHud::history_clicked");
+            *flag.borrow_mut() = Some(2);
+        });
+    }
+    {
         let flag = Rc::clone(&settings_btn_clicked);
         speak_hud.ui.on_settings_clicked(move || {
             info!("Slint callback fired: SpeakHud::settings_clicked");
@@ -234,6 +251,7 @@ pub(crate) fn bind_hud_callbacks(
         speak_visible,
         translate_visible,
         settings_btn_clicked,
+        history_btn_clicked,
         speak_drag_pressed,
         translate_drag_pressed,
         is_desktop_mode,

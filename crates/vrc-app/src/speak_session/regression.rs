@@ -586,7 +586,7 @@ async fn clear_or_close_cancels_cooldown_and_forgets_history() {
             send_typing_indicator: false,
             ..Default::default()
         };
-        let sender = tokio::spawn(osc_sender::run_osc_sender(cfg, osc, mgr.ui_tx.clone()));
+        let sender = tokio::spawn(osc_sender::run_osc_sender(cfg, osc, mgr.ui_tx.clone(), None));
         confirm(&mut mgr, "first");
         confirm(&mut mgr, "cancel");
         confirm(&mut mgr, "also cancel");
@@ -1465,7 +1465,7 @@ async fn osc_sender_processes_typing_immediately_during_chatbox_cooldown() {
     };
     let (tx, rx) = mpsc::unbounded_channel();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-    let handle = tokio::spawn(super::osc_sender::run_osc_sender(osc_cfg, rx, ui_tx));
+    let handle = tokio::spawn(super::osc_sender::run_osc_sender(osc_cfg, rx, ui_tx, None));
 
     let (_c1, rx1) = watch::channel(false);
     let (_c2, rx2) = watch::channel(false);

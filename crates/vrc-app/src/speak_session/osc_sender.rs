@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{info, warn};
-use vrc_core::{OscClient, OscConfig};
+use vrc_core::{OscClient, OscConfig, SharedHistoryStore};
 
 use super::{
     CHATBOX_PREV_RETENTION, ChatboxHistoryMerger, SpeakUiUpdate, chatbox::ChatboxUtterance,
@@ -19,13 +19,22 @@ pub(super) enum OscTaskMsg {
 
 pub(super) struct QueuedText {
     text: ChatboxUtterance,
+    /// Original utterance retained for local history even when `translation_only` strips `text.orig`.
+    history_orig: String,
+    translation_only: bool,
     cancelled: watch::Receiver<bool>,
 }
 
 impl QueuedText {
     #[cfg(test)]
     pub(super) fn for_test(text: ChatboxUtterance, cancelled: watch::Receiver<bool>) -> Self {
-        Self { text, cancelled }
+        let history_orig = text.orig.clone();
+        Self {
+            text,
+            history_orig,
+            translation_only: false,
+            cancelled,
+        }
     }
 
     /// Compose against only successful writes, after cooldown. The cancellation read lock
@@ -59,7 +68,11 @@ enum Pending {
         only: bool,
         cancel: watch::Sender<bool>,
     },
-    Ready(ChatboxUtterance),
+    Ready {
+        text: ChatboxUtterance,
+        history_orig: String,
+        translation_only: bool,
+    },
 }
 
 /// Confirmation order is independent of both translation completion order and STT generation.
@@ -100,7 +113,13 @@ impl Outbox {
         })
     }
 
-    pub(super) fn finish(&mut self, job: Option<super::JobId>, text: Option<ChatboxUtterance>) {
+    pub(super) fn finish(
+        &mut self,
+        job: Option<super::JobId>,
+        text: Option<ChatboxUtterance>,
+        history_orig: String,
+        translation_only: bool,
+    ) {
         if let Some(job) = job {
             let Some(index) = self
                 .pending
@@ -110,17 +129,32 @@ impl Outbox {
                 return;
             };
             if let Some(text) = text {
-                self.pending[index] = Pending::Ready(text);
+                self.pending[index] = Pending::Ready {
+                    text,
+                    history_orig,
+                    translation_only,
+                };
             } else {
                 self.pending.remove(index);
             }
         } else if let Some(text) = text {
-            self.pending.push_back(Pending::Ready(text));
+            self.pending.push_back(Pending::Ready {
+                text,
+                history_orig,
+                translation_only,
+            });
         }
-        while matches!(self.pending.front(), Some(Pending::Ready(_))) {
-            if let Some(Pending::Ready(text)) = self.pending.pop_front() {
+        while matches!(self.pending.front(), Some(Pending::Ready { .. })) {
+            if let Some(Pending::Ready {
+                text,
+                history_orig,
+                translation_only,
+            }) = self.pending.pop_front()
+            {
                 let _ = self.tx.send(OscTaskMsg::SendText(QueuedText {
                     text,
+                    history_orig,
+                    translation_only,
                     cancelled: self.cancel.subscribe(),
                 }));
             }
@@ -140,8 +174,13 @@ impl Outbox {
                 *only = true;
                 true
             }
-            Pending::Ready(text) => {
+            Pending::Ready {
+                text,
+                translation_only,
+                ..
+            } => {
                 text.orig.clear();
+                *translation_only = true;
                 !text.translations.is_empty()
             }
         });
@@ -166,6 +205,7 @@ pub(super) async fn run_osc_sender(
     osc_cfg: OscConfig,
     mut rx: mpsc::UnboundedReceiver<OscTaskMsg>,
     ui_tx: mpsc::UnboundedSender<SpeakUiUpdate>,
+    history_store: Option<SharedHistoryStore>,
 ) {
     let mut history =
         ChatboxHistoryMerger::new(osc_cfg.max_chars_per_message, CHATBOX_PREV_RETENTION);
@@ -189,7 +229,14 @@ pub(super) async fn run_osc_sender(
         // If a send is queued and the rate-limit cooldown has already elapsed, dispatch it now.
         if !pending_sends.is_empty() && client.remaining_cooldown().is_zero() {
             if let Some(text) = pending_sends.pop_front() {
-                dispatch_queued_text(text, &mut history, &mut client, &mut last_typing, &ui_tx);
+                dispatch_queued_text(
+                    text,
+                    &mut history,
+                    &mut client,
+                    &mut last_typing,
+                    &ui_tx,
+                    history_store.as_ref(),
+                );
             }
             continue;
         }
@@ -240,7 +287,14 @@ pub(super) async fn run_osc_sender(
             }
             _ = cooldown_fut => {
                 if let Some(text) = pending_sends.pop_front() {
-                    dispatch_queued_text(text, &mut history, &mut client, &mut last_typing, &ui_tx);
+                    dispatch_queued_text(
+                        text,
+                        &mut history,
+                        &mut client,
+                        &mut last_typing,
+                        &ui_tx,
+                        history_store.as_ref(),
+                    );
                 }
             }
         }
@@ -253,10 +307,19 @@ fn dispatch_queued_text(
     client: &mut OscClient,
     last_typing: &mut Option<bool>,
     ui_tx: &mpsc::UnboundedSender<SpeakUiUpdate>,
+    history_store: Option<&SharedHistoryStore>,
 ) {
     if *text.cancelled.borrow() {
         return;
     }
+    let history_orig = text.history_orig.clone();
+    let history_translations: Vec<(String, String)> = text
+        .text
+        .translations
+        .iter()
+        .map(|(lang, translated)| ((*lang).to_string(), translated.clone()))
+        .collect();
+    let translation_only = text.translation_only;
     // The merger already fits one packet to max_chars_per_message.
     match text.write_to(history, |payload| client.send_chatbox_input(payload, true)) {
         Ok(Some(payload)) => {
@@ -264,6 +327,9 @@ fn dispatch_queued_text(
                 chars = payload.chars().count(),
                 "Sent Speak text to VRChat OSC"
             );
+            if let Some(store) = history_store {
+                store.record_speak(&history_orig, &history_translations, translation_only);
+            }
             let _ = ui_tx.send(SpeakUiUpdate::ChatboxSent(payload));
             if *last_typing != Some(false) && client.send_typing(false).is_ok() {
                 *last_typing = Some(false);
@@ -272,5 +338,88 @@ fn dispatch_queued_text(
         }
         Ok(None) => {}
         Err(err) => warn!(%err, "Failed to send OSC /chatbox/input"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+    use vrc_core::HistoryKind;
+
+    #[tokio::test]
+    async fn osc_sender_records_dispatched_speak_history_and_skips_cancelled() {
+        let listener = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        let port = listener.local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!(
+            "vrc-osc-history-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SharedHistoryStore::open(dir.clone(), true, 30);
+
+        let osc_cfg = OscConfig {
+            host: "127.0.0.1".into(),
+            port,
+            send_typing_indicator: false,
+            auto_send: false,
+            max_chars_per_message: 144,
+            min_send_interval_ms: 0,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(run_osc_sender(osc_cfg, rx, ui_tx, Some(store.clone())));
+
+        let mut outbox = Outbox::new(tx);
+        // 1) Normal send with translation
+        outbox.finish(
+            None,
+            Some(ChatboxUtterance::new("你好世界", &[("en", "Hello world".into())])),
+            "你好世界".into(),
+            false,
+        );
+        // 2) Translation-only send: OSC omits orig, local history retains orig + flag
+        outbox.finish(
+            None,
+            Some(ChatboxUtterance::new("", &[("ja", "こんにちは".into())])),
+            "仅本地可见原文".into(),
+            true,
+        );
+        // 3) Cancelled item must not be sent or recorded
+        let (cancel_tx, cancel_rx) = watch::channel(true);
+        let _ = cancel_tx;
+        let _ = outbox.tx.send(OscTaskMsg::SendText(QueuedText::for_test(
+            ChatboxUtterance::new("不应写入", &[]),
+            cancel_rx,
+        )));
+
+        drop(outbox);
+        handle.await.unwrap();
+
+        let mut sent_payloads = Vec::new();
+        while let Ok(ev) = ui_rx.try_recv() {
+            if let SpeakUiUpdate::ChatboxSent(p) = ev {
+                sent_payloads.push(p);
+            }
+        }
+        assert_eq!(sent_payloads.len(), 2);
+        assert!(sent_payloads[0].contains("你好世界"));
+        assert!(!sent_payloads[1].contains("仅本地可见原文"));
+        assert!(sent_payloads[1].contains("こんにちは"));
+
+        let dates = store.list_dates();
+        assert_eq!(dates.len(), 1);
+        let entries = store.read_date(&dates[0]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, HistoryKind::Speak);
+        assert_eq!(entries[0].original_text, "你好世界");
+        assert_eq!(entries[0].translations.len(), 1);
+        assert!(!entries[0].translation_only);
+        assert_eq!(entries[1].original_text, "仅本地可见原文");
+        assert_eq!(entries[1].translations[0].text, "こんにちは");
+        assert!(entries[1].translation_only);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

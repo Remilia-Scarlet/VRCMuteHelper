@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
-use vrc_core::{AppConfig, SharedUsageStore, UsageSnapshot};
+use vrc_core::{AppConfig, SharedHistoryStore, SharedUsageStore, UsageSnapshot};
 use vrc_render::{Model, ModelRc, SubtitleItem, TranslateHudHost, VecModel};
 
 use super::{
@@ -28,6 +28,7 @@ impl TranslateController {
         cfg: &AppConfig,
         runtime_handle: &TokioHandle,
         usage_store: SharedUsageStore,
+        history_store: SharedHistoryStore,
         items_model: Rc<VecModel<SubtitleItem>>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -51,6 +52,7 @@ impl TranslateController {
             tr_cfg,
             DEFAULT_SUBTITLE_BUFFER_CAPACITY,
             usage_store,
+            Some(history_store),
             providers,
             cmd_rx,
             ui_tx,

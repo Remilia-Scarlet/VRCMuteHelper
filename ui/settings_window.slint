@@ -6,6 +6,7 @@ import { ModelManagerDialog } from "settings/model_manager_dialog.slint";
 import { AudioPage } from "settings/audio_page.slint";
 import { VrPage } from "settings/vr_page.slint";
 import { DesktopPage } from "settings/desktop_page.slint";
+import { HistoryPage, HistoryRow } from "settings/history_page.slint";
 import { AboutPage } from "settings/about_page.slint";
 import { ApiKeyTutorialDialog } from "settings/api_key_tutorial_dialog.slint";
 import { TranslateModeDialog } from "settings/translate_mode_dialog.slint";
@@ -14,7 +15,7 @@ import { UpdateDialog } from "settings/update_dialog.slint";
 import { UsageDetailsDialog, ModelUsageRow } from "settings/usage_details_dialog.slint";
 import { MarkdownBlockItem } from "components/markdown_view.slint";
 
-export { ModelUsageRow, ModelOptionRow, ProviderListItem, ManagedModelRow, LocalModelRow, LocalRuntimeCardData, MarkdownBlockItem }
+export { ModelUsageRow, ModelOptionRow, ProviderListItem, ManagedModelRow, LocalModelRow, LocalRuntimeCardData, MarkdownBlockItem, HistoryRow }
 
 export component SettingsWindow inherits Window {
     title: "VRCMuteHelper 控制台";
@@ -30,7 +31,20 @@ export component SettingsWindow inherits Window {
     in property <string> config-path: "";
     in-out property <string> status-banner: "";
     in-out property <int> status-banner-level: 0; // 0=neutral, 1=ok, 3=err
-    in-out property <int> active-tab: 0; // 0=models, 1=audio-vad, 2=vr-mode, 3=desktop-mode, 4=about
+    in-out property <int> active-tab: 0; // 0=models, 1=audio-vad, 2=vr-mode, 3=desktop-mode, 4=about, 5=history
+
+    // History tab state
+    in property <bool> history-enabled <=> history-page.history-enabled;
+    in property <int> history-retention-days <=> history-page.retention-days;
+    in property <int> history-filter-kind <=> history-page.filter-kind;
+    in property <string> history-selected-date <=> history-page.selected-date;
+    in property <bool> history-can-prev-date <=> history-page.can-prev-date;
+    in property <bool> history-can-next-date <=> history-page.can-next-date;
+    in property <string> history-summary-text <=> history-page.summary-text;
+    in property <[HistoryRow]> history-rows <=> history-page.rows;
+    in property <bool> history-has-more <=> history-page.has-more;
+    in property <int> history-remaining-count <=> history-page.remaining-count;
+    in-out property <int> history-confirm-clear-mode <=> history-page.confirm-clear-mode;
 
     // Auto-update badge & download progress dialog
     in property <bool> update-available: false;
@@ -275,7 +289,22 @@ export component SettingsWindow inherits Window {
     callback desktop-edit-translate-mode-changed(int);
     callback reset-desktop-window <=> desktop-page.reset-desktop-window;
     callback copy-qq-group-clicked <=> about-page.copy-qq-group-clicked;
+    callback history-filter-changed <=> history-page.filter-changed;
+    callback history-prev-date-clicked <=> history-page.prev-date-clicked;
+    callback history-next-date-clicked <=> history-page.next-date-clicked;
+    callback history-copy-entry-clicked <=> history-page.copy-entry-clicked;
+    callback history-load-more-clicked <=> history-page.load-more-clicked;
+    callback history-toggle-enabled-clicked <=> history-page.toggle-enabled-clicked;
+    callback history-retention-days-changed <=> history-page.retention-days-changed;
+    callback history-open-dir-clicked <=> history-page.open-dir-clicked;
+    callback history-clear-date-clicked <=> history-page.clear-date-clicked;
+    callback history-clear-all-clicked <=> history-page.clear-all-clicked;
+    callback history-tab-selected;
     callback close-vr-overlay;
+
+    public function reset-body-scroll() {
+        body-flick.content-y = 0px;
+    }
     callback drag-surface-pressed;
     callback update-badge-clicked;
     callback retry-update-download;
@@ -427,6 +456,20 @@ export component SettingsWindow inherits Window {
                 }
 
                 SidebarNavItem {
+                    label: "历史记录";
+                    active: root.active-tab == 5;
+                    clicked => {
+                        if (root.desktop-recording-slot != -1) {
+                            root.start-hotkey-record(-1);
+                        }
+                        root.history-confirm-clear-mode = 0;
+                        root.active-tab = 5;
+                        body-flick.content-y = 0px;
+                        root.history-tab-selected();
+                    }
+                }
+
+                SidebarNavItem {
                     label: "关于";
                     active: root.active-tab == 4;
                     clicked => {
@@ -537,6 +580,7 @@ export component SettingsWindow inherits Window {
                         : root.active-tab == 1 ? "音频设置"
                         : root.active-tab == 2 ? "VR 模式设置"
                         : root.active-tab == 3 ? "桌面模式设置"
+                        : root.active-tab == 5 ? "历史记录"
                         : "关于";
                     color: Theme.text-primary;
                     font-size: 22px;
@@ -593,6 +637,7 @@ export component SettingsWindow inherits Window {
                         : root.active-tab == 1 ? audio-page.preferred-height
                         : root.active-tab == 2 ? vr-page.preferred-height
                         : root.active-tab == 3 ? desktop-page.preferred-height
+                        : root.active-tab == 5 ? history-page.preferred-height
                         : about-page.preferred-height;
 
                     models-page := ModelsPage {
@@ -645,6 +690,11 @@ export component SettingsWindow inherits Window {
                         visible: root.active-tab == 4;
                         width: body-flick.width;
                         open-external-url(url) => { root.open-external-url(url); }
+                    }
+
+                    history-page := HistoryPage {
+                        visible: root.active-tab == 5;
+                        width: body-flick.width;
                     }
                 }
 

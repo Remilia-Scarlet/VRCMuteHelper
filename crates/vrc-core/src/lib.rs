@@ -6,6 +6,7 @@
 //! - [`local_models`]: Built-in local model catalog, storage paths, hardware profiles, and download routing.
 //! - [`usage`]: Shared token/CNY cost ledger (`usage.json`) with daily/monthly rollover.
 //! - [`events`]: Cross-layer application events and 3D HUD pose descriptors.
+//! - [`history`]: Daily-partitioned JSONL Speak & Translate history store (`history/YYYY-MM-DD.jsonl`).
 //! - [`hotkey`]: Parsing, validation, and formatting for Windows global/contextual hotkeys.
 //! - [`osc`]: VRChat UDP OSC client (`/chatbox/input`, `/chatbox/typing`) and packet encoders.
 //! - [`markdown`]: Lightweight CommonMark/GFM subset parser for release notes and help dialogs.
@@ -13,6 +14,7 @@
 
 pub mod config;
 pub mod events;
+pub mod history;
 pub mod hotkey;
 pub mod local_models;
 pub mod logging;
@@ -25,11 +27,15 @@ pub mod usage;
 
 pub use config::{
     AppConfig, AudioConfig, ConfigError, DesktopEditTranslateMode, DesktopModeConfig,
-    DesktopWindowRect, OscConfig, SettingsVrWindowConfig, SpeakProviderConfig, SpeakWindowConfig,
-    TranslateCaptureMode, TranslateMode, TranslateProviderConfig, TranslateWindowConfig,
-    WindowAnchorMode, WindowsConfig,
+    DesktopWindowRect, HistoryConfig, OscConfig, SettingsVrWindowConfig, SpeakProviderConfig,
+    SpeakWindowConfig, TranslateCaptureMode, TranslateMode, TranslateProviderConfig,
+    TranslateWindowConfig, WindowAnchorMode, WindowsConfig,
 };
 pub use events::{AppEvent, HudKind, WindowPose};
+pub use history::{
+    history_dir_beside_config, parse_date_key, HistoryEntry, HistoryKind, HistoryTranslation,
+    SharedHistoryStore,
+};
 pub use local_models::{
     builtin_local_models, default_local_models_dir, find_local_model_spec, join_mirror_file_url,
     LocalDownloadCandidate, LocalDownloadPayload, LocalDownloadSource,

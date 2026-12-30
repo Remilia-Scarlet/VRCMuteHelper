@@ -914,11 +914,11 @@ mod tests {
                 .on_drag_surface_pressed(move || d.set(d.get() + 1));
         }
 
-        // Click directly on the 5th sidebar nav item ("关于"):
-        // Tab 1 center is at y = 144px and each SidebarNavItem is 44px tall, so Tab 4 sits at ~276px.
-        settings.surface.inject_pointer_moved(80.0, 276.0);
-        settings.surface.inject_pointer_pressed(80.0, 276.0);
-        settings.surface.inject_pointer_released(80.0, 276.0);
+        // Click directly on the 6th sidebar nav item ("关于"):
+        // Tab 1 center is at y = 144px and each SidebarNavItem is 44px tall, so "关于" sits at ~320px.
+        settings.surface.inject_pointer_moved(80.0, 320.0);
+        settings.surface.inject_pointer_pressed(80.0, 320.0);
+        settings.surface.inject_pointer_released(80.0, 320.0);
         assert_eq!(
             settings.ui.get_active_tab(),
             4,

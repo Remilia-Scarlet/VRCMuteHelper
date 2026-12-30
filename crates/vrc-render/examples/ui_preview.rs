@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use vrc_render::{
-    ChatboxPreviewHost, Color, LocalModelRow, LocalRuntimeCardData, ManagedModelRow,
+    ChatboxPreviewHost, Color, HistoryRow, LocalModelRow, LocalRuntimeCardData, ManagedModelRow,
     ModelOptionRow, ModelUsageRow, ProviderListItem, SettingsWindowHost, SharedString,
     SpeakHudHost, SubtitleItem, TranslateHudHost, VecModel, VrcSlintPlatform,
 };
@@ -139,6 +139,13 @@ const SCENES: &[SceneSpec] = &[
         default_w: 840,
         default_h: 720,
         description: "控制台 - 关于（使用建议与意见反馈 QQ 群）",
+    },
+    SceneSpec {
+        name: "settings_history",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 历史记录（说话与翻译混排时间线、按日切换与保留策略）",
     },
     SceneSpec {
         name: "settings_usage_dialog",
@@ -916,6 +923,67 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             let mut host = build_populated_settings(w, h);
             host.ui.set_active_tab(4);
             host.surface.render_if_needed().expect("render settings_about").to_vec()
+        }
+        "settings_history" => {
+            let mut host = build_populated_settings(w, h);
+            host.ui.set_active_tab(5);
+            host.ui.set_history_enabled(true);
+            host.ui.set_history_retention_days(30);
+            host.ui.set_history_filter_kind(0);
+            host.ui.set_history_selected_date("2026-12-30".into());
+            host.ui.set_history_can_prev_date(true);
+            host.ui.set_history_can_next_date(false);
+            host.ui
+                .set_history_summary_text("2026-12-30 · 共 54 条（已显示 50 条）".into());
+            host.ui.set_history_has_more(true);
+            host.ui.set_history_remaining_count(4);
+            let rows = Rc::new(VecModel::from(vec![
+                HistoryRow {
+                    time_text: "22:18:45".into(),
+                    is_speak: true,
+                    badge_text: "我".into(),
+                    badge_color: Color::from_rgb_u8(56, 189, 248),
+                    lang_text: "".into(),
+                    primary_text: "好呀，那我们这就去那个新开的居酒屋世界吧！".into(),
+                    secondary_text: "[EN] Sounds great, let's head to that new izakaya world!\n[JA] いいね、じゃあ新しくできた居酒屋ワールドに行こう！".into(),
+                    copy_text: "好呀，那我们这就去那个新开的居酒屋世界吧！".into(),
+                },
+                HistoryRow {
+                    time_text: "22:18:30".into(),
+                    is_speak: false,
+                    badge_text: "S1".into(),
+                    badge_color: Color::from_rgb_u8(56, 189, 248),
+                    lang_text: "JA".into(),
+                    primary_text: "要不要去刚才说的那个新开的居酒屋世界看看？".into(),
+                    secondary_text: "さっき話してた新しくできた居酒屋ワールド、行ってみない？".into(),
+                    copy_text: "要不要去刚才说的那个新开的居酒屋世界看看？".into(),
+                },
+                HistoryRow {
+                    time_text: "22:18:12".into(),
+                    is_speak: false,
+                    badge_text: "S2".into(),
+                    badge_color: Color::from_rgb_u8(251, 146, 60),
+                    lang_text: "EN".into(),
+                    primary_text: "这个模型的光照效果太棒了，我拍张照！".into(),
+                    secondary_text: "The lighting on this avatar looks awesome, let me take a photo!".into(),
+                    copy_text: "这个模型的光照效果太棒了，我拍张照！".into(),
+                },
+                HistoryRow {
+                    time_text: "22:17:58".into(),
+                    is_speak: true,
+                    badge_text: "我 · 仅译文".into(),
+                    badge_color: Color::from_rgb_u8(56, 189, 248),
+                    lang_text: "".into(),
+                    primary_text: "谢谢，这个衣服是我周末刚改的颜色。".into(),
+                    secondary_text: "Thanks! I just recolored the outfit over the weekend.".into(),
+                    copy_text: "谢谢，这个衣服是我周末刚改的颜色。".into(),
+                },
+            ]));
+            host.ui.set_history_rows(rows.into());
+            host.surface
+                .render_if_needed()
+                .expect("render settings_history")
+                .to_vec()
         }
         "settings_usage_dialog" => {
             let mut host = build_populated_settings(w, h);

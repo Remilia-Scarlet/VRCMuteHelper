@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
-use vrc_core::{AppConfig, SharedUsageStore, UsageSnapshot};
+use vrc_core::{AppConfig, SharedHistoryStore, SharedUsageStore, UsageSnapshot};
 use vrc_render::{Model, ModelRc, SpeakHudHost, VecModel};
 use vrc_speech::{SpeechToTextProvider, build_stt_provider};
 
@@ -36,7 +36,12 @@ pub struct SpeakController {
 }
 
 impl SpeakController {
-    pub fn spawn(cfg: &AppConfig, runtime: &TokioHandle, usage_store: SharedUsageStore) -> Self {
+    pub fn spawn(
+        cfg: &AppConfig,
+        runtime: &TokioHandle,
+        usage_store: SharedUsageStore,
+        history_store: SharedHistoryStore,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let (osc_tx, osc_rx) = mpsc::unbounded_channel();
@@ -55,7 +60,12 @@ impl SpeakController {
             .map(|m| m.billing_key())
             .unwrap_or_else(|| speak_cfg.model.clone());
         let recognition = super::Recognition::new(provider, billing_model);
-        let osc = runtime.spawn(run_osc_sender(osc_cfg, osc_rx, ui_tx.clone()));
+        let osc = runtime.spawn(run_osc_sender(
+            osc_cfg,
+            osc_rx,
+            ui_tx.clone(),
+            Some(history_store),
+        ));
         let mut manager = SpeakSessionManager::new(
             audio_cfg,
             speak_cfg,

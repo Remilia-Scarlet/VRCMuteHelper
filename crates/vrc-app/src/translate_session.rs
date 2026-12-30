@@ -20,7 +20,7 @@ use cascade::CascadeState;
 pub use controller::TranslateController;
 use live::LiveState;
 use provider::{Envelope, Event, Providers};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[allow(unused_imports)] // Preserve the public subtitle helpers at their original paths.
 pub use subtitle::{
     DEFAULT_SUBTITLE_BUFFER_CAPACITY, SubtitleBuffer, SubtitleEntry, speaker_color_rgb,
@@ -30,8 +30,8 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 use vrc_audio::{AudioEvent, LoopbackCaptureHandle, LoopbackStatus, start_tagged_loopback_capture};
 use vrc_core::{
-    AudioConfig, ResolvedModel, SharedUsageStore, TranslateMode, TranslateProviderConfig,
-    UsageSnapshot,
+    AudioConfig, ResolvedModel, SharedHistoryStore, SharedUsageStore, TranslateMode,
+    TranslateProviderConfig, UsageSnapshot,
 };
 use vrc_speech::{SpeechError, SttAudioInput, TranslateAudioInput, format_hud_error_detail};
 
@@ -79,6 +79,8 @@ pub struct TranslateSessionManager {
     audio_cfg: AudioConfig,
     translate_cfg: TranslateProviderConfig,
     usage_store: SharedUsageStore,
+    history_store: Option<SharedHistoryStore>,
+    recorded_utterances: HashSet<String>,
     providers: Providers,
     live: LiveState,
     cascade: CascadeState,
@@ -111,6 +113,7 @@ impl TranslateSessionManager {
         translate_cfg: TranslateProviderConfig,
         max_entries: usize,
         usage_store: SharedUsageStore,
+        history_store: Option<SharedHistoryStore>,
         providers: Providers,
         cmd_rx: mpsc::UnboundedReceiver<TranslateCommand>,
         ui_tx: mpsc::UnboundedSender<TranslateUiUpdate>,
@@ -120,6 +123,8 @@ impl TranslateSessionManager {
             audio_cfg,
             translate_cfg,
             usage_store,
+            history_store,
+            recorded_utterances: HashSet::new(),
             providers,
             live: LiveState::default(),
             cascade: CascadeState::new(),
@@ -268,7 +273,41 @@ impl TranslateSessionManager {
         }
     }
 
-    fn emit_subtitles(&self) {
+    /// Persist any newly finalized subtitle entries once per `utterance_id`.
+    fn record_finalized_subtitles(&mut self) {
+        let Some(store) = self.history_store.as_ref() else {
+            return;
+        };
+        for entry in self.subtitles.entries() {
+            if !entry.is_final {
+                continue;
+            }
+            if !self.recorded_utterances.insert(entry.utterance_id.clone()) {
+                continue;
+            }
+            store.record_translate(
+                &entry.speaker_id,
+                &entry.source_lang,
+                &entry.original_text,
+                &entry.translated_text,
+                entry.single_line_original,
+            );
+        }
+        // Bound dedup set memory during very long sessions while keeping active finalized buffer IDs.
+        if self.recorded_utterances.len() > 4096 {
+            let active_ids: HashSet<String> = self
+                .subtitles
+                .entries()
+                .iter()
+                .filter(|e| e.is_final)
+                .map(|e| e.utterance_id.clone())
+                .collect();
+            self.recorded_utterances = active_ids;
+        }
+    }
+
+    fn emit_subtitles(&mut self) {
+        self.record_finalized_subtitles();
         let _ = self.ui_tx.send(TranslateUiUpdate::Subtitles {
             generation: self.generation,
             items: self.subtitles.entries().to_vec(),
@@ -280,6 +319,9 @@ impl TranslateSessionManager {
             TranslateCommand::StartListening => self.start_listening(),
             TranslateCommand::StopListening => self.stop_listening(),
             TranslateCommand::Clear => {
+                // Finalize and record any non-empty pending utterances before clearing the HUD.
+                self.subtitles.finish_pending();
+                self.record_finalized_subtitles();
                 self.subtitles.clear();
                 self.reset_capture_gate();
                 self.emit_subtitles();

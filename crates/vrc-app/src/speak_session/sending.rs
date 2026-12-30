@@ -69,13 +69,14 @@ impl SpeakSessionManager {
         error_detail: Option<String>,
     ) -> bool {
         let mut text = aggregate_draft(&group);
+        let history_orig = text.orig.clone();
         // A later settings change must never relax privacy for an in-flight confirmation.
-        if self.policy.translation_only()
-            || job.and_then(|(id, _)| self.outbox.translation_only(id)) == Some(true)
-        {
+        let translation_only = self.policy.translation_only()
+            || job.and_then(|(id, _)| self.outbox.translation_only(id)) == Some(true);
+        if translation_only {
             text.translations = chatbox::completed_translations(&group, self.policy.max_chars);
             if text.translations.is_empty() {
-                self.outbox.finish(job.map(|j| j.0), None);
+                self.outbox.finish(job.map(|j| j.0), None, String::new(), false);
                 let (id, target) = job.unwrap_or_else(|| {
                     (self.translations.allocate(), self.retry_target(group.len()))
                 });
@@ -84,7 +85,8 @@ impl SpeakSessionManager {
             }
             text.orig.clear();
         }
-        self.outbox.finish(job.map(|j| j.0), Some(text));
+        self.outbox
+            .finish(job.map(|j| j.0), Some(text), history_orig, translation_only);
         true
     }
 

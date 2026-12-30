@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use vrc_audio::{list_input_devices, list_output_devices};
 use vrc_core::{
     is_modifier_vk, AppConfig, DesktopEditTranslateMode, DesktopWindowRect, HotkeySpec, HudKind,
-    UsageSnapshot, WindowAnchorMode,
+    SharedHistoryStore, UsageSnapshot, WindowAnchorMode,
 };
 use vrc_openvr::SteamVrBindingSnapshot;
 use vrc_render::{
@@ -30,6 +30,7 @@ use crate::updater::{UpdateController, UpdateStage, CURRENT_VERSION};
 
 mod audio;
 mod bindings;
+mod history;
 mod models;
 #[cfg(test)]
 mod tests;
@@ -111,6 +112,7 @@ pub struct DesktopSettingsHost {
     vr_frame_dirty: bool,
     last_usage: Rc<RefCell<UsageSnapshot>>,
     models: models::ModelsHandle,
+    history: history::HistoryHandle,
     updater: Rc<UpdateController>,
     rendered_release_notes: updates::ReleaseNotesCache,
     last_update_ui: (UpdateStage, u64, Option<u64>),
@@ -120,6 +122,7 @@ pub struct DesktopSettingsHost {
 impl DesktopSettingsHost {
     pub fn open(
         save: ConfigSave,
+        history_store: SharedHistoryStore,
         speak_visible: Rc<RefCell<bool>>,
         translate_visible: Rc<RefCell<bool>>,
         local_gateway: vrc_speech::LocalGateway,
@@ -180,6 +183,12 @@ impl DesktopSettingsHost {
             &translate_visible,
         );
         bind_about_callbacks(&host.ui, vrc_platform::clipboard::try_set_text);
+        let history = history::bind(
+            &host.ui,
+            &save,
+            history_store,
+            vrc_platform::clipboard::try_set_text,
+        );
 
         // Callback: Background empty-space press (used by VR unified click+drag interaction)
         let drag_surface_pressed = Rc::new(Cell::new(false));
@@ -206,6 +215,7 @@ impl DesktopSettingsHost {
             vr_frame_dirty: true,
             last_usage,
             models,
+            history,
             updater,
             rendered_release_notes,
             last_update_ui: (UpdateStage::Idle, 0, None),
@@ -254,6 +264,18 @@ impl DesktopSettingsHost {
 
     pub fn bring_to_front(&self) {
         self.window.bring_to_front();
+    }
+
+    /// Switch the console to the History tab with the given filter (`0=all, 1=speak, 2=translate`).
+    pub fn open_history_tab(&mut self, filter_kind: i32) {
+        if self.recording_slot.borrow_mut().take().is_some() {
+            self.host.ui.set_desktop_recording_slot(-1);
+            self.actions
+                .borrow_mut()
+                .push(SettingsAction::DesktopHotkeyRecordingChanged(false));
+        }
+        self.history.open_tab(&self.host.ui, filter_kind);
+        self.vr_frame_dirty = true;
     }
 
     pub fn set_vr_overlay_visible(&mut self, visible: bool) {
@@ -356,6 +378,7 @@ impl DesktopSettingsHost {
         }
         self.sync_update_ui();
         self.models.poll(&self.host.ui);
+        self.history.poll(&self.host.ui);
         self.window
             .set_recording_hotkey(self.recording_slot.borrow().is_some());
         if pump_os_messages {

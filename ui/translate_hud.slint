@@ -39,6 +39,7 @@ export component TranslateHud inherits Window {
     callback toggle-lock;
     callback toggle-show-original;
     callback clear-clicked;
+    callback history-clicked;
     callback settings-clicked;
     callback drag-surface-pressed;
 
@@ -178,6 +179,27 @@ export component TranslateHud inherits Window {
                             Text {
                                 text: root.locked ? "已锁" : "锁定";
                                 color: root.locked ? #7dd3fc : Theme.text-primary;
+                                font-size: 15px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 66px;
+                            height: 34px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 9px;
+                            background: hist-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                            border-width: 1px;
+                            border-color: hist-touch.has-hover ? Theme.border-active : Theme.border-color;
+                            hist-touch := TouchArea {
+                                clicked => { root.history-clicked(); }
+                            }
+                            Text {
+                                text: "历史";
+                                color: Theme.text-primary;
                                 font-size: 15px;
                                 font-weight: 600;
                                 horizontal-alignment: center;
