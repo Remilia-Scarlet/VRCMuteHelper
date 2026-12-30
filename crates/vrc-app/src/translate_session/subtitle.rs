@@ -79,7 +79,7 @@ fn is_mandarin_utterance(source_lang: &str, original_text: &str) -> bool {
 /// Kept large enough to fill tall/portrait Translate HUD windows without leaving empty space
 /// at the top, while still bounding memory and Slint layout work during long sessions.
 /// Actual visible count is determined naturally by the HUD's viewport height and clipping.
-pub const DEFAULT_SUBTITLE_BUFFER_CAPACITY: usize = 100;
+pub const DEFAULT_SUBTITLE_BUFFER_CAPACITY: usize = 50;
 
 /// Rolling buffer of recent translated subtitles with in-place streaming updates and
 /// single-line original-text passthrough for Mandarin Chinese when `skip_chinese_translation` is on.

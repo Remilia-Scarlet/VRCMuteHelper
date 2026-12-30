@@ -25,6 +25,8 @@ export component TranslateHud inherits Window {
     in property <bool> locked: false;
     in property <bool> resize-highlight: false;
     in property <[SubtitleItem]> items: [];
+    // Distance scrolled upward from the bottom edge (`0px` = pinned to latest subtitle).
+    in-out property <length> scroll-from-bottom: 0px;
     in-out property <int> footer-hint-index: 0;
     out property <length> lock-btn-x: lock-btn.absolute-position.x;
     out property <length> lock-btn-y: lock-btn.absolute-position.y;
@@ -151,7 +153,10 @@ export component TranslateHud inherits Window {
                             border-width: 1px;
                             border-color: clr-touch.has-hover ? Theme.border-active : Theme.border-color;
                             clr-touch := TouchArea {
-                                clicked => { root.clear-clicked(); }
+                                clicked => {
+                                    root.scroll-from-bottom = 0px;
+                                    root.clear-clicked();
+                                }
                             }
                             Text {
                                 text: "清空";
@@ -252,10 +257,40 @@ export component TranslateHud inherits Window {
                 }
             }
 
-            // Subtitle list
-            Rectangle {
+            // Subtitle list (pinned to bottom at `scroll-from-bottom == 0px`; supports wheel & scrollbar review)
+            list-viewport := Rectangle {
                 vertical-stretch: 1;
                 clip: true;
+
+                property <length> content-height: list-col.preferred-height;
+                property <length> max-scroll: Math.max(0px, self.content-height - self.height);
+                property <bool> scrollable: self.max-scroll > 1px;
+                property <length> effective-scroll: Math.min(self.max-scroll, Math.max(0px, root.scroll-from-bottom));
+
+                // Reset stale upward offset once content fits (e.g. window resized taller or items cleared).
+                changed scrollable => {
+                    if (!self.scrollable) {
+                        root.scroll-from-bottom = 0px;
+                    }
+                }
+
+                // Receive wheel/thumbstick scroll across the subtitle region while preserving
+                // left-button window dragging on empty/card surfaces.
+                list-touch := TouchArea {
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.drag-surface-pressed();
+                        }
+                    }
+                    scroll-event(ev) => {
+                        if (list-viewport.scrollable) {
+                            let next = list-viewport.effective-scroll + ev.delta-y;
+                            root.scroll-from-bottom = Math.min(list-viewport.max-scroll, Math.max(0px, next));
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
 
                 if root.items.length == 0 : Text {
                     text: "等待 VRChat 语音输入...";
@@ -265,10 +300,10 @@ export component TranslateHud inherits Window {
                     vertical-alignment: center;
                 }
 
-                VerticalLayout {
+                list-col := VerticalLayout {
                     x: 0px;
                     width: parent.width;
-                    y: parent.height - self.preferred-height;
+                    y: parent.height - self.preferred-height + list-viewport.effective-scroll;
                     height: self.preferred-height;
                     spacing: 6px;
 
@@ -280,7 +315,7 @@ export component TranslateHud inherits Window {
 
                         HorizontalLayout {
                             padding-left: 10px;
-                            padding-right: 12px;
+                            padding-right: 16px;
                             padding-top: 8px;
                             padding-bottom: 8px;
                             spacing: 10px;
@@ -352,6 +387,108 @@ export component TranslateHud inherits Window {
                                     wrap: word-wrap;
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Overlay vertical scrollbar shown only when subtitle history overflows the viewport
+                if list-viewport.scrollable : Rectangle {
+                    x: parent.width - self.width - 2px;
+                    y: 4px;
+                    width: 10px;
+                    height: Math.max(0px, parent.height - 8px);
+                    background: transparent;
+
+                    property <length> thumb-h: Math.min(
+                        self.height,
+                        Math.max(
+                            32px,
+                            self.height * (list-viewport.height / Math.max(1px, list-viewport.content-height))
+                        )
+                    );
+                    // 0.0 = scrolled to oldest top, 1.0 = pinned to newest bottom
+                    property <float> scroll-ratio: Math.max(
+                        0.0,
+                        Math.min(1.0, 1.0 - (list-viewport.effective-scroll / 1px) / Math.max(1.0, list-viewport.max-scroll / 1px))
+                    );
+
+                    Rectangle {
+                        x: 2px;
+                        y: 0px;
+                        width: 6px;
+                        height: parent.height;
+                        border-radius: 3px;
+                        background: sb-touch.has-hover || sb-touch.pressed ? #172030dd : #17203088;
+                    }
+
+                    Rectangle {
+                        x: 2px;
+                        y: (parent.height - parent.thumb-h) * parent.scroll-ratio;
+                        width: 6px;
+                        height: parent.thumb-h;
+                        border-radius: 3px;
+                        background: sb-touch.has-hover || sb-touch.pressed ? Theme.accent-primary : #7c93b8cc;
+                    }
+
+                    sb-touch := TouchArea {
+                        pointer-event(ev) => {
+                            if ((ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left)
+                                || (ev.kind == PointerEventKind.move && self.pressed))
+                            {
+                                let usable = Math.max(1px, parent.height - parent.thumb-h);
+                                let ratio = Math.max(0.0, Math.min(1.0, (self.mouse-y - parent.thumb-h / 2) / usable));
+                                root.scroll-from-bottom = (1.0 - ratio) * list-viewport.max-scroll;
+                            }
+                        }
+                        scroll-event(ev) => {
+                            let next = list-viewport.effective-scroll + ev.delta-y;
+                            root.scroll-from-bottom = Math.min(list-viewport.max-scroll, Math.max(0px, next));
+                            return accept;
+                        }
+                    }
+                }
+
+                // Floating jump-to-bottom pill while reviewing older subtitles
+                if list-viewport.effective-scroll > 12px : Rectangle {
+                    x: parent.width - self.width - 20px;
+                    y: parent.height - self.height - 10px;
+                    width: 108px;
+                    height: 32px;
+                    border-radius: 16px;
+                    background: bottom-touch.has-hover ? #1e425cee : #13253aee;
+                    border-width: 1px;
+                    border-color: bottom-touch.has-hover ? Theme.border-active : #38bdf888;
+
+                    bottom-touch := TouchArea {
+                        clicked => { root.scroll-from-bottom = 0px; }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+
+                        Path {
+                            width: 12px;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 12;
+                            viewbox-height: 12;
+                            stroke: #7dd3fc;
+                            stroke-width: 2px;
+                            fill: transparent;
+                            commands: "M 2 4 L 6 8.5 L 10 4";
+                        }
+
+                        Text {
+                            text: "回到底部";
+                            color: #e0f2fe;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
                         }
                     }
                 }

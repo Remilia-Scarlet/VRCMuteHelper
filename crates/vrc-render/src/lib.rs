@@ -1074,4 +1074,135 @@ mod tests {
             "Desktop settings tab",
         );
     }
+
+    #[test]
+    fn translate_hud_wheel_scroll_scrollbar_jump_to_bottom_and_drag_passthrough() {
+        use std::cell::Cell;
+        let _ = VrcSlintPlatform::install();
+
+        let mut host = TranslateHudHost::new(960, 540).expect("create TranslateHudHost");
+        let drag_hits = Rc::new(Cell::new(0u32));
+        {
+            let d = Rc::clone(&drag_hits);
+            host.ui.on_drag_surface_pressed(move || d.set(d.get() + 1));
+        }
+
+        let make_items = |count: usize| -> Rc<VecModel<SubtitleItem>> {
+            Rc::new(VecModel::from(
+                (0..count)
+                    .map(|i| SubtitleItem {
+                        speaker_id: format!("S{}", (i % 3) + 1).into(),
+                        speaker_color: Color::from_rgb_u8(0x38, 0xbd, 0xf8),
+                        source_lang: "en".into(),
+                        original_text: format!("Original line #{i} with enough text to render clearly.").into(),
+                        translated_text: format!("第 {i} 条翻译字幕内容。").into(),
+                        is_final: true,
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        };
+
+        // 1) Non-overflowing list: wheel events stay clamped at 0.
+        host.ui.set_items(make_items(2).into());
+        let _ = host.surface.render_if_needed();
+        host.surface.inject_pointer_scrolled(400.0, 260.0, 0.0, 120.0);
+        let _ = host.surface.render_if_needed();
+        assert_eq!(host.ui.get_scroll_from_bottom(), 0.0);
+
+        // 2) Overflowing list: upward wheel (positive delta_y) scrolls up, clamps at max,
+        //    and downward wheel scrolls back toward 0.
+        host.ui.set_items(make_items(12).into());
+        let _ = host.surface.render_if_needed();
+        assert_eq!(host.ui.get_scroll_from_bottom(), 0.0);
+
+        host.surface.inject_pointer_scrolled(400.0, 260.0, 0.0, 160.0);
+        let _ = host.surface.render_if_needed();
+        let after_up = host.ui.get_scroll_from_bottom();
+        assert!(
+            (after_up - 160.0).abs() < 1.0,
+            "expected ~160px upward scroll, got {after_up}"
+        );
+
+        host.surface.inject_pointer_scrolled(400.0, 260.0, 0.0, 10_000.0);
+        let _ = host.surface.render_if_needed();
+        let clamped_top = host.ui.get_scroll_from_bottom();
+        assert!(
+            clamped_top > after_up && clamped_top < 5000.0,
+            "scroll must clamp to max-scroll, got {clamped_top}"
+        );
+
+        // 3) Left-pressing a subtitle card still triggers drag-surface-pressed for window moving.
+        let drag_before = drag_hits.get();
+        host.surface.inject_pointer_moved(300.0, 260.0);
+        host.surface.inject_pointer_pressed(300.0, 260.0);
+        host.surface.inject_pointer_released(300.0, 260.0);
+        assert_eq!(
+            drag_hits.get(),
+            drag_before + 1,
+            "pressing subtitle list area must preserve window drag-move"
+        );
+
+        // 4) Clicking the right-edge scrollbar track moves scroll position without triggering window drag.
+        let drag_before_sb = drag_hits.get();
+        host.surface.inject_pointer_moved(944.0, 260.0);
+        host.surface.inject_pointer_pressed(944.0, 260.0);
+        host.surface.inject_pointer_released(944.0, 260.0);
+        let _ = host.surface.render_if_needed();
+        assert_eq!(
+            drag_hits.get(),
+            drag_before_sb,
+            "interacting with scrollbar must not trigger window drag"
+        );
+        let after_sb = host.ui.get_scroll_from_bottom();
+        assert!(
+            after_sb > 12.0 && after_sb < clamped_top,
+            "clicking middle of scrollbar should move between bottom and top, got {after_sb} (top={clamped_top})"
+        );
+
+        // 5) Clicking the floating jump-to-bottom button resets scroll_from_bottom to 0 without dragging.
+        // Viewport bottom is ~510px (540 - 10 padding - ~20 footer); button sits at bottom-right (x≈870, y≈478).
+        let mut jumped = false;
+        for y in (455..=505).step_by(5) {
+            let drag_before_step = drag_hits.get();
+            host.surface.inject_pointer_moved(870.0, y as f32);
+            host.surface.inject_pointer_pressed(870.0, y as f32);
+            host.surface.inject_pointer_released(870.0, y as f32);
+            let _ = host.surface.render_if_needed();
+            if host.ui.get_scroll_from_bottom() == 0.0 {
+                assert_eq!(
+                    drag_hits.get(),
+                    drag_before_step,
+                    "clicking jump-to-bottom pill must not trigger window drag"
+                );
+                jumped = true;
+                break;
+            }
+        }
+        assert!(jumped, "floating jump-to-bottom pill must reset scroll_from_bottom to 0");
+
+        // 6) Downward wheel below 0 stays clamped at 0.
+        host.surface.inject_pointer_scrolled(400.0, 260.0, 0.0, -200.0);
+        let _ = host.surface.render_if_needed();
+        assert_eq!(host.ui.get_scroll_from_bottom(), 0.0);
+
+        // 7) Clearing items (or shrinking below viewport) resets stale scroll_from_bottom to 0
+        //    so subsequent overflow stays pinned to the latest subtitle.
+        host.surface.inject_pointer_scrolled(400.0, 260.0, 0.0, 240.0);
+        let _ = host.surface.render_if_needed();
+        assert!(host.ui.get_scroll_from_bottom() > 100.0);
+        host.ui.set_items(make_items(0).into());
+        let _ = host.surface.render_if_needed();
+        assert_eq!(
+            host.ui.get_scroll_from_bottom(),
+            0.0,
+            "clearing items must reset stale scroll_from_bottom"
+        );
+        host.ui.set_items(make_items(12).into());
+        let _ = host.surface.render_if_needed();
+        assert_eq!(
+            host.ui.get_scroll_from_bottom(),
+            0.0,
+            "new overflowing items after clear must stay pinned to bottom"
+        );
+    }
 }

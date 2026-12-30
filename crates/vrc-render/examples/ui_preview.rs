@@ -274,6 +274,13 @@ const SCENES: &[SceneSpec] = &[
         description: "Translate 实时翻译字幕窗口（竖长窗口，自适应填满多条历史字幕）",
     },
     SceneSpec {
+        name: "translate_hud_scrolled",
+        group: "translate",
+        default_w: 960,
+        default_h: 540,
+        description: "Translate 实时翻译字幕窗口（多条历史字幕向上滚动回看：滚动条 + 回到底部按钮）",
+    },
+    SceneSpec {
         name: "chatbox_preview",
         group: "chatbox",
         default_w: 420,
@@ -1311,7 +1318,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 .expect("render translate_hud_cascade")
                 .to_vec()
         }
-        "translate_hud_tall" => {
+        "translate_hud_tall" | "translate_hud_scrolled" => {
             let mut host = TranslateHudHost::new(w, h).expect("create TranslateHudHost");
             host.ui.set_status_text("监听中(级联)".into());
             host.ui.set_status_level(1);
@@ -1343,9 +1350,14 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                     .collect::<Vec<_>>(),
             ));
             host.ui.set_items(items.into());
+            if name == "translate_hud_scrolled" {
+                let _ = host.surface.render_if_needed();
+                host.surface
+                    .inject_pointer_scrolled(400.0, 260.0, 0.0, 240.0);
+            }
             host.surface
                 .render_if_needed()
-                .expect("render translate_hud_tall")
+                .expect("render translate_hud_tall/scrolled")
                 .to_vec()
         }
         "chatbox_preview" => {
