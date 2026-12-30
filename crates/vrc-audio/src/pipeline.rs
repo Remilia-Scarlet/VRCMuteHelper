@@ -46,6 +46,27 @@ impl CapturePipeline {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_passthrough_for_test(
+        sample_rate: u32,
+        channels: u16,
+        cfg: &AudioConfig,
+        generation: Arc<AtomicUsize>,
+    ) -> Result<Self, AudioError> {
+        Ok(Self {
+            resampler: MonoResampler::new(sample_rate, channels)?,
+            gate: VadGate::new_passthrough_for_test(EarshotVad::new(), cfg),
+            applied_generation: generation.load(Ordering::Acquire),
+            generation,
+            events: Vec::with_capacity(32),
+            level_frames: 0,
+            peak: 0.0,
+            sample_rate,
+            channels,
+            silence: Vec::new(),
+        })
+    }
+
     fn reset(&mut self) {
         self.resampler.reset();
         self.gate.reset();
@@ -134,11 +155,13 @@ mod tests {
     use AudioEvent::*;
 
     fn bypass(reset: Arc<AtomicUsize>) -> CapturePipeline {
-        let cfg = AudioConfig {
-            local_vad_enabled: false,
-            ..AudioConfig::default()
-        };
-        CapturePipeline::new(TARGET_SAMPLE_RATE_HZ, 1, &cfg, reset).unwrap()
+        CapturePipeline::new_passthrough_for_test(
+            TARGET_SAMPLE_RATE_HZ,
+            1,
+            &AudioConfig::default(),
+            reset,
+        )
+        .unwrap()
     }
 
     #[test]

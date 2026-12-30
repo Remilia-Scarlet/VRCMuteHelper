@@ -113,22 +113,37 @@ impl SpeakDraftEditor {
             && (hud.ui.get_translate_en()
                 || hud.ui.get_translate_ja()
                 || hud.ui.get_translate_ko());
-        let count = if translation_only {
+        let count = if draft.trim().is_empty() {
+            0
+        } else if translation_only {
             if self.cached_translation_text.is_empty() {
                 0
             } else {
                 self.cached_translation_text.chars().count()
             }
-        } else if !self.cached_translation_text.is_empty() && !draft.is_empty() {
-            self.cached_translation_text.chars().count() + 1 + draft.chars().count()
         } else if !self.cached_translation_text.is_empty() {
-            self.cached_translation_text.chars().count()
+            self.cached_translation_text.chars().count() + 1 + draft.chars().count()
         } else {
             draft.chars().count()
         };
         hud.ui.set_char_count(count as i32);
         hud.ui.set_preview_text(draft.clone().into());
         hud.ui.set_preview_original_text(draft.into());
+    }
+
+    /// Clear stale cached and displayed translation previews whenever the committed draft is empty.
+    /// Returns `true` if any stale translation text or hint was cleared.
+    fn clear_translation_if_empty(&mut self, hud: &SpeakHudHost, clean: &str) -> bool {
+        if !clean.trim().is_empty() {
+            return false;
+        }
+        let had_stale = !self.cached_translation_text.is_empty()
+            || !hud.ui.get_preview_translation_text().is_empty()
+            || !hud.ui.get_translation_hint().is_empty();
+        self.cached_translation_text.clear();
+        hud.ui.set_preview_translation_text("".into());
+        hud.ui.set_translation_hint("".into());
+        had_stale
     }
 
     /// Break any active streaming voice anchor when the user moves the caret, clicks inside
@@ -166,6 +181,7 @@ impl SpeakDraftEditor {
         // cannot delete or overwrite unrelated characters.
         self.ime_anchor = None;
         let clean = self.clean_draft_text(hud);
+        self.clear_translation_if_empty(hud, &clean);
         self.sync_hud_counters(hud);
 
         let mut hint = DraftSyncHint {
@@ -242,11 +258,19 @@ impl SpeakDraftEditor {
         let had_preedit = self.ime_anchor.is_some();
         if let Some(ime) = self.ime_anchor.take() {
             self.replace_existing_range(hud, ime, "", false);
-            self.sync_hud_counters(hud);
         }
         let mut hint = self.flush_deferred_speech(hud, max_chars);
-        if had_preedit && hint.draft_text.is_none() {
-            hint.draft_text = Some(self.clean_draft_text(hud));
+        if had_preedit {
+            let clean = self.clean_draft_text(hud);
+            self.clear_translation_if_empty(hud, &clean);
+            self.sync_hud_counters(hud);
+            if hint.draft_text.is_none() {
+                hint.draft_text = Some(clean.clone());
+            }
+            if self.voice_limit_reached && clean.chars().count() < max_chars {
+                self.voice_limit_reached = false;
+                hint.limit_reached_changed = Some(false);
+            }
         }
         hint
     }
@@ -292,6 +316,7 @@ impl SpeakDraftEditor {
 
         let mut hint = self.flush_deferred_speech(hud, max_chars);
         let clean = self.clean_draft_text(hud);
+        self.clear_translation_if_empty(hud, &clean);
         self.sync_hud_counters(hud);
         hint.draft_text = Some(clean.clone());
         if !hint.translate_now {
@@ -306,11 +331,21 @@ impl SpeakDraftEditor {
 
     /// End IME composition session: remove any leftover uncommitted preedit and flush deferred speech.
     pub fn on_ime_end(&mut self, hud: &SpeakHudHost, max_chars: usize) -> DraftSyncHint {
+        let had_preedit = self.ime_anchor.is_some();
         if let Some(prev) = self.ime_anchor.take() {
             self.replace_existing_range(hud, prev, "", false);
         }
-        let hint = self.flush_deferred_speech(hud, max_chars);
+        let mut hint = self.flush_deferred_speech(hud, max_chars);
+        let clean = self.clean_draft_text(hud);
+        let cleared_stale = self.clear_translation_if_empty(hud, &clean);
         self.sync_hud_counters(hud);
+        if (had_preedit || cleared_stale) && hint.draft_text.is_none() {
+            hint.draft_text = Some(clean.clone());
+        }
+        if self.voice_limit_reached && clean.chars().count() < max_chars {
+            self.voice_limit_reached = false;
+            hint.limit_reached_changed = Some(false);
+        }
         hint
     }
 
@@ -417,8 +452,22 @@ impl SpeakDraftEditor {
                     .iter()
                     .position(|a| a.session_id == session_id)
                 {
-                    self.voice_anchors.remove(idx);
+                    let anchor = self.voice_anchors.remove(idx);
+                    if self
+                        .replace_existing_range(hud, anchor.range, "", false)
+                        .is_some()
+                    {
+                        self.shift_voice_anchors_after_replace(anchor.range, 0, None);
+                    }
                     let clean = self.clean_draft_text(hud);
+                    self.clear_translation_if_empty(hud, &clean);
+                    self.sync_hud_counters(hud);
+                    if self.voice_limit_reached
+                        && (translation_only || clean.chars().count() < max_chars)
+                    {
+                        self.voice_limit_reached = false;
+                        hint.limit_reached_changed = Some(false);
+                    }
                     hint.draft_text = Some(clean);
                     hint.translate_now = true;
                 }
@@ -500,6 +549,7 @@ impl SpeakDraftEditor {
         }
 
         let clean = self.clean_draft_text(hud);
+        self.clear_translation_if_empty(hud, &clean);
         self.sync_hud_counters(hud);
         hint.draft_text = Some(clean.clone());
 
@@ -869,5 +919,111 @@ mod tests {
         // Cancelling afterwards must leave the pasted text untouched.
         let _ = editor.cancel_ime_preedit(&hud, 144);
         assert_eq!(hud.ui.get_draft_text().as_str(), "手动粘贴覆盖");
+    }
+
+    #[test]
+    fn deleting_all_draft_text_resets_char_count_and_clears_stale_translation() {
+        let (hud, mut editor) = make_editable_hud();
+        hud.ui.set_translate_en(true);
+        hud.ui.set_send_translation_only(false);
+        hud.ui.set_draft_text("你好".into());
+        hud.ui.set_preview_translation_text("Hello".into());
+        hud.ui.set_translation_hint("旧提示".into());
+        editor.set_cached_translation("Hello".into());
+        editor.sync_hud_counters(&hud);
+        assert_eq!(hud.ui.get_char_count(), "Hello".len() as i32 + 1 + 2);
+
+        // User selects all and deletes draft text.
+        hud.ui.set_draft_text("".into());
+        let _ = editor.on_user_edited(&hud, 144);
+        assert_eq!(hud.ui.get_char_count(), 0);
+        assert_eq!(hud.ui.get_preview_translation_text().as_str(), "");
+        assert_eq!(hud.ui.get_translation_hint().as_str(), "");
+    }
+
+    #[test]
+    fn empty_final_retracts_streaming_partial_from_draft_and_resets_counter() {
+        let (hud, mut editor) = make_editable_hud();
+        hud.ui.set_translate_en(true);
+        hud.ui.set_send_translation_only(false);
+        editor.set_cached_translation("Old".into());
+
+        let _ = editor.on_speech_chunk(&hud, 7, "误识别", false, 144, false);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "误识别");
+        assert!(hud.ui.get_char_count() > 0);
+
+        let hint = editor.on_speech_chunk(&hud, 7, "", true, 144, false);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "");
+        assert_eq!(hint.draft_text.as_deref(), Some(""));
+        assert!(hint.translate_now);
+        assert_eq!(hud.ui.get_char_count(), 0);
+        assert_eq!(hud.ui.get_preview_translation_text().as_str(), "");
+    }
+
+    #[test]
+    fn cancelling_ime_preedit_over_selected_text_clears_stale_translation_and_syncs_empty() {
+        // (a) Esc ends IME directly while preedit replaces the entire previous draft.
+        let (hud, mut editor) = make_editable_hud();
+        hud.ui.set_translate_en(true);
+        hud.ui.set_send_translation_only(false);
+        hud.ui.set_draft_text("你好".into());
+        hud.ui.set_preview_translation_text("Hello".into());
+        hud.ui.set_translation_hint("旧提示".into());
+        editor.set_cached_translation("Hello".into());
+        hud.ui.invoke_set_draft_selection(0, "你好".len() as i32);
+
+        editor.on_ime_preedit(&hud, "ni");
+        let hint = editor.on_ime_end(&hud, 144);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "");
+        assert_eq!(hud.ui.get_char_count(), 0);
+        assert_eq!(hud.ui.get_preview_translation_text().as_str(), "");
+        assert_eq!(hud.ui.get_translation_hint().as_str(), "");
+        assert_eq!(hint.draft_text.as_deref(), Some(""));
+
+        // (b) Backspace empties preedit via on_ime_preedit("") before on_ime_end fires.
+        hud.ui.set_draft_text("你好".into());
+        hud.ui.set_preview_translation_text("Hello".into());
+        hud.ui.set_translation_hint("旧提示".into());
+        editor.set_cached_translation("Hello".into());
+        hud.ui.invoke_set_draft_selection(0, "你好".len() as i32);
+
+        editor.on_ime_preedit(&hud, "ni");
+        editor.on_ime_preedit(&hud, "");
+        assert!(!editor.is_ime_composing());
+        let hint = editor.on_ime_end(&hud, 144);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "");
+        assert_eq!(hud.ui.get_char_count(), 0);
+        assert_eq!(hud.ui.get_preview_translation_text().as_str(), "");
+        assert_eq!(hud.ui.get_translation_hint().as_str(), "");
+        assert_eq!(hint.draft_text.as_deref(), Some(""));
+
+        // (c) Focus loss cancels preedit via cancel_ime_preedit.
+        hud.ui.set_draft_text("你好".into());
+        hud.ui.set_preview_translation_text("Hello".into());
+        hud.ui.set_translation_hint("旧提示".into());
+        editor.set_cached_translation("Hello".into());
+        hud.ui.invoke_set_draft_selection(0, "你好".len() as i32);
+
+        editor.on_ime_preedit(&hud, "ni");
+        let hint = editor.cancel_ime_preedit(&hud, 144);
+        assert_eq!(hud.ui.get_draft_text().as_str(), "");
+        assert_eq!(hud.ui.get_char_count(), 0);
+        assert_eq!(hud.ui.get_preview_translation_text().as_str(), "");
+        assert_eq!(hud.ui.get_translation_hint().as_str(), "");
+        assert_eq!(hint.draft_text.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn normal_ime_commit_followed_by_ime_end_does_not_emit_redundant_sync() {
+        let (hud, mut editor) = make_editable_hud();
+        editor.on_ime_preedit(&hud, "nihao");
+        let commit_hint = editor.on_ime_commit(&hud, "你好", 144);
+        assert_eq!(commit_hint.draft_text.as_deref(), Some("你好"));
+        assert!(commit_hint.translate_debounced);
+
+        let end_hint = editor.on_ime_end(&hud, 144);
+        assert_eq!(end_hint.draft_text, None);
+        assert!(!end_hint.translate_now);
+        assert!(!end_hint.translate_debounced);
     }
 }

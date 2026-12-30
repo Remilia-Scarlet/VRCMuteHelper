@@ -412,7 +412,7 @@ pub const BUILTIN_LOCAL_MODELS: &[LocalModelSpec] = &[
         approx_size_mb: 820,
         disable_thinking: false,
         recommended_hardware: "纯 CPU 运行 · 中高配流畅",
-        description: "推荐 · 31 语种 + 中文方言口音，背景噪音抗干扰强",
+        description: "次推荐 · 31 语种 + 中文方言口音，有一定抗背景噪音能力",
         modelscope_url: "https://modelscope.cn/models/csukuangfj/asr-models/resolve/master/sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2",
         modelscope_files: &[],
         huggingface_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2",
@@ -427,8 +427,8 @@ pub const BUILTIN_LOCAL_MODELS: &[LocalModelSpec] = &[
         filename: "sherpa-onnx-qwen3-asr-1.7B-int8.tar.bz2",
         approx_size_mb: 2293,
         disable_thinking: false,
-        recommended_hardware: "纯 CPU 运行 · 高配流畅",
-        description: "30+ 语种旗舰高精度识别，中英日韩混说语义纠错极强",
+        recommended_hardware: "纯 CPU 运行",
+        description: "推荐 · 多语种旗舰高精度识别，抗背景噪音能力强，高配电脑建议尽量使用此模型",
         modelscope_url: "https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master",
         modelscope_files: QWEN3_ASR_MODELSCOPE_FILES,
         huggingface_url: "",
@@ -444,8 +444,8 @@ pub const BUILTIN_LOCAL_MODELS: &[LocalModelSpec] = &[
         filename: "Qwen3-1.7B-Q4_K_M.gguf",
         approx_size_mb: 1110,
         disable_thinking: true,
-        recommended_hardware: "CPU可跑，GPU秒出",
-        description: "推荐 · 中英日韩通用意译，自动关闭思考模式",
+        recommended_hardware: "CPU可跑，GPU秒出，但准确率比起在线大模型有一定差距",
+        description: "中英日韩通用意译，自动关闭思考模式",
         modelscope_url: "https://modelscope.cn/models/unsloth/Qwen3-1.7B-GGUF/resolve/master/Qwen3-1.7B-Q4_K_M.gguf",
         modelscope_files: &[],
         huggingface_url: "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
@@ -478,8 +478,16 @@ pub struct LocalModelsConfig {
     pub download_source: LocalDownloadSource,
     /// Hardware offload profile for local inference runtimes.
     pub hardware_profile: LocalHardwareProfile,
+    /// Enable pseudo-streaming interim previews for local offline ASR models (single-flight +
+    /// duty-cycle adaptive throttling). Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub asr_pseudo_streaming: bool,
     /// Seconds of inactivity before automatically stopping the managed local server to free RAM/VRAM.
     pub idle_unload_secs: u64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for LocalModelsConfig {
@@ -488,6 +496,7 @@ impl Default for LocalModelsConfig {
             storage_dir: String::new(),
             download_source: LocalDownloadSource::Auto,
             hardware_profile: LocalHardwareProfile::CpuSafe,
+            asr_pseudo_streaming: true,
             idle_unload_secs: DEFAULT_IDLE_UNLOAD_SECS,
         }
     }
@@ -1053,5 +1062,21 @@ mod tests {
         };
         let serialized = serde_json::to_string(&cfg).unwrap();
         assert!(!serialized.contains("storage_dir"));
+    }
+
+    #[test]
+    fn asr_pseudo_streaming_defaults_true_and_round_trips_false() {
+        assert!(LocalModelsConfig::default().asr_pseudo_streaming);
+
+        let legacy: LocalModelsConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.asr_pseudo_streaming);
+
+        let disabled = LocalModelsConfig {
+            asr_pseudo_streaming: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&disabled).unwrap();
+        let decoded: LocalModelsConfig = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.asr_pseudo_streaming);
     }
 }

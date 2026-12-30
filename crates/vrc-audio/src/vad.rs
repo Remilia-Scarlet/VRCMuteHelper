@@ -70,12 +70,14 @@ enum GateState {
 /// Pre-roll + Hangover VAD gate sitting between the resampler and cloud STT transport.
 pub struct VadGate<E: VadEngine> {
     engine: E,
-    local_vad_enabled: bool,
+    #[cfg(test)]
+    passthrough: bool,
     threshold: f32,
     noise_floor_rms: f32,
     pre_roll_frames: usize,
     hangover_frames: usize,
-    bypass_started: bool,
+    #[cfg(test)]
+    passthrough_started: bool,
     state: GateState,
 }
 
@@ -97,12 +99,14 @@ impl<E: VadEngine> VadGate<E> {
 
         Self {
             engine,
-            local_vad_enabled: cfg.local_vad_enabled,
+            #[cfg(test)]
+            passthrough: false,
             threshold,
             noise_floor_rms: DEFAULT_NOISE_FLOOR_RMS,
             pre_roll_frames,
             hangover_frames,
-            bypass_started: false,
+            #[cfg(test)]
+            passthrough_started: false,
             state: GateState::Silence {
                 pre_roll: VecDeque::with_capacity(pre_roll_frames + 1),
                 onset_streak: 0,
@@ -110,10 +114,20 @@ impl<E: VadEngine> VadGate<E> {
         }
     }
 
+    /// Construct a test-only passthrough gate that forwards every frame immediately without VAD
+    /// gating so low-level epoch/reset pipeline tests can run deterministically on synthetic PCM.
+    #[cfg(test)]
+    pub(crate) fn new_passthrough_for_test(engine: E, cfg: &AudioConfig) -> Self {
+        let mut gate = Self::new(engine, cfg);
+        gate.passthrough = true;
+        gate
+    }
+
     /// Returns whether speech is currently open (actively forwarding audio).
     pub fn is_speech_active(&self) -> bool {
-        if !self.local_vad_enabled {
-            return self.bypass_started;
+        #[cfg(test)]
+        if self.passthrough {
+            return self.passthrough_started;
         }
         matches!(self.state, GateState::Speech | GateState::Hangover { .. })
     }
@@ -121,7 +135,10 @@ impl<E: VadEngine> VadGate<E> {
     /// Immediately reset VAD recurrent state, discard Pre-roll buffer, and return to `Silence`.
     pub fn reset(&mut self) {
         self.engine.reset();
-        self.bypass_started = false;
+        #[cfg(test)]
+        {
+            self.passthrough_started = false;
+        }
         self.state = GateState::Silence {
             pre_roll: VecDeque::with_capacity(self.pre_roll_frames + 1),
             onset_streak: 0,
@@ -130,9 +147,10 @@ impl<E: VadEngine> VadGate<E> {
 
     /// Process a single 256-sample (16 ms) PCM16 frame and append resulting `AudioEvent`s to `out`.
     pub fn process_frame(&mut self, frame: Vec<i16>, out: &mut Vec<AudioEvent>) {
-        if !self.local_vad_enabled {
-            if !self.bypass_started {
-                self.bypass_started = true;
+        #[cfg(test)]
+        if self.passthrough {
+            if !self.passthrough_started {
+                self.passthrough_started = true;
                 out.push(AudioEvent::SpeechStart);
             }
             out.push(AudioEvent::PcmFrame(frame));
@@ -247,7 +265,6 @@ mod tests {
 
     fn test_cfg(pre_roll_ms: u64, hangover_ms: u64) -> AudioConfig {
         AudioConfig {
-            local_vad_enabled: true,
             vad_sensitivity: 0.5, // threshold = 0.5
             pre_roll_ms,
             vad_silence_threshold_ms: hangover_ms,

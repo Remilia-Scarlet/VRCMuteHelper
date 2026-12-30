@@ -2,8 +2,8 @@
 
 use tokio::sync::mpsc::UnboundedSender;
 use vrc_core::{
-    AppConfig, AudioConfig, DesktopEditTranslateMode, ModelProtocol, ModelRegistry, ResolvedModel,
-    SpeakProviderConfig, TranslateCaptureMode, TranslateMode, TranslateProviderConfig,
+    AppConfig, AudioConfig, DesktopEditTranslateMode, ModelProtocol, ModelRegistry, ProviderPreset,
+    ResolvedModel, SpeakProviderConfig, TranslateCaptureMode, TranslateMode, TranslateProviderConfig,
 };
 use vrc_render::TranslateHudHost;
 
@@ -78,6 +78,7 @@ pub(crate) struct ActiveModels {
     mt: Option<ResolvedModel>,
     incoming: (Option<ResolvedModel>, Option<ResolvedModel>),
     mode: TranslateMode,
+    local_asr_pseudo_streaming: bool,
 }
 
 impl ActiveModels {
@@ -96,6 +97,7 @@ impl ActiveModels {
                 ),
             },
             mode,
+            local_asr_pseudo_streaming: cfg.local_models.asr_pseudo_streaming,
         }
     }
 
@@ -106,19 +108,39 @@ impl ActiveModels {
         banner_message: Option<&'static str>,
     ) -> SettingsChange {
         let next = Self::capture(cfg);
-        let incoming = if self.mode != next.mode {
+        let ps_changed = self.local_asr_pseudo_streaming != next.local_asr_pseudo_streaming;
+        let speak_asr_local = next
+            .asr
+            .as_ref()
+            .is_some_and(|m| m.provider_preset == ProviderPreset::Local);
+        let translate_asr_local = next.mode == TranslateMode::CascadeAsrMt
+            && next
+                .incoming
+                .0
+                .as_ref()
+                .is_some_and(|m| m.provider_preset == ProviderPreset::Local);
+
+        let mut asr_change = model_change(self.asr, next.asr);
+        if ps_changed && speak_asr_local {
+            asr_change = ModelChange::Reload;
+        }
+        let mut incoming = if self.mode != next.mode {
             ModelChange::Reload
         } else {
             model_change(self.incoming.0, next.incoming.0)
                 .max(model_change(self.incoming.1, next.incoming.1))
         };
+        if ps_changed && translate_asr_local {
+            incoming = ModelChange::Reload;
+        }
         SettingsChange::ModelsSaved {
             models: cfg.models.clone(),
             speak: cfg.speak_provider.clone(),
             translate: cfg.translate_provider.clone(),
-            asr_change: model_change(self.asr, next.asr),
+            asr_change,
             mt_change: model_change(self.mt, next.mt),
             incoming,
+            local_asr_pseudo_streaming: next.local_asr_pseudo_streaming,
             banner_message,
         }
     }
@@ -134,6 +156,7 @@ pub(crate) enum SettingsChange {
         asr_change: ModelChange,
         mt_change: ModelChange,
         incoming: ModelChange,
+        local_asr_pseudo_streaming: bool,
         /// Optional main-window bottom status banner text shown after persistence succeeds.
         /// Modal edits pass `None` so they persist & hot-reload without overwriting unsaved
         /// main-page draft reminders.
@@ -158,8 +181,7 @@ struct Effect {
 impl SettingsChange {
     /// VAD is shared. An inactive loopback source is persisted now and used on mode switch.
     pub(crate) fn audio_saved(old: &AudioConfig, audio: AudioConfig) -> Self {
-        let vad = old.local_vad_enabled != audio.local_vad_enabled
-            || old.vad_sensitivity != audio.vad_sensitivity
+        let vad = old.vad_sensitivity != audio.vad_sensitivity
             || old.vad_silence_threshold_ms != audio.vad_silence_threshold_ms
             || old.pre_roll_ms != audio.pre_roll_ms;
         let microphone = vad || old.microphone_device != audio.microphone_device;
@@ -199,6 +221,7 @@ impl SettingsChange {
                 asr_change,
                 mt_change,
                 incoming,
+                local_asr_pseudo_streaming,
                 banner_message,
             } => {
                 effect.show_original = Some(translate.show_original_text);
@@ -210,6 +233,7 @@ impl SettingsChange {
                             mt_change,
                             asr: models.active_speak_asr(),
                             translate: models.active_speak_translate(),
+                            local_asr_pseudo_streaming,
                         })
                         .is_ok();
                 }
@@ -221,6 +245,7 @@ impl SettingsChange {
                             live: models.active_translate_live(),
                             cascade_asr: models.active_translate_cascade_asr(),
                             cascade_translate: models.active_translate_cascade_translate(),
+                            local_asr_pseudo_streaming,
                         })
                         .is_ok();
                 }
@@ -395,6 +420,50 @@ mod tests {
             assert_eq!(translate.as_ref().map(|m| m.api_key.as_str()), key);
             assert!(sr.is_empty() && tr.is_empty());
         }
+    }
+
+    #[test]
+    fn pseudo_streaming_toggle_reloads_only_local_asr_slots() {
+        let (s, mut sr) = unbounded_channel();
+        let (t, mut tr) = unbounded_channel();
+
+        // Cloud ASR slots should NOT reload when toggling local pseudo-streaming.
+        let mut cfg = AppConfig::default();
+        let before = ActiveModels::capture(&cfg);
+        cfg.local_models.asr_pseudo_streaming = false;
+        before.saved(&cfg, None).dispatch(&s, &t);
+        assert!(sr.is_empty() && tr.is_empty());
+
+        // Local ASR slots MUST reload and propagate the updated boolean.
+        let local_spec = vrc_core::find_local_model_spec("sherpa-sensevoice-small-int8").unwrap();
+        let local_provider = cfg.models.provider_mut(vrc_core::LOCAL_PROVIDER_ID).unwrap();
+        local_provider.models.push(local_spec.to_model_config());
+        let local_ref = format!("{}::{}", vrc_core::LOCAL_PROVIDER_ID, local_spec.id);
+        cfg.models.speak_asr_ref = Some(local_ref.clone());
+        cfg.models.translate_cascade_asr_ref = Some(local_ref);
+        cfg.translate_provider.mode = TranslateMode::CascadeAsrMt;
+
+        let before = ActiveModels::capture(&cfg);
+        cfg.local_models.asr_pseudo_streaming = true;
+        before.saved(&cfg, None).dispatch(&s, &t);
+
+        assert!(matches!(
+            sr.try_recv(),
+            Ok(SpeakCommand::UpdateModels {
+                asr_change: ModelChange::Reload,
+                mt_change: ModelChange::Unchanged,
+                local_asr_pseudo_streaming: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            tr.try_recv(),
+            Ok(TranslateCommand::UpdateModels {
+                billing_only: false,
+                local_asr_pseudo_streaming: true,
+                ..
+            })
+        ));
     }
 
     #[test]

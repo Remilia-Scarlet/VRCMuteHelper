@@ -199,12 +199,13 @@ impl ManualDraft {
     }
 
     fn compute_manual_char_count(&self, policy: &SpeakPolicy, translation_text: &str) -> usize {
+        if self.text.trim().is_empty() {
+            return 0;
+        }
         if policy.translation_only() {
             translation_text.chars().count()
-        } else if !translation_text.is_empty() && !self.text.is_empty() {
-            translation_text.chars().count() + 1 + self.text.chars().count()
         } else if !translation_text.is_empty() {
-            translation_text.chars().count()
+            translation_text.chars().count() + 1 + self.text.chars().count()
         } else {
             self.text.chars().count()
         }

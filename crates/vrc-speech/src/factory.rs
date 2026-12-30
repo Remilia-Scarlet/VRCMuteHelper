@@ -10,8 +10,9 @@ use vrc_core::{ModelProtocol, ResolvedModel, SpeakProviderConfig, TranslateProvi
 use crate::{
     DashScopeLiveTranslateProvider, DashScopeParaformerProvider, DashScopeTextTranslator,
     DeepgramAsrConfig, DeepgramAsrProvider, LiveTranslateProvider, OpenAiAudioHttpConfig,
-    OpenAiAudioHttpProvider, SpeechError, SpeechToTextProvider, SttAudioInput, SttProviderEvent,
-    TranslateAudioInput, TranslateProviderEvent, UtteranceSegmenterConfig,
+    OpenAiAudioHttpProvider, PseudoStreamingConfig, SpeechError, SpeechToTextProvider,
+    SttAudioInput, SttProviderEvent, TranslateAudioInput, TranslateProviderEvent,
+    UtteranceSegmenterConfig,
 };
 
 /// Placeholder STT provider emitted when no usable ASR model or API key is configured.
@@ -72,27 +73,37 @@ fn resolve_deepgram_language_hint(
 
 /// Build a [`SpeechToTextProvider`] for the Speak channel (uses the relaxed Speak segmentation
 /// preset for utterance-based HTTP/local ASR models).
+///
+/// `local_pseudo_streaming` enables single-flight interim previews exclusively when `resolved`
+/// uses the built-in local provider; cloud HTTP endpoints always remain utterance-only.
 pub fn build_stt_provider(
     resolved: Option<&ResolvedModel>,
     speak_prefs: &SpeakProviderConfig,
+    local_pseudo_streaming: bool,
 ) -> Arc<dyn SpeechToTextProvider> {
     build_stt_provider_with_segmenter(
         resolved,
         speak_prefs,
         UtteranceSegmenterConfig::speak_preset(),
+        local_pseudo_streaming,
     )
 }
 
 /// Build a [`SpeechToTextProvider`] for the Translate cascade channel (uses the responsive
 /// Translate soft/hard segmentation preset so noisy multi-speaker rooms never glue sentences).
+///
+/// `local_pseudo_streaming` enables single-flight interim previews exclusively when `resolved`
+/// uses the built-in local provider; cloud HTTP endpoints always remain utterance-only.
 pub fn build_translate_stt_provider(
     resolved: Option<&ResolvedModel>,
     speak_prefs: &SpeakProviderConfig,
+    local_pseudo_streaming: bool,
 ) -> Arc<dyn SpeechToTextProvider> {
     build_stt_provider_with_segmenter(
         resolved,
         speak_prefs,
         UtteranceSegmenterConfig::translate_preset(),
+        local_pseudo_streaming,
     )
 }
 
@@ -100,6 +111,7 @@ fn build_stt_provider_with_segmenter(
     resolved: Option<&ResolvedModel>,
     speak_prefs: &SpeakProviderConfig,
     segmenter: UtteranceSegmenterConfig,
+    local_pseudo_streaming: bool,
 ) -> Arc<dyn SpeechToTextProvider> {
     let Some(model) = resolved else {
         return Arc::new(UnconfiguredSttProvider {
@@ -130,6 +142,7 @@ fn build_stt_provider_with_segmenter(
             let language_hint = (speak_prefs.language_hints.len() == 1)
                 .then(|| speak_prefs.language_hints[0].trim().to_string())
                 .filter(|s| !s.is_empty());
+            let pseudo_streaming = resolve_pseudo_streaming(is_local, local_pseudo_streaming, segmenter);
             Arc::new(OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
                 endpoint_url: model.endpoint_url.clone(),
                 api_key: model.api_key.clone(),
@@ -137,6 +150,7 @@ fn build_stt_provider_with_segmenter(
                 model_name: model.model_name.clone(),
                 language_hint,
                 segmenter,
+                pseudo_streaming,
             }))
         }
         ModelProtocol::DeepgramAsrWs => Arc::new(DeepgramAsrProvider::new(DeepgramAsrConfig {
@@ -152,6 +166,19 @@ fn build_stt_provider_with_segmenter(
             )),
         }),
     }
+}
+
+/// Enable pseudo-streaming strictly for the built-in local ASR provider so cloud HTTP APIs
+/// never incur multiplied per-request billing or rate-limit penalties.
+fn resolve_pseudo_streaming(
+    is_local: bool,
+    local_pseudo_streaming: bool,
+    segmenter: UtteranceSegmenterConfig,
+) -> Option<PseudoStreamingConfig> {
+    (is_local && local_pseudo_streaming).then(|| PseudoStreamingConfig {
+        sample_rate_hz: segmenter.sample_rate_hz,
+        ..PseudoStreamingConfig::default()
+    })
 }
 
 /// Build a streaming [`DashScopeTextTranslator`] for any resolved OpenAI Chat or DashScope MT model
@@ -214,7 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn unconfigured_stt_and_live_providers_return_fatal_errors() {
-        let stt = build_stt_provider(None, &SpeakProviderConfig::default());
+        let stt = build_stt_provider(None, &SpeakProviderConfig::default(), true);
         let (_atx, arx) = mpsc::channel(2);
         let (etx, mut erx) = mpsc::channel(2);
         let (_ctx, crx) = watch::channel(false);
@@ -289,7 +316,7 @@ mod tests {
         assert!(!asr_model.provider_enabled);
         assert!(!asr_model.is_ready);
 
-        let stt = build_stt_provider(Some(&asr_model), &SpeakProviderConfig::default());
+        let stt = build_stt_provider(Some(&asr_model), &SpeakProviderConfig::default(), true);
         let (_atx, arx) = mpsc::channel(2);
         let (etx, mut erx) = mpsc::channel(2);
         let (_ctx, crx) = watch::channel(false);
@@ -325,5 +352,15 @@ mod tests {
             Some("en")
         );
         assert_eq!(resolve_deepgram_language_hint(&nova3, &prefs), None);
+    }
+
+    #[test]
+    fn pseudo_streaming_only_enables_for_local_provider_when_flag_is_true() {
+        let seg = UtteranceSegmenterConfig::speak_preset();
+        assert!(resolve_pseudo_streaming(false, true, seg).is_none());
+        assert!(resolve_pseudo_streaming(false, false, seg).is_none());
+        assert!(resolve_pseudo_streaming(true, false, seg).is_none());
+        let enabled = resolve_pseudo_streaming(true, true, seg).expect("local enabled");
+        assert_eq!(enabled.sample_rate_hz, seg.sample_rate_hz);
     }
 }

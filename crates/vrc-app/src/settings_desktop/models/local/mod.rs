@@ -367,6 +367,32 @@ fn bind_preferences(ui: &SettingsWindow, ctx: &Context, slot: &LocalModelSlot) {
         }));
     }
 
+    {
+        let slot = Rc::clone(slot);
+        ui.on_local_asr_pseudo_streaming_changed(ctx.on_arg(move |ctx, ui, enabled| {
+            if ctx.save.config().local_models.asr_pseudo_streaming == enabled {
+                return;
+            }
+            let before = ActiveModels::capture(&ctx.save.config());
+            ctx.save
+                .edit(|cfg| cfg.local_models.asr_pseudo_streaming = enabled);
+            let cfg = ctx.save.config();
+            slot.borrow().gateway.update_config(cfg.local_models.clone());
+            ui.set_local_asr_pseudo_streaming(enabled);
+            ui.set_local_status_text(
+                if enabled {
+                    "本地语音识别已开启实时预览（伪流式）"
+                } else {
+                    "本地语音识别已切换为仅整句识别（省 CPU）"
+                }
+                .into(),
+            );
+            ui.set_local_status_level(1);
+            let change = before.saved(&cfg, None);
+            ctx.push_action(SettingsAction::Change(change));
+        }));
+    }
+
     ui.on_local_open_storage_dir_clicked(ctx.on(move |ctx, ui| {
         let dir = ctx.save.config().local_models.resolve_storage_dir();
         if let Err(err) = std::fs::create_dir_all(&dir) {

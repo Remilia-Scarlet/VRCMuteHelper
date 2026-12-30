@@ -291,11 +291,14 @@ mod tests {
         }
     }
 
-    fn bypass_cfg() -> AudioConfig {
-        AudioConfig {
-            local_vad_enabled: false,
-            ..Default::default()
-        }
+    fn test_passthrough_pipeline(generation: Arc<AtomicUsize>) -> CapturePipeline {
+        CapturePipeline::new_passthrough_for_test(
+            CAPTURE_SAMPLE_RATE,
+            CAPTURE_CHANNELS,
+            &AudioConfig::default(),
+            generation,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -304,13 +307,7 @@ mod tests {
         let generation = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = mpsc::channel::<(usize, AudioEvent)>(32);
         let mut output = AudioOutput::new(tx);
-        let pipeline = CapturePipeline::new(
-            CAPTURE_SAMPLE_RATE,
-            CAPTURE_CHANNELS,
-            &bypass_cfg(),
-            generation.clone(),
-        )
-        .unwrap();
+        let pipeline = test_passthrough_pipeline(generation.clone());
 
         let mut stream = MockStream::new(stop.clone());
         // Pre-reset packets sitting in WASAPI ring buffer before generation advances from 0 -> 1.
@@ -371,13 +368,7 @@ mod tests {
         let generation = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = mpsc::channel::<(usize, AudioEvent)>(32);
         let mut output = AudioOutput::new(tx);
-        let pipeline = CapturePipeline::new(
-            CAPTURE_SAMPLE_RATE,
-            CAPTURE_CHANNELS,
-            &bypass_cfg(),
-            generation.clone(),
-        )
-        .unwrap();
+        let pipeline = test_passthrough_pipeline(generation.clone());
 
         let mut stream = MockStream::new(stop.clone());
         // 1) Epoch-0 speech opens the bypass gate.
@@ -466,13 +457,7 @@ mod tests {
         let generation = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = mpsc::channel::<(usize, AudioEvent)>(32);
         let mut output = AudioOutput::new(tx);
-        let pipeline = CapturePipeline::new(
-            CAPTURE_SAMPLE_RATE,
-            CAPTURE_CHANNELS,
-            &bypass_cfg(),
-            generation.clone(),
-        )
-        .unwrap();
+        let pipeline = test_passthrough_pipeline(generation.clone());
 
         let mut stream = MockStream::new(stop.clone());
         let gen_for_hook = generation.clone();
@@ -519,13 +504,7 @@ mod tests {
         let generation = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = mpsc::channel::<(usize, AudioEvent)>(8);
         let mut output = AudioOutput::new(tx);
-        let pipeline = CapturePipeline::new(
-            CAPTURE_SAMPLE_RATE,
-            CAPTURE_CHANNELS,
-            &bypass_cfg(),
-            generation.clone(),
-        )
-        .unwrap();
+        let pipeline = test_passthrough_pipeline(generation.clone());
 
         let mut stream = MockStream::new(stop.clone());
         stream.buffered.push_back(stereo_frame(0.5));

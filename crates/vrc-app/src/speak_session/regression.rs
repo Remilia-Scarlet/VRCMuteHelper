@@ -182,7 +182,6 @@ fn language_refresh_keeps_sticky_error_and_cancelling_last_preview_restores_idle
 #[tokio::test]
 async fn mic_reset_rejects_late_audio_without_dropping_new_start() {
     let (mut mgr, _ui, _osc) = manager();
-    mgr.capture.config.local_vad_enabled = false;
     mgr.capture.generation = 7;
     mgr.handle_capture_event(6, AudioEvent::SpeechStart);
     assert!(!mgr.recognition.speech_open() && mgr.recognition.active().is_none());
@@ -659,9 +658,8 @@ async fn mic_disconnect_survives_speech_end_and_late_stt_finish() {
 }
 
 #[tokio::test]
-async fn early_finish_in_bypass_retries_but_normal_finish_does_not() {
+async fn early_finish_retries_while_speech_open_but_normal_finish_does_not() {
     let (mut mgr, _, _) = manager();
-    mgr.capture.config.local_vad_enabled = false;
     mgr.handle_audio_event(AudioEvent::SpeechStart);
     let first = mgr.recognition.active().unwrap().session_id;
     mgr.handle_stt_event(0, first, SttProviderEvent::Finished);
@@ -677,56 +675,6 @@ async fn early_finish_in_bypass_retries_but_normal_finish_does_not() {
     mgr.handle_audio_event(AudioEvent::SpeechEnd);
     mgr.handle_stt_event(0, second, SttProviderEvent::Finished);
     assert!(mgr.recognition.retry().deadline().is_none());
-}
-
-#[tokio::test]
-async fn bypass_recovers_retry_budget_only_after_real_progress() {
-    let (mut mgr, _, _) = manager();
-    mgr.capture.config.local_vad_enabled = false;
-    mgr.handle_audio_event(AudioEvent::SpeechStart);
-    for iteration in 0..6 {
-        let id = mgr.recognition.active().unwrap().session_id;
-        mgr.handle_stt_event(0, id, SttProviderEvent::Connected);
-        if iteration > 0 {
-            assert_eq!(mgr.recognition.retry().attempts(), 1);
-        }
-        mgr.handle_stt_event(
-            0,
-            id,
-            SttProviderEvent::Transcript(vrc_speech::SttEvent {
-                sentence_id: "1".into(),
-                text: "已恢复".into(),
-                is_final: true,
-            }),
-        );
-        mgr.handle_stt_event(
-            0,
-            id,
-            SttProviderEvent::Error(vrc_speech::SpeechError::Connection("offline".into())),
-        );
-        assert!(mgr.recognition.take_retry());
-        mgr.spawn_stt_session();
-    }
-}
-
-#[tokio::test]
-async fn bypass_silence_only_resets_backoff_after_a_stable_connection() {
-    for (seconds, should_retry) in [(1, false), (31, true)] {
-        let (mut mgr, _, _) = manager();
-        mgr.capture.config.local_vad_enabled = false;
-        mgr.handle_audio_event(AudioEvent::SpeechStart);
-        for _ in 0..MAX_RECONNECT_ATTEMPTS {
-            let current = mgr.recognition.active().unwrap().session_id;
-            mgr.handle_stt_event(0, current, SttProviderEvent::Finished);
-            assert!(mgr.recognition.take_retry());
-            mgr.spawn_stt_session();
-        }
-        let id = mgr.recognition.active().unwrap().session_id;
-        mgr.recognition
-            .simulate_connected_since(Instant::now() - Duration::from_secs(seconds));
-        mgr.handle_stt_event(0, id, SttProviderEvent::Finished);
-        assert_eq!(mgr.recognition.retry().deadline().is_some(), should_retry);
-    }
 }
 
 #[tokio::test]
@@ -928,6 +876,7 @@ async fn asr_change_retires_old_stream_but_accepts_pending_draft_translation() {
         mt_change: ModelChange::Unchanged,
         asr: None,
         translate: None,
+        local_asr_pseudo_streaming: true,
     }));
     assert!(*cancelled.borrow() && !*preview_cancelled.borrow());
     assert!(mgr.generation > generation);
@@ -967,6 +916,7 @@ async fn late_usage_is_billed_to_session_start_model() {
         speak: Default::default(),
         asr: None,
         translate: None,
+        local_asr_pseudo_streaming: true,
     }));
     let event = mgr.recognition.events.recv().await.unwrap();
     mgr.handle_session_event(event);
@@ -992,6 +942,7 @@ fn translation_failed_clears_on_config_reload_empty_draft_and_policy_change() {
         mt_change: ModelChange::Reload,
         asr: None,
         translate: None,
+        local_asr_pseudo_streaming: true,
         speak: SpeakProviderConfig {
             api_key: "sk-new".into(),
             translate_en: true,
@@ -1240,9 +1191,8 @@ fn auto_send_long_partial_reaching_cap_does_not_permanently_lock_recognition() {
 }
 
 #[tokio::test]
-async fn active_stt_error_clears_residual_partial_and_bypass_fatal_stops_typing() {
+async fn active_stt_error_clears_residual_partial_and_fatal_stops_typing() {
     let (mut mgr, _ui_rx, mut osc) = manager();
-    mgr.capture.config.local_vad_enabled = false;
     mgr.handle_audio_event(AudioEvent::SpeechStart);
     let sid = mgr.recognition.active().unwrap().session_id;
     mgr.handle_stt_event(
@@ -1294,6 +1244,7 @@ fn hot_swapping_translate_model_invalidates_stale_cached_translations() {
         speak: Default::default(),
         asr: registry.active_speak_asr(),
         translate: Some(model.clone()),
+        local_asr_pseudo_streaming: true,
     }));
     mgr.policy.auto_send = false;
     mgr.handle_set_manual_edit_mode(true, DesktopEditTranslateMode::OnSendOnly);
@@ -1337,6 +1288,7 @@ fn hot_swapping_translate_model_invalidates_stale_cached_translations() {
         speak: cfg,
         asr: registry.active_speak_asr(),
         translate: Some(model),
+        local_asr_pseudo_streaming: true,
     }));
     assert!(*cancelled.borrow());
     assert_eq!(mgr.generation, generation);
@@ -1344,7 +1296,7 @@ fn hot_swapping_translate_model_invalidates_stale_cached_translations() {
     assert_eq!(mgr.draft_typing_deadline, typing);
     assert_eq!(
         mgr.recognition
-            .observe(88, &SttProviderEvent::Finished, false),
+            .observe(88, &SttProviderEvent::Finished),
         recognition::SessionRole::Finishing
     );
     assert!(

@@ -611,7 +611,6 @@ fn audio_edits_survive_refresh_and_stay_private_until_audio_save() {
         fallback_playback_device: "Speaker".into(),
         translate_capture_mode: TranslateCaptureMode::PlaybackDevice,
         target_process_name: "player.exe".into(),
-        local_vad_enabled: true,
         vad_sensitivity: 0.7,
         vad_silence_threshold_ms: 950,
         pre_roll_ms: 250,
@@ -632,7 +631,6 @@ fn unavailable_device_and_blank_process_do_not_corrupt_audio_selection() {
     let mut cfg = AppConfig::default();
     cfg.audio.microphone_device = "USB Mic".into();
     cfg.audio.target_process_name = "other.exe".into();
-    cfg.audio.local_vad_enabled = false;
     let config = Rc::new(RefCell::new(cfg));
     let save = ConfigSave::new(config.clone(), Default::default());
     let actions = ActionQueue::default();
@@ -645,7 +643,6 @@ fn unavailable_device_and_blank_process_do_not_corrupt_audio_selection() {
     ui.invoke_save_audio_clicked();
     assert_eq!(config.borrow().audio.microphone_device, "USB Mic");
     assert_eq!(config.borrow().audio.target_process_name, "VRChat.exe");
-    assert!(config.borrow().audio.local_vad_enabled);
 
     ui.invoke_select_mic_device(0);
     assert_eq!(config.borrow().audio.microphone_device, "USB Mic");

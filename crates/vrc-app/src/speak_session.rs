@@ -71,8 +71,6 @@ use vrc_core::{
 };
 
 use crate::session_common::wait_deadline;
-#[cfg(test)]
-use crate::session_common::MAX_RECONNECT_ATTEMPTS;
 const TRANSLATION_FAILED: &str = "翻译失败，已保留草稿";
 const TRANSLATION_FAILED_FALLBACK: &str = "翻译失败";
 
@@ -112,6 +110,7 @@ pub enum SpeakCommand {
         mt_change: crate::settings_actions::ModelChange,
         asr: Option<ResolvedModel>,
         translate: Option<ResolvedModel>,
+        local_asr_pseudo_streaming: bool,
     },
     UpdateAudioConfig(AudioConfig),
     ResetUsage,

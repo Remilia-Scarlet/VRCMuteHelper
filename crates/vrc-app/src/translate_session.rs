@@ -48,6 +48,7 @@ pub enum TranslateCommand {
         live: Option<ResolvedModel>,
         cascade_asr: Option<ResolvedModel>,
         cascade_translate: Option<ResolvedModel>,
+        local_asr_pseudo_streaming: bool,
     },
     UpdateAudioConfig(AudioConfig),
     Shutdown,
@@ -322,6 +323,7 @@ impl TranslateSessionManager {
                 live,
                 cascade_asr,
                 cascade_translate,
+                local_asr_pseudo_streaming,
             } => {
                 info!(
                     mode = ?translate.mode,
@@ -337,6 +339,7 @@ impl TranslateSessionManager {
                     live.as_ref(),
                     cascade_asr.as_ref(),
                     cascade_translate.as_ref(),
+                    local_asr_pseudo_streaming,
                 );
                 // Running streams and translation tasks own their original billing labels.
                 if billing_only {
@@ -514,12 +517,7 @@ impl TranslateSessionManager {
                     return;
                 }
                 if !self.speech_open {
-                    if self.audio_cfg.local_vad_enabled {
-                        return;
-                    }
-                    // Only current-epoch PCM reaches this fallback (e.g. after
-                    // a server-ended session while the bypass gate stays open).
-                    self.begin_speech();
+                    return;
                 }
                 match self.translate_cfg.mode {
                     TranslateMode::LiveTranslate => {
@@ -621,26 +619,6 @@ impl TranslateSessionManager {
                 }
             }
         }
-        // Bypass emits one onset for the entire capture. Only real output, or a sustained
-        // connection during silence, earns a fresh retry budget; a handshake alone must not
-        // turn a connect/disconnect loop into unlimited retries.
-        let active_connected_since = if live {
-            self.live.active.as_ref().and_then(|s| s.connected_since)
-        } else if asr {
-            self.cascade.active.as_ref().and_then(|s| s.connected_since)
-        } else {
-            None
-        };
-        if active && !self.audio_cfg.local_vad_enabled {
-            let real_progress = match &event {
-                Event::Transcript(t) => !t.text.trim().is_empty(),
-                Event::Update(tr) => {
-                    !tr.original_text.trim().is_empty() || !tr.translated_text.trim().is_empty()
-                }
-                _ => false,
-            };
-            self.retry.observe(real_progress, active_connected_since);
-        }
         match event {
             Event::Connected if active => {
                 if let Some(sess) = &mut self.live.active {
@@ -675,18 +653,8 @@ impl TranslateSessionManager {
                 } else {
                     self.promote_partial(session_id);
                     if active && self.listening && !self.retry.is_fatal() {
-                        if !self.audio_cfg.local_vad_enabled && self.speech_open {
-                            // Bypass keeps `speech_open` alive across the capture. Apply
-                            // backoff/budget on unexpected server finish so the next PCM
-                            // frame cannot trigger an unbounded reconnect storm.
-                            self.schedule_reconnect(
-                                "识别提前结束",
-                                "语音识别连接被服务端提前关闭".to_string(),
-                            );
-                        } else {
-                            self.speech_open = false;
-                            self.emit_idle_status();
-                        }
+                        self.speech_open = false;
+                        self.emit_idle_status();
                     }
                 }
             }

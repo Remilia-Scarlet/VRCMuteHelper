@@ -271,6 +271,11 @@ impl UtteranceSegmenter {
         (self.frame_rms.len() as u64).saturating_mul(ANALYSIS_FRAME_MS)
     }
 
+    /// Read-only view of currently buffered, unemitted PCM16 bytes for the in-progress segment.
+    pub fn buffered_pcm(&self) -> &[u8] {
+        &self.pcm
+    }
+
     fn analyzed_bytes(&self) -> usize {
         self.frame_rms.len().saturating_mul(self.frame_bytes)
     }
@@ -550,5 +555,28 @@ mod tests {
         assert!(!emitted.is_empty());
         seg.reset();
         assert_eq!(seg.buffered_ms(), 0);
+        assert!(seg.buffered_pcm().is_empty());
+    }
+
+    #[test]
+    fn buffered_pcm_tracks_accumulation_cuts_and_finish() {
+        let mut seg = UtteranceSegmenter::new(UtteranceSegmenterConfig::translate_preset());
+        assert!(seg.buffered_pcm().is_empty());
+
+        let speech = const_pcm(5_000, 10_000);
+        assert!(seg.push_pcm(&speech).is_empty());
+        assert_eq!(seg.buffered_pcm(), &speech[..]);
+
+        // Soft cut flushes the segment and clears buffered_pcm.
+        let dip = const_pcm(140, 1_500);
+        assert_eq!(seg.push_pcm(&dip).len(), 1);
+        assert!(seg.buffered_pcm().is_empty());
+
+        // Partial audio after cut is visible and clears on finish.
+        let tail = const_pcm(300, 6_000);
+        assert!(seg.push_pcm(&tail).is_empty());
+        assert_eq!(seg.buffered_pcm(), &tail[..]);
+        assert!(seg.finish().is_some());
+        assert!(seg.buffered_pcm().is_empty());
     }
 }

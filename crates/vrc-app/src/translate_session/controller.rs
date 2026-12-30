@@ -45,6 +45,7 @@ impl TranslateController {
             live_model.as_ref(),
             cascade_asr_model.as_ref(),
             cascade_mt_model.as_ref(),
+            cfg.local_models.asr_pseudo_streaming,
         );
 
         let manager = TranslateSessionManager::new(

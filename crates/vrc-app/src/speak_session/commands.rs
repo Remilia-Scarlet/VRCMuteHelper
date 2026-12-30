@@ -59,8 +59,16 @@ impl SpeakSessionManager {
                 mt_change,
                 asr,
                 translate,
+                local_asr_pseudo_streaming,
             }) => {
-                self.handle_update_models(speak, asr_change, mt_change, asr, translate);
+                self.handle_update_models(
+                    speak,
+                    asr_change,
+                    mt_change,
+                    asr,
+                    translate,
+                    local_asr_pseudo_streaming,
+                );
             }
             Some(SpeakCommand::UpdateAudioConfig(new_audio)) => {
                 self.handle_update_audio_config(new_audio);
@@ -143,6 +151,7 @@ impl SpeakSessionManager {
         mt_change: ModelChange,
         asr: Option<ResolvedModel>,
         translate: Option<ResolvedModel>,
+        local_asr_pseudo_streaming: bool,
     ) {
         // HUD commands own language and privacy toggles; an older queued settings snapshot
         // must not undo a toggle made between saving and dispatching the model edit.
@@ -159,7 +168,11 @@ impl SpeakSessionManager {
                 .as_ref()
                 .map(ResolvedModel::billing_key)
                 .unwrap_or_else(|| self.policy.config().model.clone());
-            let provider = build_stt_provider(asr.as_ref(), self.policy.config());
+            let provider = build_stt_provider(
+                asr.as_ref(),
+                self.policy.config(),
+                local_asr_pseudo_streaming,
+            );
             self.recognition.replace_provider(provider, billing_model);
         }
         if mt_change != ModelChange::Unchanged {
@@ -210,7 +223,6 @@ impl SpeakSessionManager {
         if !self.capture.listening() {
             info!(
                 device = %self.capture.config.microphone_device,
-                local_vad = self.capture.config.local_vad_enabled,
                 sensitivity = self.capture.config.vad_sensitivity,
                 hangover_ms = self.capture.config.vad_silence_threshold_ms,
                 "Updated Speak audio configuration (will apply on next listen)"

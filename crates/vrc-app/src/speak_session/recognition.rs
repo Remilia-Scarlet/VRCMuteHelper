@@ -94,10 +94,6 @@ impl Recognition {
     pub(super) fn simulate_finishing(&mut self, id: u64) {
         self.finishing.insert(id, watch::channel(false).0);
     }
-    #[cfg(test)]
-    pub(super) fn simulate_connected_since(&mut self, at: Instant) {
-        self.active.as_mut().unwrap().connected_since = Some(at);
-    }
 
     /// Consume a due timer once. Audio frames alone must never bypass backoff.
     pub(super) fn take_retry(&mut self) -> bool {
@@ -202,12 +198,7 @@ impl Recognition {
     }
 
     /// Only registered streams can affect the draft or retry budget.
-    pub(super) fn observe(
-        &mut self,
-        id: u64,
-        event: &SttProviderEvent,
-        bypass: bool,
-    ) -> SessionRole {
+    pub(super) fn observe(&mut self, id: u64, event: &SttProviderEvent) -> SessionRole {
         let terminal = matches!(
             event,
             SttProviderEvent::Finished | SttProviderEvent::Error(_)
@@ -221,10 +212,6 @@ impl Recognition {
             }
             return SessionRole::Finishing;
         };
-        if bypass {
-            let has_text = matches!(event, SttProviderEvent::Transcript(t) if !t.text.trim().is_empty());
-            self.retry.observe(has_text, active.connected_since);
-        }
         if matches!(event, SttProviderEvent::Connected) {
             active.connected_since = Some(Instant::now());
         }

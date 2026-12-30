@@ -75,36 +75,24 @@ impl ReconnectState {
         self.attempts += 1;
         Some(self.attempts)
     }
-
-    /// In bypass mode, only real text or 30 seconds of stability earns a fresh budget.
-    pub(crate) fn observe(&mut self, has_text: bool, connected_since: Option<Instant>) {
-        if has_text || connected_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(30)) {
-            self.attempts = 0;
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test(start_paused = true)]
-    async fn retries_are_bounded_until_text_or_a_stable_connection() {
+    async fn retries_are_bounded_per_utterance_and_reset_on_onset() {
         let mut retry = ReconnectState::default();
         for seconds in [1, 2, 4, 8] {
             let now = Instant::now();
             retry.schedule(now).unwrap();
             wait_deadline(retry.take_deadline()).await;
             assert_eq!(now.elapsed(), Duration::from_secs(seconds));
-            retry.observe(false, Some(Instant::now()));
         }
         assert_eq!(retry.schedule(Instant::now()), None);
-        let start = Instant::now();
-        tokio::time::advance(Duration::from_secs(30)).await;
-        retry.observe(false, Some(start));
-        assert_eq!(retry.schedule(Instant::now()), Some(1));
-        retry.take_deadline();
-        retry.observe(true, None);
+        retry.onset();
         assert_eq!(retry.attempts(), 0);
+        assert_eq!(retry.schedule(Instant::now()), Some(1));
     }
     #[test]
     fn fatal_survives_onset_and_cancels_backoff() {

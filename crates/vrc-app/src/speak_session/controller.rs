@@ -53,8 +53,11 @@ impl SpeakController {
         let speak_cfg = cfg.speak_provider.clone();
         let resolved_asr = cfg.models.active_speak_asr();
         let resolved_mt = cfg.models.active_speak_translate();
-        let provider: Arc<dyn SpeechToTextProvider> =
-            build_stt_provider(resolved_asr.as_ref(), &speak_cfg);
+        let provider: Arc<dyn SpeechToTextProvider> = build_stt_provider(
+            resolved_asr.as_ref(),
+            &speak_cfg,
+            cfg.local_models.asr_pseudo_streaming,
+        );
         let billing_model = resolved_asr
             .as_ref()
             .map(|m| m.billing_key())

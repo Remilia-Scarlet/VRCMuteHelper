@@ -583,6 +583,9 @@ pub fn build_sherpa_args(
     let mut args = vec![
         format!("--port={port}"),
         format!("--num-threads={}", num_threads.max(1)),
+        // Keep at 2: Speak and Translate HUDs share one server process when both select the same
+        // local ASR model, so lowering this to 1 would serialize them and make one HUD stall behind
+        // the other's decode.
         "--num-work-threads=2".to_string(),
     ];
     let p = |rel: &str| model_dir.join(rel).to_string_lossy().into_owned();

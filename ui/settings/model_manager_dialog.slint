@@ -69,6 +69,7 @@ export component ModelManagerDialog inherits ModalOverlay {
     };
     in-out property <int> local-download-source: 0;
     in-out property <int> local-hardware-profile: 0;
+    in-out property <bool> local-asr-pseudo-streaming: true;
     in property <string> local-storage-dir: "";
     in property <[LocalModelRow]> local-models: [];
     in property <string> local-status-text: "";
@@ -94,6 +95,7 @@ export component ModelManagerDialog inherits ModalOverlay {
     callback cancel-model-edit;
     callback local-download-source-changed(int);
     callback local-hardware-profile-changed(int);
+    callback local-asr-pseudo-streaming-changed(bool);
     callback local-open-storage-dir-clicked;
     callback local-download-engine-clicked(string);
     callback local-open-engine-releases-clicked(string);
@@ -389,6 +391,7 @@ export component ModelManagerDialog inherits ModalOverlay {
                         sherpa-card: root.local-sherpa-card;
                         download-source <=> root.local-download-source;
                         hardware-profile <=> root.local-hardware-profile;
+                        asr-pseudo-streaming <=> root.local-asr-pseudo-streaming;
                         storage-dir: root.local-storage-dir;
                         models: root.local-models;
                         cap-filter <=> root.cap-filter;
@@ -399,6 +402,7 @@ export component ModelManagerDialog inherits ModalOverlay {
                         cap-filter-changed(cap) => { root.cap-filter-changed(cap); }
                         download-source-changed(idx) => { root.local-download-source-changed(idx); }
                         hardware-profile-changed(idx) => { root.local-hardware-profile-changed(idx); }
+                        asr-pseudo-streaming-changed(enabled) => { root.local-asr-pseudo-streaming-changed(enabled); }
                         open-storage-dir-clicked => { root.local-open-storage-dir-clicked(); }
                         download-engine-clicked(engine) => { root.local-download-engine-clicked(engine); }
                         open-engine-releases-clicked(engine) => { root.local-open-engine-releases-clicked(engine); }

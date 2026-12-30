@@ -321,13 +321,13 @@ mod tests {
             generation: Arc::default(),
             overrun: Arc::default(),
         };
-        let cfg = AudioConfig {
-            local_vad_enabled: false,
-            ..Default::default()
-        };
-        let mut pipeline =
-            CapturePipeline::new(TARGET_SAMPLE_RATE_HZ, 1, &cfg, writer.generation.clone())
-                .unwrap();
+        let mut pipeline = CapturePipeline::new_passthrough_for_test(
+            TARGET_SAMPLE_RATE_HZ,
+            1,
+            &AudioConfig::default(),
+            writer.generation.clone(),
+        )
+        .unwrap();
         let (tx, mut events) = mpsc::channel(8);
         let mut output = AudioOutput::new(tx);
         writer.push([0.5; VAD_FRAME_SAMPLES].into_iter());

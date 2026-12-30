@@ -165,6 +165,7 @@ export component LocalModelsPanel inherits Rectangle {
     };
     in-out property <int> download-source: 0;   // 0=Auto, 1=ModelScope, 2=HuggingFace
     in-out property <int> hardware-profile: 0;  // 0=CpuSafe, 1=Balanced, 2=GpuVulkan
+    in-out property <bool> asr-pseudo-streaming: true;
     in property <string> storage-dir: "";
     in property <[LocalModelRow]> models: [];
     in-out property <int> cap-filter: -1; // -1=全部, 0=语音识别, 1=翻译, 2=同传
@@ -175,6 +176,7 @@ export component LocalModelsPanel inherits Rectangle {
     callback cap-filter-changed(int);
     callback download-source-changed(int);
     callback hardware-profile-changed(int);
+    callback asr-pseudo-streaming-changed(bool);
     callback open-storage-dir-clicked;
     callback download-engine-clicked(string);      // "llama" | "sherpa"
     callback open-engine-releases-clicked(string); // "llama" | "sherpa"
@@ -368,6 +370,44 @@ export component LocalModelsPanel inherits Rectangle {
 
                                 Text {
                                     width: 78px;
+                                    text: "语音模型设置";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: #0a0f1a;
+                                    border-width: 1px;
+                                    border-color: #25334a;
+
+                                    HorizontalLayout {
+                                        padding: 3px;
+                                        spacing: 4px;
+
+                                        LocalSegmentItem {
+                                            label: "实时预览(伪流式)";
+                                            active: root.asr-pseudo-streaming;
+                                            clicked => { root.asr-pseudo-streaming-changed(true); }
+                                        }
+
+                                        LocalSegmentItem {
+                                            label: "整句识别(省CPU)";
+                                            active: !root.asr-pseudo-streaming;
+                                            clicked => { root.asr-pseudo-streaming-changed(false); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    width: 78px;
                                     text: "存储目录";
                                     color: Theme.text-secondary;
                                     font-size: 12px;
@@ -533,7 +573,7 @@ export component LocalModelsPanel inherits Rectangle {
                                         text: item.description + " · " + item.hardware-hint;
                                         color: Theme.text-muted;
                                         font-size: 11px;
-                                        overflow: elide;
+                                        wrap: word-wrap;
                                     }
                                 }
 

@@ -175,6 +175,7 @@ export component SettingsWindow inherits Window {
     };
     in-out property <int> local-download-source: 0;
     in-out property <int> local-hardware-profile: 0;
+    in-out property <bool> local-asr-pseudo-streaming: true;
     in property <string> local-storage-dir: "";
     in property <[LocalModelRow]> local-models: [];
     in property <string> local-status-text: "";
@@ -230,6 +231,7 @@ export component SettingsWindow inherits Window {
     callback open-model-manager(int);
     callback local-download-source-changed(int);
     callback local-hardware-profile-changed(int);
+    callback local-asr-pseudo-streaming-changed(bool);
     callback local-open-storage-dir-clicked;
     callback local-download-engine-clicked(string);
     callback local-open-engine-releases-clicked(string);
@@ -857,6 +859,7 @@ export component SettingsWindow inherits Window {
         local-sherpa-card: root.local-sherpa-card;
         local-download-source <=> root.local-download-source;
         local-hardware-profile <=> root.local-hardware-profile;
+        local-asr-pseudo-streaming <=> root.local-asr-pseudo-streaming;
         local-storage-dir: root.local-storage-dir;
         local-models: root.local-models;
         local-status-text: root.local-status-text;
@@ -864,6 +867,7 @@ export component SettingsWindow inherits Window {
         local-idle-unload-secs: root.local-idle-unload-secs;
         local-download-source-changed(idx) => { root.local-download-source-changed(idx); }
         local-hardware-profile-changed(idx) => { root.local-hardware-profile-changed(idx); }
+        local-asr-pseudo-streaming-changed(enabled) => { root.local-asr-pseudo-streaming-changed(enabled); }
         local-open-storage-dir-clicked => { root.local-open-storage-dir-clicked(); }
         local-download-engine-clicked(engine) => { root.local-download-engine-clicked(engine); }
         local-open-engine-releases-clicked(engine) => { root.local-open-engine-releases-clicked(engine); }

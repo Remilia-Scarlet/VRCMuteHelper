@@ -98,12 +98,17 @@ impl Providers {
         live: Option<&ResolvedModel>,
         cascade_asr: Option<&ResolvedModel>,
         cascade_translate: Option<&ResolvedModel>,
+        local_asr_pseudo_streaming: bool,
     ) -> Self {
         let mut speak_prefs = SpeakProviderConfig::default();
         speak_prefs.language_hints.clear();
         Self {
             live: build_live_translate_provider(live, cfg),
-            asr: build_translate_stt_provider(cascade_asr, &speak_prefs),
+            asr: build_translate_stt_provider(
+                cascade_asr,
+                &speak_prefs,
+                local_asr_pseudo_streaming,
+            ),
             translator: build_text_translator(cascade_translate, &cfg.target_language)
                 .map(|mt| mt as Arc<dyn TextTranslationProvider>),
             live_label: live
@@ -286,7 +291,7 @@ mod tests {
         let missing_key = resolved(true, false);
 
         // Cascade allows unset MT (ASR-only), while live remains blocked when unset.
-        let p = Providers::build_from_models(&cfg, None, Some(&ready), None);
+        let p = Providers::build_from_models(&cfg, None, Some(&ready), None, true);
         assert_eq!(
             p.unavailable(TranslateMode::LiveTranslate).map(|(s, _)| s),
             Some("未配同传模型")
@@ -294,7 +299,7 @@ mod tests {
         assert!(p.unavailable(TranslateMode::CascadeAsrMt).is_none());
 
         // Cascade blocks when MT is configured but disabled or missing its key.
-        let p = Providers::build_from_models(&cfg, Some(&ready), Some(&ready), Some(&disabled));
+        let p = Providers::build_from_models(&cfg, Some(&ready), Some(&ready), Some(&disabled), true);
         assert!(p.unavailable(TranslateMode::LiveTranslate).is_none());
         assert_eq!(
             p.unavailable(TranslateMode::CascadeAsrMt).map(|(s, _)| s),
@@ -306,6 +311,7 @@ mod tests {
             Some(&missing_key),
             Some(&ready),
             Some(&missing_key),
+            true,
         );
         assert_eq!(
             p.unavailable(TranslateMode::LiveTranslate).map(|(s, _)| s),

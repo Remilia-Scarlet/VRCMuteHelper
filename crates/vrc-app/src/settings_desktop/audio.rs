@@ -58,8 +58,6 @@ impl AudioDraft {
 
     fn snapshot(&self, ui: &SettingsWindow) -> AudioConfig {
         let mut audio = self.audio.clone();
-        // Local silence detection (VAD) is always enabled; there is no UI toggle to disable it.
-        audio.local_vad_enabled = true;
         audio.translate_capture_mode = if ui.get_translate_capture_mode() == 1 {
             TranslateCaptureMode::PlaybackDevice
         } else {

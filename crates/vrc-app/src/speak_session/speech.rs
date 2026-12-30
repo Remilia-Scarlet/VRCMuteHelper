@@ -125,11 +125,7 @@ impl SpeakSessionManager {
             );
             return;
         }
-        let is_active = match self.recognition.observe(
-            ev_session_id,
-            &ev,
-            !self.capture.config.local_vad_enabled,
-        ) {
+        let is_active = match self.recognition.observe(ev_session_id, &ev) {
             recognition::SessionRole::Active => true,
             recognition::SessionRole::Finishing => false,
             recognition::SessionRole::Unknown => return,
@@ -153,7 +149,7 @@ impl SpeakSessionManager {
                 self.commit_residual(ev_session_id);
                 if is_active {
                     // Normal SpeechEnd already moved this stream to the finishing set.
-                    // A server-initiated finish during bypass gets no new VAD onset.
+                    // A server-initiated finish while speech is open needs bounded retry.
                     if self.recognition.speech_open() && !self.recognition.retry().is_fatal() {
                         self.schedule_reconnect(
                             "识别提前结束",

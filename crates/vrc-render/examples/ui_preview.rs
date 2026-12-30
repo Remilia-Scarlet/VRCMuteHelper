@@ -99,6 +99,13 @@ const SCENES: &[SceneSpec] = &[
         description: "控制台 - 本地模型管理弹窗（离线下载进度、硬件档位与引擎释放）",
     },
     SceneSpec {
+        name: "settings_local_models_bottom",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 本地模型管理底部（完整展示 ASR 与翻译模型卡片）",
+    },
+    SceneSpec {
         name: "settings_audio",
         group: "settings",
         default_w: 840,
@@ -681,7 +688,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 .expect("render settings_model_manager_bailian")
                 .to_vec()
         }
-        "settings_local_models" => {
+        "settings_local_models" | "settings_local_models_bottom" => {
             let mut host = build_populated_settings(w, h);
             host.ui.set_show_model_manager_dialog(true);
             let providers = Rc::new(VecModel::from(vec![
@@ -742,6 +749,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             });
             host.ui.set_local_download_source(0);
             host.ui.set_local_hardware_profile(0);
+            host.ui.set_local_asr_pseudo_streaming(true);
             host.ui.set_local_storage_dir("D:\\AI\\VRCMuteHelper\\local-models".into());
             let local_rows = Rc::new(VecModel::from(vec![
                 LocalModelRow {
@@ -764,11 +772,24 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                     capability_label: "语音识别".into(),
                     size_text: "820 MB".into(),
                     hardware_hint: "纯 CPU 运行 · 中高配流畅".into(),
-                    description: "推荐 · 31 语种 + 中文方言口音，背景噪音抗干扰强".into(),
+                    description: "次推荐 · 31 语种 + 中文方言口音，有一定抗背景噪音能力".into(),
                     installed: false,
                     downloading: true,
                     progress: 0.62,
                     status_text: "下载模型 [魔搭社区] 508.4 MB / 820.0 MB (62%) · 28.6 MB/s".into(),
+                },
+                LocalModelRow {
+                    id: "sherpa-qwen3-asr-1.7b-int8".into(),
+                    display_name: "Qwen3-ASR 1.7B (INT8)".into(),
+                    capability: 0,
+                    capability_label: "语音识别".into(),
+                    size_text: "2.24 GB".into(),
+                    hardware_hint: "纯 CPU 运行".into(),
+                    description: "推荐 · 多语种旗舰高精度识别，抗背景噪音能力强，高配电脑建议尽量使用此模型".into(),
+                    installed: true,
+                    downloading: false,
+                    progress: 0.0,
+                    status_text: "".into(),
                 },
                 LocalModelRow {
                     id: "qwen3-1.7b-q4".into(),
@@ -776,8 +797,8 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                     capability: 1,
                     capability_label: "翻译".into(),
                     size_text: "1.08 GB".into(),
-                    hardware_hint: "CPU可跑，GPU秒出".into(),
-                    description: "推荐 · 中英日韩通用意译，自动关闭思考模式".into(),
+                    hardware_hint: "CPU可跑，GPU秒出，但准确率比起在线大模型有一定差距".into(),
+                    description: "中英日韩通用意译，自动关闭思考模式".into(),
                     installed: true,
                     downloading: false,
                     progress: 0.0,
@@ -785,6 +806,11 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 },
             ]));
             host.ui.set_local_models(local_rows.into());
+            if name == "settings_local_models_bottom" {
+                let _ = host.surface.render_if_needed();
+                host.surface
+                    .inject_pointer_scrolled(w as f32 * 0.65, h as f32 * 0.5, 0.0, -2000.0);
+            }
             host.surface
                 .render_if_needed()
                 .expect("render settings_local_models")

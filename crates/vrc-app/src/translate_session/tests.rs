@@ -89,6 +89,7 @@ fn manager(mode: TranslateMode) -> TranslateSessionManager {
         registry.active_translate_live().as_ref(),
         registry.active_translate_cascade_asr().as_ref(),
         None,
+        true,
     );
     providers.live = Arc::new(Mock);
     providers.asr = Arc::new(Mock);
@@ -146,6 +147,7 @@ fn billing_rename_preserves_stream_but_key_rotation_resets_it() {
             live: cfg.models.active_translate_live(),
             cascade_asr: cfg.models.active_translate_cascade_asr(),
             cascade_translate: cfg.models.active_translate_cascade_translate(),
+            local_asr_pseudo_streaming: true,
         });
         assert!(m.providers.asr_label.starts_with("[renamed]"));
         assert_eq!(*rx.borrow(), !billing_only);
@@ -464,7 +466,7 @@ async fn cascade_real_final_suppresses_partial_fallback() {
 }
 
 #[tokio::test]
-async fn bypass_resumes_on_fresh_onset_after_reload_and_uses_original_model_for_late_usage() {
+async fn resumes_on_fresh_onset_after_reload_and_uses_original_model_for_late_usage() {
     for mode in [TranslateMode::LiveTranslate, TranslateMode::CascadeAsrMt] {
         let mut m = manager(mode);
         let path = std::env::temp_dir().join(format!(
@@ -472,7 +474,6 @@ async fn bypass_resumes_on_fresh_onset_after_reload_and_uses_original_model_for_
             std::process::id()
         ));
         m.usage_store = SharedUsageStore::open(path.clone());
-        m.audio_cfg.local_vad_enabled = false;
         let original = match mode {
             TranslateMode::LiveTranslate => m.providers.live_label.to_string(),
             TranslateMode::CascadeAsrMt => m.providers.asr_label.to_string(),
@@ -491,6 +492,7 @@ async fn bypass_resumes_on_fresh_onset_after_reload_and_uses_original_model_for_
             live: Some(live),
             cascade_asr: Some(asr),
             cascade_translate: None,
+            local_asr_pseudo_streaming: true,
         });
         m.providers.live = Arc::new(Mock);
         m.providers.asr = Arc::new(Mock);
@@ -594,26 +596,6 @@ async fn cascade_superseded_finishing_session_keeps_final_without_prior_partial(
     assert!(
         !m.cascade.cancels.is_empty(),
         "final utterance from finishing session should trigger cascade MT"
-    );
-}
-
-#[tokio::test]
-async fn bypass_early_finished_uses_reconnect_backoff_and_budget() {
-    let mut m = manager(TranslateMode::LiveTranslate);
-    m.audio_cfg.local_vad_enabled = false;
-    m.handle_audio_event(AudioEvent::SpeechStart);
-    assert_eq!(m.next_session_id, 1);
-
-    for _ in 0..6 {
-        let active_id = m.next_session_id;
-        send(&mut m, active_id, Event::Finished);
-        m.handle_audio_event(AudioEvent::PcmFrame(vec![100; 256]));
-    }
-
-    assert!(
-        m.retry.deadline().is_some() || m.next_session_id <= MAX_RECONNECT_ATTEMPTS as u64 + 1,
-        "bypass early Finished must apply reconnect backoff/budget instead of spawning {} sessions immediately",
-        m.next_session_id
     );
 }
 
@@ -874,7 +856,7 @@ async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
     let ready_asr = reg.active_translate_cascade_asr().unwrap();
 
     // Explicitly opting out of cascade translation (`None`) is allowed (ASR-only subtitles).
-    m.providers = Providers::build_from_models(&m.translate_cfg, None, Some(&ready_asr), None);
+    m.providers = Providers::build_from_models(&m.translate_cfg, None, Some(&ready_asr), None, true);
     assert_eq!(m.providers.unavailable(m.translate_cfg.mode), None);
 
     // Selecting a translation model whose provider lacks an API key surfaces an explicit status.
@@ -901,6 +883,7 @@ async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
         None,
         Some(&ready_asr),
         Some(&missing_key_mt),
+        true,
     );
     let (status, detail) = m
         .providers
@@ -915,7 +898,7 @@ async fn cascade_unavailable_mt_surfaces_status_while_unset_mt_stays_allowed() {
     *reg.provider_mut("relay-1").unwrap() = relay;
     let disabled_mt = reg.resolve("relay-1::gpt-4o-mini").unwrap();
     m.providers =
-        Providers::build_from_models(&m.translate_cfg, None, Some(&ready_asr), Some(&disabled_mt));
+        Providers::build_from_models(&m.translate_cfg, None, Some(&ready_asr), Some(&disabled_mt), true);
     let (status, detail) = m
         .providers
         .unavailable(m.translate_cfg.mode)

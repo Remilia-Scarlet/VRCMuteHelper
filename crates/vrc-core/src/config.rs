@@ -137,7 +137,6 @@ pub struct AudioConfig {
     pub translate_capture_mode: TranslateCaptureMode,
     pub target_process_name: String,
     pub fallback_playback_device: String,
-    pub local_vad_enabled: bool,
     pub vad_sensitivity: f32,
     /// Silence required to end speech, in milliseconds (default 800, capped at 1500).
     pub vad_silence_threshold_ms: u64,
@@ -159,7 +158,6 @@ impl Default for AudioConfig {
             translate_capture_mode: TranslateCaptureMode::ProcessLoopback,
             target_process_name: "VRChat.exe".to_string(),
             fallback_playback_device: "default".to_string(),
-            local_vad_enabled: true,
             vad_sensitivity: 0.5,
             vad_silence_threshold_ms: 800,
             pre_roll_ms: 300,
@@ -632,8 +630,6 @@ impl AppConfig {
             cfg.models =
                 ModelRegistry::migrate_from_legacy(&cfg.speak_provider, &cfg.translate_provider);
         }
-        // Local VAD toggle has been removed from Settings; always keep it enabled.
-        cfg.audio.local_vad_enabled = true;
         // Hand-edited files bypass the sliders. Preserve shorter custom timings.
         cfg.audio.pre_roll_ms = cfg.audio.pre_roll_ms.min(AudioConfig::MAX_PRE_ROLL_MS);
         cfg.audio.vad_silence_threshold_ms = cfg
@@ -807,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn load_forces_local_vad_enabled_for_legacy_disabled_config() {
+    fn load_ignores_legacy_local_vad_enabled_field() {
         let dir = TestDir::new();
         let path = dir.join("config.json");
         let raw = r#"{
@@ -817,8 +813,7 @@ mod tests {
             }
         }"#;
         fs::write(&path, raw).unwrap();
-        let cfg = AppConfig::load(&path).expect("load config with legacy disabled local vad");
-        assert!(cfg.audio.local_vad_enabled);
+        let cfg = AppConfig::load(&path).expect("load config with legacy local_vad_enabled field");
         assert!((cfg.audio.vad_sensitivity - 0.65).abs() < 1e-6);
     }
 
@@ -844,7 +839,6 @@ mod tests {
         fs::write(&path, legacy_json).unwrap();
         let cfg = AppConfig::load(&path).expect("load legacy json");
         assert!(!cfg.osc.auto_send);
-        assert!(cfg.audio.local_vad_enabled);
         assert!((cfg.audio.vad_sensitivity - 0.6).abs() < 1e-6);
         assert_eq!(cfg.speak_provider.resolve_api_key().as_deref(), Some("sk-test-123"));
         assert_eq!(cfg.speak_provider.translate_model, "deepseek-v4.1-flash");

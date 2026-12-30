@@ -8,6 +8,7 @@
 //! - [`dashscope_text_translate`]: OpenAI-compatible SSE & Bailian `qwen-mt-*` text translator.
 //! - [`deepgram_asr`]: Deepgram native streaming ASR WebSocket adapter.
 //! - [`openai_audio_http`]: Utterance-segmented HTTP multipart `/audio/transcriptions` adapter.
+//! - [`pseudo_streaming`]: Single-flight, duty-cycle adaptive partial scheduler for local ASR.
 //! - [`utterance_segmenter`]: Energy-aware soft/hard PCM16 utterance segmenter for offline ASR.
 //! - [`probe`]: Provider connectivity testing and remote `/models` discovery.
 //! - [`proxy`]: Per-endpoint system proxy routing (direct for domestic official APIs).
@@ -31,6 +32,7 @@ pub mod local_runtime;
 pub mod openai_audio_http;
 pub mod probe;
 pub mod proxy;
+pub mod pseudo_streaming;
 mod transport;
 pub mod utterance_segmenter;
 
@@ -69,6 +71,7 @@ pub use openai_audio_http::{
     OpenAiAudioHttpConfig, OpenAiAudioHttpProvider,
 };
 pub use probe::{parse_models_list_json, probe_provider, ProviderProbeResult};
+pub use pseudo_streaming::{PartialOutcome, PseudoStreamingConfig, PseudoStreamingScheduler};
 pub use utterance_segmenter::{UtteranceSegmenter, UtteranceSegmenterConfig};
 
 /// Streaming STT event emitted for the Speak HUD.

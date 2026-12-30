@@ -189,6 +189,7 @@ pub(super) fn populate_local_panel(
     let local_cfg = &cfg.local_models;
     ui.set_local_download_source(local_cfg.download_source.as_ui_index());
     ui.set_local_hardware_profile(local_cfg.hardware_profile.as_ui_index());
+    ui.set_local_asr_pseudo_streaming(local_cfg.asr_pseudo_streaming);
 
     for engine in [LocalEngine::Llama, LocalEngine::Sherpa] {
         let statuses = engine.statuses(&state.gateway);
