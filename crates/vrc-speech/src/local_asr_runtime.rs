@@ -637,13 +637,33 @@ pub fn encode_sherpa_ws_payload(sample_rate: u32, pcm16_le: &[u8]) -> Vec<u8> {
 }
 
 /// Extract clean transcript text from a `sherpa-onnx-offline-websocket-server` JSON response.
+///
+/// Removes model-specific metadata prefixes emitted by SenseVoice (`<|...|>` tags) and
+/// Qwen3-ASR (`language <Lang><asr_text>...` prefixes).
 pub fn parse_sherpa_ws_text(raw: &str) -> String {
     let trimmed = raw.trim();
     let text = serde_json::from_str::<Value>(trimmed)
         .ok()
         .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| trimmed.to_string());
-    strip_sensevoice_tags(&text)
+    let without_tags = strip_sensevoice_tags(&text);
+    strip_qwen3_asr_prefix(&without_tags)
+}
+
+/// Strip Qwen3-ASR language metadata prefix ending with `<asr_text>`, such as
+/// `language English<asr_text>Ah, kind of. Wait.` or `language None<asr_text>`.
+///
+/// Leaves ordinary transcripts without a leading `<asr_text>` metadata prefix untouched.
+pub fn strip_qwen3_asr_prefix(input: &str) -> String {
+    const ASR_TEXT_TAG: &str = "<asr_text>";
+    let trimmed = input.trim();
+    if let Some(pos) = trimmed.find(ASR_TEXT_TAG) {
+        let prefix = trimmed[..pos].trim();
+        if prefix.is_empty() || prefix.to_ascii_lowercase().starts_with("language") {
+            return trimmed[pos + ASR_TEXT_TAG.len()..].trim().to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Strip SenseVoice special metadata tags such as `<|zh|><|NEUTRAL|><|Speech|><|woitn|>`.
@@ -726,10 +746,54 @@ mod tests {
     }
 
     #[test]
+    fn strip_qwen3_asr_prefix_removes_language_metadata_and_handles_edge_cases() {
+        assert_eq!(
+            strip_qwen3_asr_prefix("language English<asr_text>Ah, kind of. Wait."),
+            "Ah, kind of. Wait."
+        );
+        assert_eq!(
+            strip_qwen3_asr_prefix("language Chinese<asr_text>你好世界"),
+            "你好世界"
+        );
+        assert_eq!(
+            strip_qwen3_asr_prefix("  Language Japanese <asr_text>  こんにちは  "),
+            "こんにちは"
+        );
+        assert_eq!(strip_qwen3_asr_prefix("language None<asr_text>"), "");
+        assert_eq!(strip_qwen3_asr_prefix("language English<asr_text>   "), "");
+        assert_eq!(strip_qwen3_asr_prefix("<asr_text>hello"), "hello");
+        assert_eq!(strip_qwen3_asr_prefix("<asr_text>"), "");
+        // Ordinary speech mentioning "language" without `<asr_text>` must remain intact.
+        assert_eq!(
+            strip_qwen3_asr_prefix("language English is fun"),
+            "language English is fun"
+        );
+        // Non-metadata text before `<asr_text>` is preserved rather than truncated.
+        assert_eq!(
+            strip_qwen3_asr_prefix("foo <asr_text> bar"),
+            "foo <asr_text> bar"
+        );
+    }
+
+    #[test]
     fn parse_sherpa_ws_text_handles_json_and_plain_text() {
         assert_eq!(
             parse_sherpa_ws_text(r#"{"text": "<|en|><|Speech|>hello vrchat"}"#),
             "hello vrchat"
+        );
+        assert_eq!(
+            parse_sherpa_ws_text(r#"{"text": "language English<asr_text>Ah, kind of. Wait."}"#),
+            "Ah, kind of. Wait."
+        );
+        assert_eq!(
+            parse_sherpa_ws_text(
+                r#"{"text": "<|im_start|>language English<asr_text>Ah, kind of. Wait.<|im_end|>"}"#
+            ),
+            "Ah, kind of. Wait."
+        );
+        assert_eq!(
+            parse_sherpa_ws_text(r#"{"text": "language None<asr_text>"}"#),
+            ""
         );
         assert_eq!(parse_sherpa_ws_text("plain text"), "plain text");
     }
