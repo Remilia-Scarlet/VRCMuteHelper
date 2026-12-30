@@ -13,6 +13,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Local, NaiveDate};
@@ -201,12 +202,35 @@ struct HistoryStoreInner {
     enabled: bool,
     /// `0` means keep forever; `N > 0` keeps today and the preceding `N - 1` days.
     retention_days: u32,
-    revision: u64,
+    revision: Arc<AtomicU64>,
 }
 
 impl HistoryStoreInner {
     fn date_file_path(&self, date: NaiveDate) -> PathBuf {
         self.dir.join(format!("{}.jsonl", format_date_key(date)))
+    }
+
+    fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Enumerate strictly matching `YYYY-MM-DD.jsonl` regular files under `self.dir`.
+    fn list_daily_files(&self) -> io::Result<Vec<(NaiveDate, PathBuf)>> {
+        let entries = fs::read_dir(&self.dir)?;
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(date) = parse_daily_filename(name) {
+                out.push((date, path));
+            }
+        }
+        Ok(out)
     }
 
     fn append_entry(&mut self, date: NaiveDate, entry: &HistoryEntry) -> Result<(), ConfigError> {
@@ -233,7 +257,7 @@ impl HistoryStoreInner {
                 path: path.clone(),
                 source,
             })?;
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_revision();
         Ok(())
     }
 
@@ -243,8 +267,8 @@ impl HistoryStoreInner {
         }
         // Keep `retention_days` inclusive of today (e.g. retention=1 keeps only today).
         let cutoff = today - Duration::days(i64::from(self.retention_days.saturating_sub(1)));
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
+        let files = match self.list_daily_files() {
+            Ok(files) => files,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return 0,
             Err(err) => {
                 warn!(path = %self.dir.display(), %err, "Failed to read history directory for pruning");
@@ -252,17 +276,7 @@ impl HistoryStoreInner {
             }
         };
         let mut removed = 0usize;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some(file_date) = parse_daily_filename(name) else {
-                continue;
-            };
+        for (file_date, path) in files {
             if file_date < cutoff {
                 match fs::remove_file(&path) {
                     Ok(()) => removed += 1,
@@ -273,27 +287,16 @@ impl HistoryStoreInner {
             }
         }
         if removed > 0 {
-            self.revision = self.revision.wrapping_add(1);
+            self.bump_revision();
         }
         removed
     }
 
     fn list_dates(&self) -> Vec<String> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
-            Err(_) => return Vec::new(),
+        let Ok(files) = self.list_daily_files() else {
+            return Vec::new();
         };
-        let mut dates: Vec<NaiveDate> = entries
-            .flatten()
-            .filter_map(|e| {
-                let path = e.path();
-                if !path.is_file() {
-                    return None;
-                }
-                let name = path.file_name()?.to_str()?;
-                parse_daily_filename(name)
-            })
-            .collect();
+        let mut dates: Vec<NaiveDate> = files.into_iter().map(|(date, _)| date).collect();
         dates.sort_unstable_by(|a, b| b.cmp(a));
         dates.into_iter().map(format_date_key).collect()
     }
@@ -331,7 +334,7 @@ impl HistoryStoreInner {
         let path = self.date_file_path(parsed);
         match fs::remove_file(&path) {
             Ok(()) => {
-                self.revision = self.revision.wrapping_add(1);
+                self.bump_revision();
                 Ok(true)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -340,36 +343,28 @@ impl HistoryStoreInner {
     }
 
     fn clear_all(&mut self) -> Result<usize, ConfigError> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
+        let files = match self.list_daily_files() {
+            Ok(files) => files,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(source) => {
                 return Err(ConfigError::Read {
                     path: self.dir.clone(),
                     source,
-                })
+                });
             }
         };
         let mut removed = 0usize;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+        for (_, path) in files {
+            if let Err(source) = fs::remove_file(&path) {
+                if removed > 0 {
+                    self.bump_revision();
+                }
+                return Err(ConfigError::Write { path, source });
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if parse_daily_filename(name).is_none() {
-                continue;
-            }
-            fs::remove_file(&path).map_err(|source| ConfigError::Write {
-                path: path.clone(),
-                source,
-            })?;
             removed += 1;
         }
         if removed > 0 {
-            self.revision = self.revision.wrapping_add(1);
+            self.bump_revision();
         }
         Ok(removed)
     }
@@ -379,20 +374,24 @@ impl HistoryStoreInner {
 #[derive(Debug, Clone)]
 pub struct SharedHistoryStore {
     inner: Arc<Mutex<HistoryStoreInner>>,
+    /// Lock-free revision counter so UI polling never contends with disk I/O.
+    revision: Arc<AtomicU64>,
 }
 
 impl SharedHistoryStore {
     /// Open (or prepare) a history store under `dir` and prune any daily files older than `retention_days`.
     pub fn open(dir: PathBuf, enabled: bool, retention_days: u32) -> Self {
+        let revision = Arc::new(AtomicU64::new(0));
         let mut inner = HistoryStoreInner {
             dir,
             enabled,
             retention_days,
-            revision: 0,
+            revision: Arc::clone(&revision),
         };
         inner.prune_expired_at(Local::now().date_naive());
         Self {
             inner: Arc::new(Mutex::new(inner)),
+            revision,
         }
     }
 
@@ -406,11 +405,10 @@ impl SharedHistoryStore {
     }
 
     /// Monotonically increasing revision bumped on every successful append, prune, or clear.
+    ///
+    /// Lock-free (`AtomicU64`) so per-frame UI polling never blocks on background file I/O.
     pub fn revision(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revision
+        self.revision.load(Ordering::Acquire)
     }
 
     /// Update recording toggle and retention policy live, pruning immediately if retention shrank.
@@ -642,7 +640,7 @@ mod tests {
             dir: dir.join("history"),
             enabled: true,
             retention_days: 7,
-            revision: 0,
+            revision: Arc::new(AtomicU64::new(0)),
         };
         let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
         let entry = sample_entry(HistoryKind::Speak, "2026-12-30T12:00:00+08:00");
@@ -731,5 +729,44 @@ mod tests {
         assert_eq!(tr_mandarin.primary_text(), "你今天来得挺早啊");
         assert_eq!(tr_mandarin.secondary_text(), "");
         assert_eq!(tr_mandarin.copy_text(), "你今天来得挺早啊");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_all_bumps_revision_when_partial_delete_fails_midway() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDir::new();
+        let hist_dir = dir.join("history");
+        fs::create_dir_all(&hist_dir).unwrap();
+        let line = format!(
+            "{}\n",
+            serde_json::to_string(&sample_entry(
+                HistoryKind::Speak,
+                "2026-12-30T12:00:00+08:00"
+            ))
+            .unwrap()
+        );
+        for name in ["2026-12-28.jsonl", "2026-12-29.jsonl", "2026-12-30.jsonl"] {
+            fs::write(hist_dir.join(name), &line).unwrap();
+        }
+
+        let store = SharedHistoryStore::open(hist_dir.clone(), true, 0);
+        let rev_before = store.revision();
+
+        // Hold an exclusive handle (share_mode = 0) on the last file so remove_file fails midway.
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(hist_dir.join("2026-12-30.jsonl"))
+            .unwrap();
+
+        let err = store.clear_all().unwrap_err();
+        assert!(matches!(err, ConfigError::Write { .. }));
+        let remaining = store.list_dates().len();
+        assert!(remaining >= 1);
+        assert_eq!(store.revision() > rev_before, remaining < 3);
+
+        drop(locked);
     }
 }

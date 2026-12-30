@@ -15,6 +15,9 @@ pub struct SubtitleEntry {
     /// When `true` (Mandarin Chinese with `skip_chinese_translation` enabled), display only the
     /// raw `original_text` as a single primary line and ignore server-paraphrased translations.
     pub single_line_original: bool,
+    /// Tracks whether this finalized entry has already been persisted to history so repeated
+    /// updates never append duplicate lines.
+    recorded: bool,
 }
 
 impl SubtitleEntry {
@@ -134,6 +137,16 @@ impl SubtitleBuffer {
         &self.entries
     }
 
+    /// Visit each finalized entry that has not yet been persisted to history, marking it recorded.
+    pub(super) fn for_each_unrecorded_final(&mut self, mut record: impl FnMut(&SubtitleEntry)) {
+        for entry in &mut self.entries {
+            if entry.is_final && !entry.recorded {
+                entry.recorded = true;
+                record(entry);
+            }
+        }
+    }
+
     /// Remove a retracted hypothesis; return false if already finalized or scrolled out.
     pub(super) fn remove_pending(&mut self, utterance_id: &str) -> bool {
         let before = self.entries.len();
@@ -195,6 +208,7 @@ impl SubtitleBuffer {
                 translated_text: trans,
                 is_final: ev.is_final,
                 single_line_original,
+                recorded: false,
             });
             self.trim();
         }

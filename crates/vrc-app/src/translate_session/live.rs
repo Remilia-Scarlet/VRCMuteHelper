@@ -97,6 +97,6 @@ impl TranslateSessionManager {
             self.translate_cfg.skip_chinese_translation,
             &self.translate_cfg.target_language,
         );
-        self.emit_subtitles();
+        self.publish_subtitles();
     }
 }

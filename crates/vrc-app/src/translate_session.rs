@@ -20,7 +20,7 @@ use cascade::CascadeState;
 pub use controller::TranslateController;
 use live::LiveState;
 use provider::{Envelope, Event, Providers};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 #[allow(unused_imports)] // Preserve the public subtitle helpers at their original paths.
 pub use subtitle::{
     DEFAULT_SUBTITLE_BUFFER_CAPACITY, SubtitleBuffer, SubtitleEntry, speaker_color_rgb,
@@ -80,7 +80,6 @@ pub struct TranslateSessionManager {
     translate_cfg: TranslateProviderConfig,
     usage_store: SharedUsageStore,
     history_store: Option<SharedHistoryStore>,
-    recorded_utterances: HashSet<String>,
     providers: Providers,
     live: LiveState,
     cascade: CascadeState,
@@ -124,7 +123,6 @@ impl TranslateSessionManager {
             translate_cfg,
             usage_store,
             history_store,
-            recorded_utterances: HashSet::new(),
             providers,
             live: LiveState::default(),
             cascade: CascadeState::new(),
@@ -210,7 +208,7 @@ impl TranslateSessionManager {
         self.cascade.cancel();
         self.cancel_finishing();
         if self.subtitles.finish_pending() {
-            self.emit_subtitles();
+            self.publish_subtitles();
         }
     }
 
@@ -273,18 +271,12 @@ impl TranslateSessionManager {
         }
     }
 
-    /// Persist any newly finalized subtitle entries once per `utterance_id`.
+    /// Persist any newly finalized subtitle entries once each.
     fn record_finalized_subtitles(&mut self) {
         let Some(store) = self.history_store.as_ref() else {
             return;
         };
-        for entry in self.subtitles.entries() {
-            if !entry.is_final {
-                continue;
-            }
-            if !self.recorded_utterances.insert(entry.utterance_id.clone()) {
-                continue;
-            }
+        self.subtitles.for_each_unrecorded_final(|entry| {
             store.record_translate(
                 &entry.speaker_id,
                 &entry.source_lang,
@@ -292,26 +284,21 @@ impl TranslateSessionManager {
                 &entry.translated_text,
                 entry.single_line_original,
             );
-        }
-        // Bound dedup set memory during very long sessions while keeping active finalized buffer IDs.
-        if self.recorded_utterances.len() > 4096 {
-            let active_ids: HashSet<String> = self
-                .subtitles
-                .entries()
-                .iter()
-                .filter(|e| e.is_final)
-                .map(|e| e.utterance_id.clone())
-                .collect();
-            self.recorded_utterances = active_ids;
-        }
+        });
     }
 
-    fn emit_subtitles(&mut self) {
-        self.record_finalized_subtitles();
+    /// Push the current subtitle snapshot to the HUD without side effects.
+    fn emit_subtitles(&self) {
         let _ = self.ui_tx.send(TranslateUiUpdate::Subtitles {
             generation: self.generation,
             items: self.subtitles.entries().to_vec(),
         });
+    }
+
+    /// Persist any newly finalized subtitles and push the updated snapshot to the HUD.
+    pub(super) fn publish_subtitles(&mut self) {
+        self.record_finalized_subtitles();
+        self.emit_subtitles();
     }
 
     fn handle_command(&mut self, cmd: TranslateCommand) {
@@ -680,7 +667,7 @@ impl TranslateSessionManager {
                     .subtitles
                     .finish_pending_with_prefix(&format!("live_{session_id}_"))
                 {
-                    self.emit_subtitles();
+                    self.publish_subtitles();
                 }
                 if let Event::Error(err) = event {
                     self.finish_failed_cascade_partial(session_id);

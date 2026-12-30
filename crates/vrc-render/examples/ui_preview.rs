@@ -145,7 +145,14 @@ const SCENES: &[SceneSpec] = &[
         group: "settings",
         default_w: 840,
         default_h: 720,
-        description: "控制台 - 历史记录（说话与翻译混排时间线、按日切换与保留策略）",
+        description: "控制台 - 历史记录（微信气泡样式、顶部固定控制栏）",
+    },
+    SceneSpec {
+        name: "settings_history_scrolled",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - 历史记录（向下滚动后顶部控制栏保持固定）",
     },
     SceneSpec {
         name: "settings_usage_dialog",
@@ -924,7 +931,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.ui.set_active_tab(4);
             host.surface.render_if_needed().expect("render settings_about").to_vec()
         }
-        "settings_history" => {
+        "settings_history" | "settings_history_scrolled" => {
             let mut host = build_populated_settings(w, h);
             host.ui.set_active_tab(5);
             host.ui.set_history_enabled(true);
@@ -959,27 +966,43 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                     copy_text: "要不要去刚才说的那个新开的居酒屋世界看看？".into(),
                 },
                 HistoryRow {
+                    time_text: "22:18:20".into(),
+                    is_speak: false,
+                    badge_text: "S4".into(),
+                    badge_color: Color::from_rgb_u8(52, 211, 153),
+                    lang_text: "ZH".into(),
+                    primary_text: "走呀！".into(),
+                    secondary_text: "".into(),
+                    copy_text: "走呀！".into(),
+                },
+                HistoryRow {
                     time_text: "22:18:12".into(),
                     is_speak: false,
                     badge_text: "S2".into(),
                     badge_color: Color::from_rgb_u8(251, 146, 60),
                     lang_text: "EN".into(),
-                    primary_text: "这个模型的光照效果太棒了，我拍张照！".into(),
-                    secondary_text: "The lighting on this avatar looks awesome, let me take a photo!".into(),
-                    copy_text: "这个模型的光照效果太棒了，我拍张照！".into(),
+                    primary_text: "这个模型的光照效果太棒了，我拍张照留念，顺便看看这个世界里还有没有别的好看角落！".into(),
+                    secondary_text: "The lighting on this avatar looks awesome, let me take a photo and see if there are other cool spots in this world!".into(),
+                    copy_text: "这个模型的光照效果太棒了，我拍张照留念，顺便看看这个世界里还有没有别的好看角落！".into(),
                 },
                 HistoryRow {
                     time_text: "22:17:58".into(),
                     is_speak: true,
-                    badge_text: "我 · 仅译文".into(),
+                    badge_text: "我".into(),
                     badge_color: Color::from_rgb_u8(56, 189, 248),
-                    lang_text: "".into(),
+                    lang_text: "仅译文".into(),
                     primary_text: "谢谢，这个衣服是我周末刚改的颜色。".into(),
                     secondary_text: "Thanks! I just recolored the outfit over the weekend.".into(),
                     copy_text: "谢谢，这个衣服是我周末刚改的颜色。".into(),
                 },
             ]));
             host.ui.set_history_rows(rows.into());
+            if name == "settings_history_scrolled" {
+                let _ = host.surface.render_if_needed();
+                // Scroll inside the chat list area (below the pinned header) to verify header stays fixed.
+                host.surface
+                    .inject_pointer_scrolled(w as f32 * 0.6, h as f32 * 0.7, 0.0, -300.0);
+            }
             host.surface
                 .render_if_needed()
                 .expect("render settings_history")

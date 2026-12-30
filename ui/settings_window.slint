@@ -304,6 +304,7 @@ export component SettingsWindow inherits Window {
 
     public function reset-body-scroll() {
         body-flick.content-y = 0px;
+        history-page.reset-scroll();
     }
     callback drag-surface-pressed;
     callback update-badge-clicked;
@@ -465,6 +466,7 @@ export component SettingsWindow inherits Window {
                         root.history-confirm-clear-mode = 0;
                         root.active-tab = 5;
                         body-flick.content-y = 0px;
+                        history-page.reset-scroll();
                         root.history-tab-selected();
                     }
                 }
@@ -627,6 +629,7 @@ export component SettingsWindow inherits Window {
                 clip: true;
 
                 body-flick := Flickable {
+                    visible: root.active-tab != 5;
                     x: 0px;
                     y: 0px;
                     width: parent.width - 16px;
@@ -637,7 +640,6 @@ export component SettingsWindow inherits Window {
                         : root.active-tab == 1 ? audio-page.preferred-height
                         : root.active-tab == 2 ? vr-page.preferred-height
                         : root.active-tab == 3 ? desktop-page.preferred-height
-                        : root.active-tab == 5 ? history-page.preferred-height
                         : about-page.preferred-height;
 
                     models-page := ModelsPage {
@@ -691,20 +693,25 @@ export component SettingsWindow inherits Window {
                         width: body-flick.width;
                         open-external-url(url) => { root.open-external-url(url); }
                     }
-
-                    history-page := HistoryPage {
-                        visible: root.active-tab == 5;
-                        width: body-flick.width;
-                    }
                 }
 
                 body-sb := ScrollbarTrack {
+                    visible: root.active-tab != 5;
                     x: parent.width - 10px;
                     y: 0px;
                     height: parent.height;
                     content-height: body-flick.content-height;
                     view-height: body-flick.height;
                     viewport-y <=> body-flick.content-y;
+                }
+
+                // History tab manages its own inner message-list scroll so top filters/controls stay pinned
+                history-page := HistoryPage {
+                    visible: root.active-tab == 5;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
                 }
             }
 

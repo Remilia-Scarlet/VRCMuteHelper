@@ -1038,9 +1038,9 @@ fn finalized_and_cleared_subtitles_are_recorded_once_in_history() {
 }
 
 #[test]
-fn recorded_utterances_eviction_does_not_skip_pending_subtitles() {
+fn buffer_rollover_keeps_recording_new_finals_without_duplicating_old_ones() {
     let dir = std::env::temp_dir().join(format!(
-        "vrc-translate-hist-evict-{}-{:?}",
+        "vrc-translate-hist-rollover-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -1050,12 +1050,22 @@ fn recorded_utterances_eviction_does_not_skip_pending_subtitles() {
     let mut m = manager(TranslateMode::LiveTranslate);
     m.history_store = Some(store.clone());
 
-    // Pre-populate over the 4096 eviction threshold with historical IDs.
-    for i in 0..4097 {
-        m.recorded_utterances.insert(format!("old_{i}"));
+    // Push more finalized utterances than the 4-item test buffer capacity so earlier entries roll out.
+    for i in 0..6 {
+        m.on_live_update(
+            1,
+            TranslateEvent {
+                utterance_id: format!("u{i}"),
+                speaker_id: "S1".into(),
+                source_lang: "ja".into(),
+                original_text: format!("原文 {i}"),
+                translated_text: format!("译文 {i}"),
+                is_final: true,
+            },
+        );
     }
 
-    // A partial subtitle arrives and triggers eviction during emit_subtitles().
+    // A partial subtitle arrives and then finalizes; it must be recorded once without duplicating u2..u5.
     m.on_live_update(
         1,
         TranslateEvent {
@@ -1067,10 +1077,10 @@ fn recorded_utterances_eviction_does_not_skip_pending_subtitles() {
             is_final: false,
         },
     );
-    assert!(store.list_dates().is_empty());
-    assert!(m.recorded_utterances.is_empty());
+    let dates = store.list_dates();
+    assert_eq!(dates.len(), 1);
+    assert_eq!(store.read_date(&dates[0]).len(), 6);
 
-    // Once finalized, it must still be recorded instead of being skipped.
     m.on_live_update(
         1,
         TranslateEvent {
@@ -1083,11 +1093,9 @@ fn recorded_utterances_eviction_does_not_skip_pending_subtitles() {
         },
     );
 
-    let dates = store.list_dates();
-    assert_eq!(dates.len(), 1);
     let entries = store.read_date(&dates[0]);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].translated_text, "早上好");
+    assert_eq!(entries.len(), 7);
+    assert_eq!(entries.last().unwrap().translated_text, "早上好");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

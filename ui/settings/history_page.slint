@@ -1,6 +1,9 @@
 import { Theme } from "../theme.slint";
-import { ActionButton } from "../components/settings_controls.slint";
+import { ActionButton, ScrollbarTrack } from "../components/settings_controls.slint";
 
+/// Single chat history row rendered as a WeChat-style speech bubble.
+/// - `badge-text`: short circular avatar label (`"我"` for Speak, `"S1"`/`"S2"`/... for Translate).
+/// - `lang-text`: optional compact pill tag shown below the bubble (`"JA"`/`"EN"`/... or `"仅译文"`).
 export struct HistoryRow {
     time-text: string,
     is-speak: bool,
@@ -77,6 +80,281 @@ component RetentionChip inherits Rectangle {
     }
 }
 
+/// Circular speaker avatar ("我" on the right, "S1"/"S2"/... on the left).
+component ChatAvatar inherits Rectangle {
+    in property <string> label;
+    in property <color> accent-color;
+    in property <bool> is-self: false;
+
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    background: root.is-self ? #1a476b : #162135;
+    border-width: 1.5px;
+    border-color: root.accent-color;
+
+    Text {
+        text: root.label;
+        color: root.is-self ? #e0f2fe : root.accent-color;
+        font-size: 13px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+/// Compact copy pill displayed inside the subtle metadata row below each bubble.
+component BubbleCopyPill inherits Rectangle {
+    callback clicked;
+
+    height: 20px;
+    border-radius: 10px;
+    background: touch.has-hover ? #283854 : #182336;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.border-active : #2a3b57;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+
+        Text {
+            text: "复制";
+            color: touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+            font-size: 10px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// Single WeChat-style message row: others on the left with colored avatar, self ("我") on the right.
+component ChatBubbleRow inherits Rectangle {
+    in property <HistoryRow> entry;
+    callback copy-clicked(string);
+
+    property <length> avatar-size: 36px;
+    property <length> avatar-gap: 10px;
+    // Leave clear whitespace on the opposite side so left/right ownership is unmistakable even for long messages.
+    property <length> max-bubble-width: Math.max(180px, root.width - 116px);
+
+    property <color> bubble-bg: entry.is-speak ? #163754 : #151f30;
+    property <color> bubble-border: entry.is-speak ? #2c628f : #273752;
+    property <color> divider-color: entry.is-speak ? #38bdf82c : #6b84b029;
+    property <color> secondary-color: entry.is-speak ? #b8d8f0 : Theme.text-secondary;
+
+    height: row-layout.preferred-height;
+    background: transparent;
+
+    row-layout := HorizontalLayout {
+        width: parent.width;
+        padding-left: 2px;
+        padding-right: 2px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        spacing: root.avatar-gap;
+        alignment: entry.is-speak ? end : start;
+
+        // Left avatar for other speakers (S1, S2, ...)
+        if !entry.is-speak : VerticalLayout {
+            alignment: start;
+
+            ChatAvatar {
+                label: entry.badge-text;
+                accent-color: entry.badge-color;
+                is-self: false;
+            }
+        }
+
+        // Message column: speech bubble + compact metadata strip below
+        VerticalLayout {
+            max-width: root.max-bubble-width;
+            spacing: 5px;
+            alignment: start;
+
+            // Speech bubble with directional pointer tail toward the avatar
+            HorizontalLayout {
+                alignment: entry.is-speak ? end : start;
+
+                bubble-shell := Rectangle {
+                    background: transparent;
+                    width: bubble-body.width;
+                    height: bubble-body.preferred-height;
+
+                    // Main rounded bubble body
+                    bubble-body := Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: Math.min(self.preferred-width, root.max-bubble-width);
+                        border-radius: 12px;
+                        background: root.bubble-bg;
+                        border-width: 1px;
+                        border-color: root.bubble-border;
+
+                        VerticalLayout {
+                            padding-left: 13px;
+                            padding-right: 13px;
+                            padding-top: 9px;
+                            padding-bottom: 9px;
+                            spacing: 6px;
+
+                            Text {
+                                text: entry.primary-text;
+                                color: Theme.text-primary;
+                                font-size: 14px;
+                                font-weight: 500;
+                                wrap: word-wrap;
+                            }
+
+                            if entry.secondary-text != "" : Rectangle {
+                                height: 1px;
+                                background: root.divider-color;
+                            }
+
+                            if entry.secondary-text != "" : Text {
+                                text: entry.secondary-text;
+                                color: root.secondary-color;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Left-pointing tail connecting other-speaker bubble to left avatar (center aligned to y=18px)
+                    if !entry.is-speak : Path {
+                        x: -5px;
+                        y: 13px;
+                        width: 6px;
+                        height: 10px;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 6;
+                        viewbox-height: 10;
+                        fill: root.bubble-bg;
+                        stroke: root.bubble-border;
+                        stroke-width: 1px;
+                        commands: "M 6 0 L 0 5 L 6 10";
+                    }
+
+                    // Seam cover on left border where tail joins bubble
+                    if !entry.is-speak : Rectangle {
+                        x: 0px;
+                        y: 14px;
+                        width: 2px;
+                        height: 8px;
+                        background: root.bubble-bg;
+                    }
+
+                    // Right-pointing tail connecting self bubble to right avatar (center aligned to y=18px)
+                    if entry.is-speak : Path {
+                        x: bubble-body.width - 1px;
+                        y: 13px;
+                        width: 6px;
+                        height: 10px;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 6;
+                        viewbox-height: 10;
+                        fill: root.bubble-bg;
+                        stroke: root.bubble-border;
+                        stroke-width: 1px;
+                        commands: "M 0 0 L 6 5 L 0 10";
+                    }
+
+                    // Seam cover on right border where tail joins bubble
+                    if entry.is-speak : Rectangle {
+                        x: bubble-body.width - 2px;
+                        y: 14px;
+                        width: 2px;
+                        height: 8px;
+                        background: root.bubble-bg;
+                    }
+                }
+            }
+
+            // Subtle metadata strip below the bubble (tag, timestamp, copy)
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: entry.is-speak ? end : start;
+                padding-left: 2px;
+                padding-right: 2px;
+
+                if entry.is-speak : BubbleCopyPill {
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.copy-clicked(entry.copy-text); }
+                }
+
+                if entry.lang-text != "" && !entry.is-speak : Rectangle {
+                    height: 18px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: #1b2538;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        Text {
+                            text: entry.lang-text;
+                            color: Theme.text-muted;
+                            font-size: 10px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Text {
+                    text: entry.time-text;
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+
+                if entry.lang-text != "" && entry.is-speak : Rectangle {
+                    height: 18px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: #16334a;
+                    border-width: 1px;
+                    border-color: #2c628f;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        Text {
+                            text: entry.lang-text;
+                            color: #7dd3fc;
+                            font-size: 10px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if !entry.is-speak : BubbleCopyPill {
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.copy-clicked(entry.copy-text); }
+                }
+            }
+        }
+
+        // Right avatar for self ("我")
+        if entry.is-speak : VerticalLayout {
+            alignment: start;
+
+            ChatAvatar {
+                label: entry.badge-text;
+                accent-color: entry.badge-color;
+                is-self: true;
+            }
+        }
+    }
+}
+
 export component HistoryPage inherits VerticalLayout {
     in property <bool> history-enabled: true;
     in property <int> retention-days: 30; // 7, 30, 90, 0(forever)
@@ -101,7 +379,12 @@ export component HistoryPage inherits VerticalLayout {
     callback clear-date-clicked;
     callback clear-all-clicked;
 
-    spacing: 12px;
+    /// Resets the chat message list scroll position back to the newest (top) entry.
+    public function reset-scroll() {
+        list-flick.content-y = 0px;
+    }
+
+    spacing: 10px;
 
     // Top control card: filter + date switcher + privacy/storage controls
     Rectangle {
@@ -337,25 +620,37 @@ export component HistoryPage inherits VerticalLayout {
                         RetentionChip {
                             label: "7天";
                             active: root.retention-days == 7;
-                            clicked => { root.retention-days-changed(7); }
+                            clicked => {
+                                root.confirm-clear-mode = 0;
+                                root.retention-days-changed(7);
+                            }
                         }
 
                         RetentionChip {
                             label: "30天";
                             active: root.retention-days == 30;
-                            clicked => { root.retention-days-changed(30); }
+                            clicked => {
+                                root.confirm-clear-mode = 0;
+                                root.retention-days-changed(30);
+                            }
                         }
 
                         RetentionChip {
                             label: "90天";
                             active: root.retention-days == 90;
-                            clicked => { root.retention-days-changed(90); }
+                            clicked => {
+                                root.confirm-clear-mode = 0;
+                                root.retention-days-changed(90);
+                            }
                         }
 
                         RetentionChip {
                             label: "永久";
                             active: root.retention-days == 0;
-                            clicked => { root.retention-days-changed(0); }
+                            clicked => {
+                                root.confirm-clear-mode = 0;
+                                root.retention-days-changed(0);
+                            }
                         }
                     }
                 }
@@ -432,175 +727,101 @@ export component HistoryPage inherits VerticalLayout {
         }
     }
 
-    // Empty state
-    if root.rows.length == 0 : Rectangle {
-        min-height: 180px;
-        border-radius: 8px;
-        background: #0d1320;
-        border-width: 1px;
-        border-color: Theme.border-color;
-
-        VerticalLayout {
-            padding: 24px;
-            spacing: 6px;
-            alignment: center;
-
-            Text {
-                text: !root.history-enabled
-                    ? "历史记录已暂停"
-                    : (root.selected-date == "" ? "暂无历史记录" : "当前筛选条件下暂无记录");
-                color: Theme.text-secondary;
-                font-size: 15px;
-                font-weight: 600;
-                horizontal-alignment: center;
-            }
-
-            Text {
-                text: !root.history-enabled
-                    ? "勾选上方「记录历史」后，将自动保存发往 Chatbox 的发言与定稿字幕"
-                    : "在 Speak 窗口发送内容或使用 Translate 窗口翻译后，记录会自动出现在这里";
-                color: Theme.text-muted;
-                font-size: 12px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-        }
+    // Subtle divider between the pinned control/summary header and the scrollable message list
+    Rectangle {
+        height: 1px;
+        background: #1d293e;
     }
 
-    // Timeline cards
-    for row in root.rows : Rectangle {
-        border-radius: 8px;
-        background: row.is-speak ? #10192b : #0d1320;
-        border-width: 1px;
-        border-color: row.is-speak ? #244061 : Theme.border-color;
+    // Independently scrollable message list so the top controls stay pinned in place
+    list-box := Rectangle {
+        vertical-stretch: 1;
         clip: true;
 
-        // Left accent stripe
-        Rectangle {
+        list-flick := Flickable {
             x: 0px;
             y: 0px;
-            width: 3px;
+            width: parent.width - 16px;
             height: parent.height;
-            background: row.badge-color;
-        }
+            interactive: false;
+            content-width: self.width;
+            content-height: list-content.preferred-height;
 
-        VerticalLayout {
-            padding-left: 14px;
-            padding-right: 12px;
-            padding-top: 10px;
-            padding-bottom: 10px;
-            spacing: 6px;
+            list-content := VerticalLayout {
+                width: list-flick.width;
+                padding-top: 4px;
+                padding-bottom: 10px;
+                spacing: 14px;
 
-            // Header row: badge + optional lang + time (left) | copy button (right)
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: space-between;
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-
-                    Rectangle {
-                        height: 20px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 10px;
-                        background: row.is-speak ? #16334a : #172338;
-                        border-width: 1px;
-                        border-color: row.badge-color;
-
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            Text {
-                                text: row.badge-text;
-                                color: row.badge-color;
-                                font-size: 11px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    if row.lang-text != "" : Rectangle {
-                        height: 18px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 4px;
-                        background: #1b2538;
-
-                        HorizontalLayout {
-                            padding-left: 6px;
-                            padding-right: 6px;
-                            Text {
-                                text: row.lang-text;
-                                color: Theme.text-muted;
-                                font-size: 10px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    Text {
-                        text: row.time-text;
-                        color: Theme.text-muted;
-                        font-size: 11px;
-                        vertical-alignment: center;
-                    }
-                }
-
-                Rectangle {
-                    width: 54px;
-                    height: 24px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 12px;
-                    background: copy-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                // Empty state
+                if root.rows.length == 0 : Rectangle {
+                    min-height: 180px;
+                    border-radius: 8px;
+                    background: #0d1320;
                     border-width: 1px;
-                    border-color: copy-touch.has-hover ? Theme.border-active : #6b84b033;
+                    border-color: Theme.border-color;
 
-                    copy-touch := TouchArea {
-                        clicked => { root.copy-entry-clicked(row.copy-text); }
+                    VerticalLayout {
+                        padding: 24px;
+                        spacing: 6px;
+                        alignment: center;
+
+                        Text {
+                            text: !root.history-enabled
+                                ? "历史记录已暂停"
+                                : (root.selected-date == "" ? "暂无历史记录" : "当前筛选条件下暂无记录");
+                            color: Theme.text-secondary;
+                            font-size: 15px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: !root.history-enabled
+                                ? "勾选上方「记录历史」后，将自动保存发往 Chatbox 的发言与定稿字幕"
+                                : "在 Speak 窗口发送内容或使用 Translate 窗口翻译后，记录会自动出现在这里";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
                     }
+                }
 
-                    Text {
-                        text: "复制";
-                        color: Theme.text-primary;
-                        font-size: 11px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                // WeChat-style chat bubbles: others on the left, self ("我") on the right
+                for row in root.rows : ChatBubbleRow {
+                    entry: row;
+                    copy-clicked(text) => {
+                        root.confirm-clear-mode = 0;
+                        root.copy-entry-clicked(text);
+                    }
+                }
+
+                // Pagination button for long daily logs
+                if root.has-more : HorizontalLayout {
+                    alignment: center;
+                    padding-top: 2px;
+
+                    ActionButton {
+                        width: 210px;
+                        height: 32px;
+                        label: "加载更多（剩余 " + root.remaining-count + " 条）";
+                        clicked => {
+                            root.confirm-clear-mode = 0;
+                            root.load-more-clicked();
+                        }
                     }
                 }
             }
-
-            // Primary content
-            Text {
-                text: row.primary-text;
-                color: Theme.text-primary;
-                font-size: 14px;
-                font-weight: 500;
-                wrap: word-wrap;
-            }
-
-            // Secondary content (Speak translations or Translate original text)
-            if row.secondary-text != "" : Text {
-                text: row.secondary-text;
-                color: Theme.text-secondary;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
         }
-    }
 
-    // Pagination button for long daily logs
-    if root.has-more : HorizontalLayout {
-        alignment: center;
-        padding-top: 4px;
-
-        ActionButton {
-            width: 210px;
-            height: 32px;
-            label: "加载更多（剩余 " + root.remaining-count + " 条）";
-            clicked => { root.load-more-clicked(); }
+        list-sb := ScrollbarTrack {
+            x: parent.width - 10px;
+            y: 0px;
+            height: parent.height;
+            content-height: list-flick.content-height;
+            view-height: list-flick.height;
+            viewport-y <=> list-flick.content-y;
         }
     }
 }

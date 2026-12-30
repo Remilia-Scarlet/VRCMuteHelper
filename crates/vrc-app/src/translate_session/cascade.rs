@@ -176,7 +176,7 @@ impl TranslateSessionManager {
             self.translate_cfg.skip_chinese_translation,
             &self.translate_cfg.target_language,
         );
-        self.emit_subtitles();
+        self.publish_subtitles();
         if stt.is_final {
             self.cascade.remove_partial(session_id, &stt.sentence_id);
             self.finalize_source(utterance_id, text, skip);
@@ -202,7 +202,7 @@ impl TranslateSessionManager {
             }
         }
         if changed {
-            self.emit_subtitles();
+            self.publish_subtitles();
         }
     }
 
@@ -242,7 +242,7 @@ impl TranslateSessionManager {
             } else {
                 self.subtitles
                     .apply_translation_fill(&utterance_id, String::new(), true);
-                self.emit_subtitles();
+                self.publish_subtitles();
             }
         }
         self.cascade.remember(text);
@@ -346,7 +346,7 @@ impl TranslateSessionManager {
                     .subtitles
                     .apply_translation_fill(&utterance_id, translated_text, true)
                 {
-                    self.emit_subtitles();
+                    self.publish_subtitles();
                 }
                 self.cascade.cancels.retain(|tx| !tx.is_closed());
             }
@@ -365,7 +365,7 @@ impl TranslateSessionManager {
                     .subtitles
                     .apply_translation_fill(&utterance_id, String::new(), true)
                 {
-                    self.emit_subtitles();
+                    self.publish_subtitles();
                 }
                 if err.is_fatal() {
                     // Immediately abort running ASR and any remaining in-flight MT tasks so a
@@ -377,7 +377,7 @@ impl TranslateSessionManager {
                     self.cascade.cancel();
                     self.cancel_finishing();
                     if self.subtitles.finish_pending() {
-                        self.emit_subtitles();
+                        self.publish_subtitles();
                     }
                     self.emit_status_with_detail(
                         err.hud_status_text(),
