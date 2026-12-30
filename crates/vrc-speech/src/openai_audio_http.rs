@@ -1,8 +1,10 @@
 //! OpenAI-compatible HTTP `/audio/transcriptions` speech-to-text provider.
 //!
 //! Works with OpenAI, Groq, OneAPI/NewAPI third-party relays, and local OpenAI-compatible
-//! Whisper servers (`faster-whisper-server`, `whisper.cpp --server`). Relies on local VAD
-//! utterance segmentation (`PcmBytes` -> `Finish`) to upload one WAV utterance per turn.
+//! Whisper / `sherpa-onnx` servers. Combines external VAD turn boundaries (`PcmBytes` -> `Finish`)
+//! with [`UtteranceSegmenter`] energy-aware soft/hard segmentation so continuous noisy speech is
+//! split and transcribed incrementally in chronological order without waiting indefinitely for
+//! `Finish`.
 //! A failed response body read is a connection error for 2xx responses. For other responses,
 //! the HTTP status still determines the error category even if the error body is incomplete.
 
@@ -15,18 +17,18 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::transport::wait_cancelled;
+use crate::utterance_segmenter::{UtteranceSegmenter, UtteranceSegmenterConfig};
 use crate::{
     SpeechError, SpeechToTextProvider, SttAudioInput, SttEvent, SttProviderEvent, SttTokenUsage,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// 16 kHz / 16-bit / Mono PCM = 32,000 bytes/sec. Cap at 60 seconds per utterance (~1.92 MB).
-const MAX_UTTERANCE_PCM_BYTES: usize = 32_000 * 60;
-/// Ignore ultra-short clicks/pops under 80ms (2,560 bytes @ 16 kHz PCM16).
-const MIN_UTTERANCE_PCM_BYTES: usize = 2_560;
+/// Bounded FIFO queue between PCM ingestion and sequential HTTP uploads so audio capture never
+/// stalls during local ASR inference while preserving strict sentence ordering.
+const SEGMENT_QUEUE_CAPACITY: usize = 4;
 
 /// Configuration for [`OpenAiAudioHttpProvider`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpenAiAudioHttpConfig {
     /// Concrete `/audio/transcriptions` endpoint URL.
     pub endpoint_url: String,
@@ -38,6 +40,8 @@ pub struct OpenAiAudioHttpConfig {
     pub model_name: String,
     /// Optional ISO-639-1 language hint (only sent when a single hint is configured).
     pub language_hint: Option<String>,
+    /// Energy-aware soft/hard utterance segmentation policy for continuous PCM streams.
+    pub segmenter: UtteranceSegmenterConfig,
 }
 
 /// Utterance-based HTTP ASR adapter implementing [`SpeechToTextProvider`].
@@ -181,6 +185,144 @@ pub fn parse_transcription_response(body: &str) -> Result<(String, Option<SttTok
     Ok((trimmed.to_string(), None))
 }
 
+/// Upload a single 16 kHz mono PCM16 utterance to `/audio/transcriptions` and emit its usage and
+/// final transcript events.
+async fn transcribe_segment(
+    client: &reqwest::Client,
+    cfg: &OpenAiAudioHttpConfig,
+    pcm: &[u8],
+    event_tx: &mpsc::Sender<SttProviderEvent>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), SpeechError> {
+    if *cancel.borrow() {
+        return Err(SpeechError::Cancelled);
+    }
+
+    let wav = pcm16_to_wav(pcm, cfg.segmenter.sample_rate_hz.clamp(8_000, 192_000), 1);
+    let boundary = format!("----VrcMuteHelper{}", Uuid::new_v4().simple());
+    let body = build_multipart_transcription_body(
+        &boundary,
+        &wav,
+        cfg.model_name.trim(),
+        cfg.language_hint.as_deref(),
+    );
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+
+    debug!(
+        endpoint = %cfg.endpoint_url,
+        model = %cfg.model_name,
+        pcm_bytes = pcm.len(),
+        "Uploading utterance WAV to OpenAI-compatible Audio HTTP endpoint"
+    );
+
+    let mut req = client
+        .post(cfg.endpoint_url.trim())
+        .header(reqwest::header::CONTENT_TYPE, content_type);
+    if !cfg.api_key.trim().is_empty() {
+        req = req.bearer_auth(cfg.api_key.trim());
+    }
+    let send_fut = req.body(body).send();
+
+    let resp = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => {
+            return Err(SpeechError::Cancelled);
+        }
+        res = send_fut => {
+            match res {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = SpeechError::Connection(format!("ASR HTTP request failed: {e}"));
+                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    let status = resp.status();
+    let body_result = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => {
+            return Err(SpeechError::Cancelled);
+        }
+        res = resp.text() => res,
+    };
+    let text_body = match body_result {
+        Ok(text) => text,
+        Err(e) => {
+            let detail = format!("ASR HTTP response body read failed: {e}");
+            if status.is_success() {
+                let err = SpeechError::Connection(detail);
+                warn!(%status, %err, "OpenAI Audio HTTP transcription failed");
+                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+                return Err(err);
+            }
+            // Preserve the status-based classification below, using the read error as detail.
+            detail
+        }
+    };
+
+    if !status.is_success() {
+        let err = if status.as_u16() == 401 || status.as_u16() == 403 {
+            SpeechError::AuthFailed {
+                code: status.as_u16().to_string(),
+                message: text_body,
+            }
+        } else if status.as_u16() == 400 || status.as_u16() == 404 || status.as_u16() == 422 {
+            SpeechError::TaskFailed {
+                code: format!("InvalidParameter_{}", status.as_u16()),
+                message: text_body,
+            }
+        } else {
+            SpeechError::Connection(format!("HTTP {}: {}", status.as_u16(), text_body))
+        };
+        warn!(%err, "OpenAI Audio HTTP transcription failed");
+        let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+        return Err(err);
+    }
+
+    let (transcript, usage) = match parse_transcription_response(&text_body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            warn!(%err, "OpenAI Audio HTTP returned error payload");
+            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+            return Err(err);
+        }
+    };
+    if let Some(u) = usage {
+        if !u.is_empty() {
+            let _ = event_tx.send(SttProviderEvent::TokenUsageDelta(u)).await;
+        }
+    }
+    if !transcript.is_empty() {
+        let _ = event_tx
+            .send(SttProviderEvent::Transcript(SttEvent {
+                sentence_id: Uuid::new_v4().simple().to_string(),
+                text: transcript,
+                is_final: true,
+            }))
+            .await;
+    }
+    Ok(())
+}
+
+/// Convert a background upload worker `JoinHandle` result into a `SpeechError`, emitting
+/// `SttProviderEvent::Error` on unexpected task panics so all callers observe a terminal event.
+async fn resolve_worker_join(
+    res: Result<Result<(), SpeechError>, tokio::task::JoinError>,
+    event_tx: &mpsc::Sender<SttProviderEvent>,
+) -> Result<(), SpeechError> {
+    match res {
+        Ok(r) => r,
+        Err(e) => {
+            let err = SpeechError::Connection(format!("ASR upload worker panicked: {e}"));
+            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
+            Err(err)
+        }
+    }
+}
+
 #[async_trait]
 impl SpeechToTextProvider for OpenAiAudioHttpProvider {
     async fn run_session(
@@ -202,7 +344,7 @@ impl SpeechToTextProvider for OpenAiAudioHttpProvider {
             return Err(err);
         }
         let client = match &self.client {
-            Ok(c) => c,
+            Ok(c) => c.clone(),
             Err(msg) => {
                 let err = SpeechError::InvalidConfig(msg.clone());
                 let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
@@ -212,142 +354,95 @@ impl SpeechToTextProvider for OpenAiAudioHttpProvider {
 
         let _ = event_tx.send(SttProviderEvent::Connected).await;
 
-        let mut pcm = Vec::<u8>::with_capacity(64_000);
-        loop {
+        let (seg_tx, mut seg_rx) = mpsc::channel::<Vec<u8>>(SEGMENT_QUEUE_CAPACITY);
+        let worker_cfg = self.cfg.clone();
+        let worker_event_tx = event_tx.clone();
+        let mut worker_cancel = cancel.clone();
+        let mut worker = tokio::spawn(async move {
+            while let Some(pcm) = seg_rx.recv().await {
+                transcribe_segment(&client, &worker_cfg, &pcm, &worker_event_tx, &mut worker_cancel)
+                    .await?;
+            }
+            Ok::<(), SpeechError>(())
+        });
+
+        let mut segmenter = UtteranceSegmenter::new(self.cfg.segmenter);
+        let mut worker_done: Option<Result<(), SpeechError>> = None;
+
+        'ingest: loop {
             tokio::select! {
                 biased;
                 _ = wait_cancelled(&mut cancel) => {
+                    worker.abort();
                     return Err(SpeechError::Cancelled);
+                }
+                res = &mut worker => {
+                    worker_done = Some(resolve_worker_join(res, &event_tx).await);
+                    break 'ingest;
                 }
                 maybe_input = audio_rx.recv() => {
                     match maybe_input {
                         Some(SttAudioInput::PcmBytes(chunk)) => {
-                            let remaining = MAX_UTTERANCE_PCM_BYTES.saturating_sub(pcm.len());
-                            if remaining > 0 {
-                                let take = chunk.len().min(remaining);
-                                pcm.extend_from_slice(&chunk[..take]);
+                            for seg in segmenter.push_pcm(&chunk) {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_cancelled(&mut cancel) => {
+                                        worker.abort();
+                                        return Err(SpeechError::Cancelled);
+                                    }
+                                    res = &mut worker => {
+                                        worker_done = Some(resolve_worker_join(res, &event_tx).await);
+                                        break 'ingest;
+                                    }
+                                    send_res = seg_tx.send(seg) => {
+                                        if send_res.is_err() {
+                                            break 'ingest;
+                                        }
+                                    }
+                                }
                             }
                         }
-                        Some(SttAudioInput::Finish) | None => break,
+                        Some(SttAudioInput::Finish) | None => break 'ingest,
                     }
                 }
             }
         }
 
-        if *cancel.borrow() {
-            return Err(SpeechError::Cancelled);
-        }
-        if pcm.len() < MIN_UTTERANCE_PCM_BYTES {
-            let _ = event_tx.send(SttProviderEvent::Finished).await;
-            return Ok(());
-        }
-
-        let wav = pcm16_to_wav(&pcm, 16_000, 1);
-        let boundary = format!("----VrcMuteHelper{}", Uuid::new_v4().simple());
-        let body = build_multipart_transcription_body(
-            &boundary,
-            &wav,
-            self.cfg.model_name.trim(),
-            self.cfg.language_hint.as_deref(),
-        );
-        let content_type = format!("multipart/form-data; boundary={boundary}");
-
-        debug!(
-            endpoint = %self.cfg.endpoint_url,
-            model = %self.cfg.model_name,
-            pcm_bytes = pcm.len(),
-            "Uploading utterance WAV to OpenAI-compatible Audio HTTP endpoint"
-        );
-
-        let mut req = client
-            .post(self.cfg.endpoint_url.trim())
-            .header(reqwest::header::CONTENT_TYPE, content_type);
-        if !self.cfg.api_key.trim().is_empty() {
-            req = req.bearer_auth(self.cfg.api_key.trim());
-        }
-        let send_fut = req.body(body).send();
-
-        let resp = tokio::select! {
-            biased;
-            _ = wait_cancelled(&mut cancel) => {
+        if worker_done.is_none() {
+            if *cancel.borrow() {
+                worker.abort();
                 return Err(SpeechError::Cancelled);
             }
-            res = send_fut => {
-                match res {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let err = SpeechError::Connection(format!("ASR HTTP request failed: {e}"));
-                        let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                        return Err(err);
+            if let Some(tail) = segmenter.finish() {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => {
+                        worker.abort();
+                        return Err(SpeechError::Cancelled);
                     }
+                    res = &mut worker => {
+                        worker_done = Some(resolve_worker_join(res, &event_tx).await);
+                    }
+                    _ = seg_tx.send(tail) => {}
                 }
             }
-        };
-
-        let status = resp.status();
-        let body_result = tokio::select! {
-            biased;
-            _ = wait_cancelled(&mut cancel) => {
-                return Err(SpeechError::Cancelled);
-            }
-            res = resp.text() => res,
-        };
-        let text_body = match body_result {
-            Ok(text) => text,
-            Err(e) => {
-                let detail = format!("ASR HTTP response body read failed: {e}");
-                if status.is_success() {
-                    let err = SpeechError::Connection(detail);
-                    warn!(%status, %err, "OpenAI Audio HTTP transcription failed");
-                    let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                    return Err(err);
-                }
-                // Preserve the status-based classification below, using the read error as detail.
-                detail
-            }
-        };
-
-        if !status.is_success() {
-            let err = if status.as_u16() == 401 || status.as_u16() == 403 {
-                SpeechError::AuthFailed {
-                    code: status.as_u16().to_string(),
-                    message: text_body,
-                }
-            } else if status.as_u16() == 400 || status.as_u16() == 404 || status.as_u16() == 422 {
-                SpeechError::TaskFailed {
-                    code: format!("InvalidParameter_{}", status.as_u16()),
-                    message: text_body,
-                }
-            } else {
-                SpeechError::Connection(format!("HTTP {}: {}", status.as_u16(), text_body))
-            };
-            warn!(%err, "OpenAI Audio HTTP transcription failed");
-            let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-            return Err(err);
         }
 
-        let (transcript, usage) = match parse_transcription_response(&text_body) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                warn!(%err, "OpenAI Audio HTTP returned error payload");
-                let _ = event_tx.send(SttProviderEvent::Error(err.clone())).await;
-                return Err(err);
-            }
+        drop(seg_tx);
+
+        let result = match worker_done {
+            Some(res) => res,
+            None => tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel) => {
+                    worker.abort();
+                    return Err(SpeechError::Cancelled);
+                }
+                res = &mut worker => resolve_worker_join(res, &event_tx).await,
+            },
         };
-        if let Some(u) = usage {
-            if !u.is_empty() {
-                let _ = event_tx.send(SttProviderEvent::TokenUsageDelta(u)).await;
-            }
-        }
-        if !transcript.is_empty() {
-            let _ = event_tx
-                .send(SttProviderEvent::Transcript(SttEvent {
-                    sentence_id: Uuid::new_v4().simple().to_string(),
-                    text: transcript,
-                    is_final: true,
-                }))
-                .await;
-        }
+
+        result?;
         let _ = event_tx.send(SttProviderEvent::Finished).await;
         Ok(())
     }
@@ -424,6 +519,7 @@ mod tests {
             allow_empty_api_key: false,
             model_name: "whisper-1".into(),
             language_hint: None,
+            segmenter: UtteranceSegmenterConfig::default(),
         });
         let (_audio_tx, audio_rx) = mpsc::channel(4);
         let (event_tx, mut event_rx) = mpsc::channel(4);
@@ -477,6 +573,7 @@ mod tests {
                 allow_empty_api_key: false,
                 model_name: "whisper-1".into(),
                 language_hint: None,
+                segmenter: UtteranceSegmenterConfig::default(),
             });
             let (audio_tx, audio_rx) = mpsc::channel(1);
             let (event_tx, mut events) = mpsc::channel(4);
@@ -520,6 +617,7 @@ mod tests {
             allow_empty_api_key: false,
             model_name: "whisper-1".into(),
             language_hint: None,
+            segmenter: UtteranceSegmenterConfig::default(),
         });
         let (audio_tx, audio_rx) = mpsc::channel(4);
         let (event_tx, mut event_rx) = mpsc::channel(4);
@@ -533,5 +631,98 @@ mod tests {
         assert!(res.is_ok());
         assert!(matches!(event_rx.recv().await, Some(SttProviderEvent::Connected)));
         assert!(matches!(event_rx.recv().await, Some(SttProviderEvent::Finished)));
+    }
+
+    #[tokio::test]
+    async fn continuous_stream_emits_multiple_ordered_transcripts_via_soft_cut() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 1..=2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                }
+                let mut upload = vec![0u8; length.unwrap()];
+                stream.read_exact(&mut upload).await.unwrap();
+                let body = format!(r#"{{"text":"segment {idx}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let seg_cfg = UtteranceSegmenterConfig {
+            soft_cut_ms: 200,
+            hard_cut_ms: 600,
+            dip_hold_ms: 60,
+            ..UtteranceSegmenterConfig::translate_preset()
+        };
+        let provider = OpenAiAudioHttpProvider::new(OpenAiAudioHttpConfig {
+            endpoint_url: format!("http://{addr}/audio/transcriptions"),
+            api_key: String::new(),
+            allow_empty_api_key: true,
+            model_name: "local-test".into(),
+            language_hint: None,
+            segmenter: seg_cfg,
+        });
+
+        let (audio_tx, audio_rx) = mpsc::channel(8);
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let loud_200ms: Vec<u8> = std::iter::repeat_n(10_000i16.to_le_bytes(), 3_200)
+            .flatten()
+            .collect();
+        let dip_80ms: Vec<u8> = std::iter::repeat_n(1_000i16.to_le_bytes(), 1_280)
+            .flatten()
+            .collect();
+
+        let session = tokio::spawn(async move {
+            provider.run_session(audio_rx, event_tx, cancel_rx).await
+        });
+
+        // First segment triggers soft cut without Finish.
+        audio_tx.send(SttAudioInput::PcmBytes(loud_200ms.clone())).await.unwrap();
+        audio_tx.send(SttAudioInput::PcmBytes(dip_80ms)).await.unwrap();
+        // Second segment flushes on Finish.
+        audio_tx.send(SttAudioInput::PcmBytes(loud_200ms)).await.unwrap();
+        audio_tx.send(SttAudioInput::Finish).await.unwrap();
+        drop(audio_tx);
+
+        assert!(matches!(event_rx.recv().await, Some(SttProviderEvent::Connected)));
+        let t1 = match event_rx.recv().await {
+            Some(SttProviderEvent::Transcript(e)) => e,
+            other => panic!("expected first transcript, got {other:?}"),
+        };
+        let t2 = match event_rx.recv().await {
+            Some(SttProviderEvent::Transcript(e)) => e,
+            other => panic!("expected second transcript, got {other:?}"),
+        };
+        assert_eq!(t1.text, "segment 1");
+        assert_eq!(t2.text, "segment 2");
+        assert!(t1.is_final && t2.is_final);
+        assert_ne!(t1.sentence_id, t2.sentence_id);
+        assert!(matches!(event_rx.recv().await, Some(SttProviderEvent::Finished)));
+
+        session.await.unwrap().unwrap();
+        server.await.unwrap();
     }
 }

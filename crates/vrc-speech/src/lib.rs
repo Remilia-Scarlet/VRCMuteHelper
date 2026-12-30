@@ -8,6 +8,7 @@
 //! - [`dashscope_text_translate`]: OpenAI-compatible SSE & Bailian `qwen-mt-*` text translator.
 //! - [`deepgram_asr`]: Deepgram native streaming ASR WebSocket adapter.
 //! - [`openai_audio_http`]: Utterance-segmented HTTP multipart `/audio/transcriptions` adapter.
+//! - [`utterance_segmenter`]: Energy-aware soft/hard PCM16 utterance segmenter for offline ASR.
 //! - [`probe`]: Provider connectivity testing and remote `/models` discovery.
 //! - [`proxy`]: Per-endpoint system proxy routing (direct for domestic official APIs).
 //! - [`local_gateway`]: Loopback OpenAI-compatible HTTP gateway backed by local runtimes.
@@ -31,6 +32,7 @@ pub mod openai_audio_http;
 pub mod probe;
 pub mod proxy;
 mod transport;
+pub mod utterance_segmenter;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,7 +52,10 @@ pub use deepgram_asr::{
     build_deepgram_ws_url, parse_deepgram_event, DeepgramAsrConfig, DeepgramAsrProvider,
     DeepgramServerEvent,
 };
-pub use factory::{build_live_translate_provider, build_stt_provider, build_text_translator};
+pub use factory::{
+    build_live_translate_provider, build_stt_provider, build_text_translator,
+    build_translate_stt_provider,
+};
 pub use local_asr_runtime::LocalSherpaManager;
 pub use local_download::{
     delete_local_model, download_local_model, ensure_llama_runtime, ensure_sherpa_runtime,
@@ -64,6 +69,7 @@ pub use openai_audio_http::{
     OpenAiAudioHttpConfig, OpenAiAudioHttpProvider,
 };
 pub use probe::{parse_models_list_json, probe_provider, ProviderProbeResult};
+pub use utterance_segmenter::{UtteranceSegmenter, UtteranceSegmenterConfig};
 
 /// Streaming STT event emitted for the Speak HUD.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

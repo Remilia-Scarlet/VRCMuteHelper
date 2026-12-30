@@ -63,6 +63,7 @@ enum GateState {
     Speech,
     Hangover {
         silence_frames: usize,
+        reopen_streak: usize,
     },
 }
 
@@ -176,15 +177,27 @@ impl<E: VadEngine> VadGate<E> {
                         };
                         out.push(AudioEvent::SpeechEnd);
                     } else {
-                        self.state = GateState::Hangover { silence_frames: 1 };
+                        self.state = GateState::Hangover {
+                            silence_frames: 1,
+                            reopen_streak: 0,
+                        };
                     }
                 }
             }
-            GateState::Hangover { silence_frames } => {
+            GateState::Hangover {
+                silence_frames,
+                reopen_streak,
+            } => {
                 out.push(AudioEvent::PcmFrame(frame));
                 if is_voice {
-                    self.state = GateState::Speech;
+                    // Require consecutive voiced frames (symmetric with onset confirmation) so
+                    // isolated 16 ms noise spikes in noisy rooms do not reset the hangover timer.
+                    *reopen_streak += 1;
+                    if *reopen_streak >= ONSET_CONFIRM_FRAMES {
+                        self.state = GateState::Speech;
+                    }
                 } else {
+                    *reopen_streak = 0;
                     *silence_frames += 1;
                     if *silence_frames >= self.hangover_frames {
                         self.state = GateState::Silence {
@@ -332,6 +345,38 @@ mod tests {
             })
             .collect();
         assert_eq!(tags, vec![tagged_frame(10)[0], tagged_frame(11)[0]]);
+    }
+
+    #[test]
+    fn single_noise_spike_during_hangover_does_not_reset_silence_countdown() {
+        // Onset (2 frames), silence (1), isolated spike (1), silence (2) -> reaches 3 silent frames.
+        let vad = SequenceVad::new(&[0.9, 0.9, 0.1, 0.95, 0.1, 0.1]);
+        let mut gate = VadGate::new(vad, &test_cfg(32, 48)); // hangover = 3 frames
+        let mut events = Vec::new();
+        for i in 1..=6 {
+            gate.process_frame(tagged_frame(i), &mut events);
+        }
+        assert!(matches!(events.first(), Some(AudioEvent::SpeechStart)));
+        assert!(matches!(events.last(), Some(AudioEvent::SpeechEnd)));
+        assert!(!gate.is_speech_active());
+    }
+
+    #[test]
+    fn consecutive_voiced_frames_during_hangover_reopen_speech() {
+        // Onset (2), silence (2), two voiced frames (reopens Speech), then 2 silences (not yet 3).
+        let vad = SequenceVad::new(&[0.9, 0.9, 0.1, 0.1, 0.9, 0.9, 0.1, 0.1]);
+        let mut gate = VadGate::new(vad, &test_cfg(32, 48)); // hangover = 3 frames
+        let mut events = Vec::new();
+        for i in 1..=8 {
+            gate.process_frame(tagged_frame(i), &mut events);
+        }
+        assert!(gate.is_speech_active());
+        assert!(!events.iter().any(|e| matches!(e, AudioEvent::SpeechEnd)));
+
+        // Third silence frame after reopening closes the gate.
+        gate.process_frame(tagged_frame(9), &mut events);
+        assert!(matches!(events.last(), Some(AudioEvent::SpeechEnd)));
+        assert!(!gate.is_speech_active());
     }
 
     #[test]

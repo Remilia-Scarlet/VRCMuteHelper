@@ -11,7 +11,7 @@ use crate::{
     DashScopeLiveTranslateProvider, DashScopeParaformerProvider, DashScopeTextTranslator,
     DeepgramAsrConfig, DeepgramAsrProvider, LiveTranslateProvider, OpenAiAudioHttpConfig,
     OpenAiAudioHttpProvider, SpeechError, SpeechToTextProvider, SttAudioInput, SttProviderEvent,
-    TranslateAudioInput, TranslateProviderEvent,
+    TranslateAudioInput, TranslateProviderEvent, UtteranceSegmenterConfig,
 };
 
 /// Placeholder STT provider emitted when no usable ASR model or API key is configured.
@@ -70,11 +70,36 @@ fn resolve_deepgram_language_hint(
     }
 }
 
-/// Build a [`SpeechToTextProvider`] for the resolved ASR model (or return a clean fatal stub when
-/// unconfigured / missing API key).
+/// Build a [`SpeechToTextProvider`] for the Speak channel (uses the relaxed Speak segmentation
+/// preset for utterance-based HTTP/local ASR models).
 pub fn build_stt_provider(
     resolved: Option<&ResolvedModel>,
     speak_prefs: &SpeakProviderConfig,
+) -> Arc<dyn SpeechToTextProvider> {
+    build_stt_provider_with_segmenter(
+        resolved,
+        speak_prefs,
+        UtteranceSegmenterConfig::speak_preset(),
+    )
+}
+
+/// Build a [`SpeechToTextProvider`] for the Translate cascade channel (uses the responsive
+/// Translate soft/hard segmentation preset so noisy multi-speaker rooms never glue sentences).
+pub fn build_translate_stt_provider(
+    resolved: Option<&ResolvedModel>,
+    speak_prefs: &SpeakProviderConfig,
+) -> Arc<dyn SpeechToTextProvider> {
+    build_stt_provider_with_segmenter(
+        resolved,
+        speak_prefs,
+        UtteranceSegmenterConfig::translate_preset(),
+    )
+}
+
+fn build_stt_provider_with_segmenter(
+    resolved: Option<&ResolvedModel>,
+    speak_prefs: &SpeakProviderConfig,
+    segmenter: UtteranceSegmenterConfig,
 ) -> Arc<dyn SpeechToTextProvider> {
     let Some(model) = resolved else {
         return Arc::new(UnconfiguredSttProvider {
@@ -111,6 +136,7 @@ pub fn build_stt_provider(
                 allow_empty_api_key: is_local,
                 model_name: model.model_name.clone(),
                 language_hint,
+                segmenter,
             }))
         }
         ModelProtocol::DeepgramAsrWs => Arc::new(DeepgramAsrProvider::new(DeepgramAsrConfig {

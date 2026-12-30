@@ -8,7 +8,8 @@ use vrc_core::{ResolvedModel, SpeakProviderConfig, TranslateMode, TranslateProvi
 use vrc_speech::{
     LiveTranslateProvider, SpeechError, SpeechToTextProvider, SttEvent, SttProviderEvent,
     SttTokenUsage, TextTranslationProvider, TranslateEvent, TranslateProviderEvent,
-    TranslateTokenUsage, build_live_translate_provider, build_stt_provider, build_text_translator,
+    TranslateTokenUsage, build_live_translate_provider, build_text_translator,
+    build_translate_stt_provider,
 };
 
 use super::TranslateSessionManager;
@@ -102,7 +103,7 @@ impl Providers {
         speak_prefs.language_hints.clear();
         Self {
             live: build_live_translate_provider(live, cfg),
-            asr: build_stt_provider(cascade_asr, &speak_prefs),
+            asr: build_translate_stt_provider(cascade_asr, &speak_prefs),
             translator: build_text_translator(cascade_translate, &cfg.target_language)
                 .map(|mt| mt as Arc<dyn TextTranslationProvider>),
             live_label: live
