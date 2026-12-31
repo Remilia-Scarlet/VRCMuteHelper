@@ -1,22 +1,26 @@
 //! Local offline model management panel bindings: multi-mirror downloads, storage path,
 //! hardware offload profile, manual refresh, and managed engine lifecycle controls.
 //!
+//! Submodule organization:
+//! - `downloads`: Panic-safe background download tracker, engine-card runtime progress mirroring,
+//!   and deterministic multi-completion status aggregation.
+//! - `cards`: Pure Slint view-model formatting and row/card projection.
+//!
 //! Disk inspection results are cached in [`DiskStatusCache`] and refreshed only on open,
-//! manual refresh, download completion, or deletion. Background progress updates bump an
-//! [`AtomicU64`] revision counter so `poll_local_models` never touches the filesystem on UI ticks.
+//! manual refresh, runtime-ready transitions, download completion, or deletion. Background
+//! progress updates bump a revision counter inside [`DownloadTracker`] so `poll_local_models`
+//! never touches the filesystem on steady-state UI ticks.
 
 mod cards;
+mod downloads;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::Ordering;
 
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::watch;
 use tracing::{info, warn};
 use vrc_core::{
     builtin_local_models, find_local_model_spec, LocalDownloadSource, LocalHardwareProfile,
@@ -30,6 +34,7 @@ use vrc_speech::{
     LocalDownloadProgress, LocalDownloadStage, LocalGateway, LocalRuntimeStatus,
 };
 
+use self::downloads::{summarize_completions, DownloadTracker};
 use super::context::Context;
 use super::manager;
 use super::overview::populate_models_ui;
@@ -74,11 +79,19 @@ impl LocalEngine {
     }
 
     /// Map a download map key back to its engine, or `None` for model weight downloads.
-    fn from_download_key(key: &str) -> Option<Self> {
+    pub(super) fn from_download_key(key: &str) -> Option<Self> {
         match key {
             LLAMA_DOWNLOAD_KEY => Some(Self::Llama),
             SHERPA_DOWNLOAD_KEY => Some(Self::Sherpa),
             _ => None,
+        }
+    }
+
+    /// Corresponding [`LocalRuntimeKind`] used by [`vrc_core::LocalModelSpec::runtime`].
+    pub(super) fn runtime_kind(self) -> LocalRuntimeKind {
+        match self {
+            Self::Llama => LocalRuntimeKind::LlamaServer,
+            Self::Sherpa => LocalRuntimeKind::SherpaOnnxAsr,
         }
     }
 
@@ -202,26 +215,15 @@ impl DiskStatusCache {
     }
 }
 
-struct ActiveDownload {
-    cancel_tx: watch::Sender<bool>,
-    latest: Arc<StdMutex<LocalDownloadProgress>>,
-    finished: Arc<StdMutex<Option<Result<(), String>>>>,
-}
-
-impl ActiveDownload {
-    fn latest_snapshot(&self) -> Option<LocalDownloadProgress> {
-        self.latest.lock().map(|g| g.clone()).ok()
-    }
-}
-
 /// Shared main-thread state driving the Local Models panel and polling background downloads.
 pub(crate) struct LocalModelSlotState {
     gateway: LocalGateway,
     tokio_handle: TokioHandle,
     rows_model: Rc<VecModel<LocalModelRow>>,
-    downloads: HashMap<String, ActiveDownload>,
-    progress_rev: Arc<AtomicU64>,
+    downloads: DownloadTracker,
     last_progress_rev: u64,
+    last_model_past_runtime: [bool; 2],
+    last_engine_downloading: [bool; 2],
     disk_cache: DiskStatusCache,
     last_runtime_status: Option<LocalRuntimeStatus>,
     last_sherpa_statuses: Option<Vec<LocalRuntimeStatus>>,
@@ -233,13 +235,15 @@ pub(crate) type LocalModelSlot = Rc<RefCell<LocalModelSlotState>>;
 impl LocalModelSlotState {
     /// Allocate a new idle local model UI state slot bound to `gateway` and `tokio_handle`.
     pub(crate) fn new(gateway: LocalGateway, tokio_handle: TokioHandle) -> LocalModelSlot {
+        let downloads = DownloadTracker::new(tokio_handle.clone());
         Rc::new(RefCell::new(Self {
             gateway,
             tokio_handle,
             rows_model: Rc::new(VecModel::default()),
-            downloads: HashMap::new(),
-            progress_rev: Arc::new(AtomicU64::new(0)),
+            downloads,
             last_progress_rev: 0,
+            last_model_past_runtime: [false, false],
+            last_engine_downloading: [false, false],
             disk_cache: DiskStatusCache::default(),
             last_runtime_status: None,
             last_sherpa_statuses: None,
@@ -251,12 +255,52 @@ impl LocalModelSlotState {
         self.disk_cache = DiskStatusCache::scan(cfg);
     }
 
-    fn download_progress_snapshot(&self, key: &str) -> Option<LocalDownloadProgress> {
-        self.downloads.get(key)?.latest_snapshot()
+    fn progress_rev(&self) -> u64 {
+        self.downloads.progress_rev()
     }
 
-    fn progress_rev(&self) -> u64 {
-        self.progress_rev.load(Ordering::Acquire)
+    fn current_model_past_runtime(&self) -> [bool; 2] {
+        [
+            self.downloads
+                .has_model_past_runtime_stage(LocalEngine::Llama),
+            self.downloads
+                .has_model_past_runtime_stage(LocalEngine::Sherpa),
+        ]
+    }
+
+    fn current_engine_downloading(&self) -> [bool; 2] {
+        [
+            self.downloads
+                .active_engine_download(
+                    LocalEngine::Llama,
+                    *self.disk_cache.check_for(LocalEngine::Llama) == LocalRuntimeCheck::Ready,
+                )
+                .is_some(),
+            self.downloads
+                .active_engine_download(
+                    LocalEngine::Sherpa,
+                    *self.disk_cache.check_for(LocalEngine::Sherpa) == LocalRuntimeCheck::Ready,
+                )
+                .is_some(),
+        ]
+    }
+
+    /// Edge-triggered disk rescan when an engine's runtime installation phase finishes while
+    /// the cached status is not yet `Ready` — either because a model advanced past runtime setup
+    /// (`!last_past && cur_past`) or because a runtime download phase ended (`last_dl && !cur_dl`).
+    fn refresh_disk_if_runtime_newly_ready(&mut self, cfg: &LocalModelsConfig) {
+        let cur_past = self.current_model_past_runtime();
+        let cur_dl = self.current_engine_downloading();
+        let newly_ready = [(LocalEngine::Llama, 0usize), (LocalEngine::Sherpa, 1usize)]
+            .into_iter()
+            .any(|(engine, idx)| {
+                *self.disk_cache.check_for(engine) != LocalRuntimeCheck::Ready
+                    && ((cur_past[idx] && !self.last_model_past_runtime[idx])
+                        || (self.last_engine_downloading[idx] && !cur_dl[idx]))
+            });
+        if newly_ready {
+            self.refresh_disk_cache(cfg);
+        }
     }
 
     fn record_ui_snapshot(
@@ -270,44 +314,8 @@ impl LocalModelSlotState {
         self.last_sherpa_statuses = Some(sherpa_statuses);
         self.last_cap_filter = cap_filter;
         self.last_progress_rev = progress_rev;
-    }
-
-    /// Spawn a background download task that records progress snapshots and bumps `progress_rev`.
-    fn start_download_task<F, Fut>(
-        &mut self,
-        key: String,
-        initial: LocalDownloadProgress,
-        build_future: F,
-    ) where
-        F: FnOnce(
-            watch::Receiver<bool>,
-            Arc<StdMutex<LocalDownloadProgress>>,
-            Arc<AtomicU64>,
-        ) -> Fut,
-        Fut: Future<Output = Result<(), String>> + Send + 'static,
-    {
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let latest = Arc::new(StdMutex::new(initial));
-        let finished: Arc<StdMutex<Option<Result<(), String>>>> = Arc::new(StdMutex::new(None));
-
-        let fut = build_future(cancel_rx, Arc::clone(&latest), Arc::clone(&self.progress_rev));
-        let finished_bg = Arc::clone(&finished);
-        self.tokio_handle.spawn(async move {
-            let res = fut.await;
-            if let Ok(mut g) = finished_bg.lock() {
-                *g = Some(res);
-            }
-        });
-
-        self.downloads.insert(
-            key,
-            ActiveDownload {
-                cancel_tx,
-                latest,
-                finished,
-            },
-        );
-        self.progress_rev.fetch_add(1, Ordering::Release);
+        self.last_model_past_runtime = self.current_model_past_runtime();
+        self.last_engine_downloading = self.current_engine_downloading();
     }
 }
 
@@ -465,8 +473,13 @@ fn toggle_engine_download(
     slot: &LocalModelSlot,
 ) {
     let key = engine.download_key();
-    if let Some(active) = slot.borrow().downloads.get(key) {
-        let _ = active.cancel_tx.send(true);
+    let cancelled = {
+        let s = slot.borrow();
+        let engine_installed = *s.disk_cache.check_for(engine) == LocalRuntimeCheck::Ready;
+        s.downloads
+            .cancel_engine_or_waiting_models(engine, engine_installed)
+    };
+    if cancelled {
         ui.set_local_status_text(format!("正在取消{}下载...", engine.label()).into());
         ui.set_local_status_level(0);
         return;
@@ -482,7 +495,7 @@ fn toggle_engine_download(
         mirror_label: format!("GitHub ({})", engine.pinned_tag()),
     };
 
-    slot.borrow_mut().start_download_task(
+    slot.borrow_mut().downloads.start_task(
         key.to_string(),
         initial,
         move |mut cancel_rx, latest_bg, rev_bg| async move {
@@ -589,7 +602,7 @@ fn bind_model_actions(ui: &SettingsWindow, ctx: &Context, slot: &LocalModelSlot)
                 ui.set_local_status_level(3);
                 return;
             };
-            if slot.borrow().downloads.contains_key(&id) {
+            if slot.borrow().downloads.contains(&id) {
                 return;
             }
 
@@ -604,7 +617,7 @@ fn bind_model_actions(ui: &SettingsWindow, ctx: &Context, slot: &LocalModelSlot)
             };
             let id_bg = id.clone();
 
-            slot.borrow_mut().start_download_task(
+            slot.borrow_mut().downloads.start_task(
                 id,
                 initial,
                 move |mut cancel_rx, latest_bg, rev_bg| async move {
@@ -637,9 +650,7 @@ fn bind_model_actions(ui: &SettingsWindow, ctx: &Context, slot: &LocalModelSlot)
         let slot = Rc::clone(slot);
         ui.on_local_cancel_download_clicked(ctx.on_arg(move |ctx, ui, raw_id: SharedString| {
             let id = raw_id.to_string();
-            if let Some(active) = slot.borrow().downloads.get(&id) {
-                let _ = active.cancel_tx.send(true);
-            }
+            slot.borrow().downloads.cancel(&id);
             ui.set_local_status_text("正在取消下载（已保留续传缓存）...".into());
             ui.set_local_status_level(0);
             refresh_panel_and_record(ui, &ctx.save.config(), &slot);
@@ -700,62 +711,25 @@ fn bind_model_actions(ui: &SettingsWindow, ctx: &Context, slot: &LocalModelSlot)
 
 /// Poll active downloads and managed local engine statuses once per UI tick.
 ///
-/// Only re-scans disk on completion events; progress updates are gated by `progress_rev`.
+/// Only re-scans disk on completion events or when a model download advances past the runtime
+/// installation phase; steady-state progress updates are gated by `progress_rev`.
 pub(super) fn poll_local_models(ui: &SettingsWindow, ctx: &Context, slot: &LocalModelSlot) {
-    let completed: Vec<(String, Result<(), String>)> = {
-        let s = slot.borrow();
-        let mut done = Vec::new();
-        for (id, dl) in &s.downloads {
-            if let Ok(mut g) = dl.finished.lock() {
-                if let Some(res) = g.take() {
-                    done.push((id.clone(), res));
-                }
-            }
+    let completed = slot.borrow_mut().downloads.drain_completed();
+
+    if let Some(summary) = summarize_completions(&completed) {
+        ui.set_local_status_text(summary.status_text.into());
+        ui.set_local_status_level(summary.status_level);
+
+        if summary.need_sync_registry {
+            sync_disk_and_publish(
+                ctx,
+                ui,
+                slot,
+                Some("本地模型已就绪，可在模型下拉列表中选用"),
+            );
+            return;
         }
-        done
-    };
 
-    let had_completions = !completed.is_empty();
-    let mut need_sync_registry = false;
-    if had_completions {
-        let mut s = slot.borrow_mut();
-        for (id, res) in completed {
-            s.downloads.remove(&id);
-            if let Some(engine) = LocalEngine::from_download_key(&id) {
-                apply_engine_completion_status(ui, engine, res);
-                continue;
-            }
-            let label = find_local_model_spec(&id)
-                .map(|m| m.display_name)
-                .unwrap_or(id.as_str());
-            match res {
-                Ok(()) => {
-                    need_sync_registry = true;
-                    ui.set_local_status_text(
-                        format!("「{label}」下载完成！已自动加入本地模型列表，可直接选用").into(),
-                    );
-                    ui.set_local_status_level(1);
-                }
-                Err(err) => {
-                    let is_cancel = err.contains("取消");
-                    ui.set_local_status_text(format!("「{label}」{err}").into());
-                    ui.set_local_status_level(if is_cancel { 0 } else { 3 });
-                }
-            }
-        }
-    }
-
-    if need_sync_registry {
-        sync_disk_and_publish(
-            ctx,
-            ui,
-            slot,
-            Some("本地模型已就绪，可在模型下拉列表中选用"),
-        );
-        return;
-    }
-
-    if had_completions {
         let cfg = ctx.save.config();
         let mut s = slot.borrow_mut();
         s.refresh_disk_cache(&cfg.local_models);
@@ -789,6 +763,9 @@ pub(super) fn poll_local_models(ui: &SettingsWindow, ctx: &Context, slot: &Local
     if needs_refresh {
         let cfg = ctx.save.config();
         let mut s = slot.borrow_mut();
+        if cur_progress_rev != s.last_progress_rev {
+            s.refresh_disk_if_runtime_newly_ready(&cfg.local_models);
+        }
         s.record_ui_snapshot(
             runtime_status,
             sherpa_statuses,
@@ -799,40 +776,14 @@ pub(super) fn poll_local_models(ui: &SettingsWindow, ctx: &Context, slot: &Local
     }
 }
 
-fn apply_engine_completion_status(
-    ui: &SettingsWindow,
-    engine: LocalEngine,
-    res: Result<(), String>,
-) {
-    let label = engine.label();
-    let short_name = engine.short_name();
-    match res {
-        Ok(()) => {
-            ui.set_local_status_text(
-                format!("{label} {short_name} 安装完成并校验通过！").into(),
-            );
-            ui.set_local_status_level(1);
-        }
-        Err(err) => {
-            let is_cancel = err.contains("取消");
-            ui.set_local_status_text(
-                if is_cancel {
-                    format!("已取消{label}下载")
-                } else {
-                    format!("{label}自动下载失败（{err}），可点「手动下载」后解压放入{label}目录")
-                }
-                .into(),
-            );
-            ui.set_local_status_level(if is_cancel { 0 } else { 3 });
-        }
-    }
-}
-
 fn refresh_panel_and_record(ui: &SettingsWindow, cfg: &vrc_core::AppConfig, slot: &LocalModelSlot) {
     let mut s = slot.borrow_mut();
+    let rev = s.progress_rev();
+    if rev != s.last_progress_rev {
+        s.refresh_disk_if_runtime_newly_ready(&cfg.local_models);
+    }
     let runtime_status = s.gateway.status_snapshot();
     let sherpa_statuses = s.gateway.sherpa_statuses_snapshot();
-    let rev = s.progress_rev();
     s.record_ui_snapshot(runtime_status, sherpa_statuses, ui.get_mgr_cap_filter(), rev);
     cards::populate_local_panel(ui, cfg, &s);
 }
@@ -919,6 +870,7 @@ fn open_url_in_browser(url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::{Arc, Mutex as StdMutex};
     use vrc_core::{AppConfig, LOCAL_PROVIDER_ID};
     use vrc_render::{Model, SettingsWindowHost, VrcSlintPlatform};
 
@@ -1043,7 +995,6 @@ mod tests {
         };
 
         // Insert a fake active download and bump progress_rev.
-        let (cancel_tx, _rx) = watch::channel(false);
         let latest = Arc::new(StdMutex::new(LocalDownloadProgress {
             model_id: spec.id.into(),
             stage: LocalDownloadStage::DownloadingModel,
@@ -1055,15 +1006,12 @@ mod tests {
         let finished = Arc::new(StdMutex::new(None));
         {
             let mut s = slot.borrow_mut();
-            s.downloads.insert(
+            let _rx = s.downloads.insert_mock_for_test(
                 spec.id.into(),
-                ActiveDownload {
-                    cancel_tx,
-                    latest: Arc::clone(&latest),
-                    finished: Arc::clone(&finished),
-                },
+                Arc::clone(&latest),
+                Arc::clone(&finished),
             );
-            s.progress_rev.fetch_add(1, Ordering::Release);
+            s.downloads.bump_progress_rev_for_test();
         }
 
         poll_local_models(ui, &ctx, &slot);
@@ -1084,7 +1032,7 @@ mod tests {
         assert!((find_row().progress - 0.25).abs() < 1e-4);
 
         // Bumping progress_rev refreshes the card immediately.
-        slot.borrow().progress_rev.fetch_add(1, Ordering::Release);
+        slot.borrow().downloads.bump_progress_rev_for_test();
         poll_local_models(ui, &ctx, &slot);
         assert!((find_row().progress - 0.75).abs() < 1e-4);
 
@@ -1110,7 +1058,6 @@ mod tests {
         assert!(!actions.borrow().is_empty());
 
         // Cancelling a download resets downloading state and syncs snapshot fields cleanly.
-        let (cancel_tx2, _rx2) = watch::channel(false);
         let latest2 = Arc::new(StdMutex::new(LocalDownloadProgress {
             model_id: LocalEngine::Llama.download_key().into(),
             stage: LocalDownloadStage::DownloadingRuntime,
@@ -1122,13 +1069,10 @@ mod tests {
         let finished2 = Arc::new(StdMutex::new(Some(Err("已取消下载".into()))));
         {
             let mut s = slot.borrow_mut();
-            s.downloads.insert(
+            let _rx2 = s.downloads.insert_mock_for_test(
                 LocalEngine::Llama.download_key().into(),
-                ActiveDownload {
-                    cancel_tx: cancel_tx2,
-                    latest: latest2,
-                    finished: finished2,
-                },
+                latest2,
+                finished2,
             );
         }
         poll_local_models(ui, &ctx, &slot);
@@ -1136,6 +1080,269 @@ mod tests {
         assert_eq!(ui.get_local_status_text().as_str(), "已取消翻译引擎下载");
         assert_eq!(slot.borrow().last_progress_rev, slot.borrow().progress_rev());
         assert_eq!(slot.borrow().last_cap_filter, ui.get_mgr_cap_filter());
+
+        rt.block_on(gw.shutdown());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_card_mirrors_model_runtime_download_and_refreshes_on_stage_transition() {
+        let _ = VrcSlintPlatform::install();
+        let host = SettingsWindowHost::new(840, 720).expect("offscreen settings");
+        let ui = &host.ui;
+
+        let root = make_temp_dir("engine-mirror");
+        let mut cfg = AppConfig::default();
+        cfg.local_models.storage_dir = root.to_string_lossy().into_owned();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let gw = LocalGateway::start(rt.handle(), cfg.local_models.clone()).unwrap();
+        let save = crate::config_save::ConfigSave::new(Rc::new(RefCell::new(cfg)), Default::default());
+        let actions = crate::settings_desktop::ActionQueue::default();
+        let slot = LocalModelSlotState::new(gw.clone(), rt.handle().clone());
+        let ctx = Context::new(ui, &save, &actions, Some(Rc::clone(&slot)));
+        bind(ui, &ctx, &slot);
+
+        assert!(!ui.get_local_sherpa_card().installed);
+        assert!(!ui.get_local_sherpa_card().downloading);
+
+        // Model enters DownloadingRuntime: Sherpa engine card should immediately show downloading.
+        let latest = Arc::new(StdMutex::new(LocalDownloadProgress {
+            model_id: "sherpa-sensevoice-small-int8".into(),
+            stage: LocalDownloadStage::DownloadingRuntime,
+            downloaded_bytes: 40 * 1024 * 1024,
+            total_bytes: Some(100 * 1024 * 1024),
+            speed_bps: 4 * 1024 * 1024,
+            mirror_label: "GitHub (v1.13.8)".into(),
+        }));
+        let finished = Arc::new(StdMutex::new(None));
+        let cancel_rx = {
+            let mut s = slot.borrow_mut();
+            let rx = s.downloads.insert_mock_for_test(
+                "sherpa-sensevoice-small-int8".into(),
+                Arc::clone(&latest),
+                Arc::clone(&finished),
+            );
+            s.downloads.bump_progress_rev_for_test();
+            rx
+        };
+        poll_local_models(ui, &ctx, &slot);
+        assert!(ui.get_local_sherpa_card().downloading);
+        assert!((ui.get_local_sherpa_card().progress - 0.4).abs() < 1e-4);
+
+        // Clicking engine card download button while model downloads runtime must cancel it
+        // rather than spawning a duplicate `__sherpa_runtime__` task.
+        ui.invoke_local_download_engine_clicked("sherpa".into());
+        assert!(*cancel_rx.borrow());
+        assert!(!slot.borrow().downloads.contains(LocalEngine::Sherpa.download_key()));
+
+        // Install a dummy sherpa exe on disk and advance the model to DownloadingModel:
+        // poll_local_models must rescan disk immediately so the engine card flips to Ready.
+        let local_cfg = save.config().local_models.clone();
+        std::fs::create_dir_all(local_cfg.sherpa_runtime_dir()).unwrap();
+        let mut pe = vec![0u8; 128];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        std::fs::write(local_cfg.sherpa_server_exe_path(), &pe).unwrap();
+
+        *latest.lock().unwrap() = LocalDownloadProgress {
+            model_id: "sherpa-sensevoice-small-int8".into(),
+            stage: LocalDownloadStage::DownloadingModel,
+            downloaded_bytes: 5 * 1024 * 1024,
+            total_bytes: Some(200 * 1024 * 1024),
+            speed_bps: 2 * 1024 * 1024,
+            mirror_label: "魔搭社区".into(),
+        };
+        slot.borrow().downloads.bump_progress_rev_for_test();
+        poll_local_models(ui, &ctx, &slot);
+        assert!(!ui.get_local_sherpa_card().downloading);
+        assert!(ui.get_local_sherpa_card().installed);
+
+        rt.block_on(gw.shutdown());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn poll_local_models_preserves_error_when_multiple_tasks_finish_in_same_tick() {
+        let _ = VrcSlintPlatform::install();
+        let host = SettingsWindowHost::new(840, 720).expect("offscreen settings");
+        let ui = &host.ui;
+
+        let root = make_temp_dir("multi-complete");
+        let mut cfg = AppConfig::default();
+        cfg.local_models.storage_dir = root.to_string_lossy().into_owned();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let gw = LocalGateway::start(rt.handle(), cfg.local_models.clone()).unwrap();
+        let save = crate::config_save::ConfigSave::new(Rc::new(RefCell::new(cfg)), Default::default());
+        let actions = crate::settings_desktop::ActionQueue::default();
+        let slot = LocalModelSlotState::new(gw.clone(), rt.handle().clone());
+        let ctx = Context::new(ui, &save, &actions, Some(Rc::clone(&slot)));
+        bind(ui, &ctx, &slot);
+
+        let ok_spec = find_local_model_spec("qwen3-1.7b-q4").unwrap();
+        let ok_path = save.config().local_models.model_file_path(ok_spec);
+        std::fs::create_dir_all(ok_path.parent().unwrap()).unwrap();
+        std::fs::write(&ok_path, b"GGUFdummy").unwrap();
+
+        {
+            let mut s = slot.borrow_mut();
+            let _ = s.downloads.insert_mock_for_test(
+                ok_spec.id.into(),
+                Arc::new(StdMutex::new(LocalDownloadProgress {
+                    model_id: ok_spec.id.into(),
+                    stage: LocalDownloadStage::Done,
+                    downloaded_bytes: 1,
+                    total_bytes: Some(1),
+                    speed_bps: 0,
+                    mirror_label: "魔搭社区".into(),
+                })),
+                Arc::new(StdMutex::new(Some(Ok(())))),
+            );
+            let _ = s.downloads.insert_mock_for_test(
+                "sherpa-funasr-nano-int8".into(),
+                Arc::new(StdMutex::new(LocalDownloadProgress {
+                    model_id: "sherpa-funasr-nano-int8".into(),
+                    stage: LocalDownloadStage::ExtractingModel,
+                    downloaded_bytes: 1,
+                    total_bytes: Some(1),
+                    speed_bps: 0,
+                    mirror_label: "魔搭社区".into(),
+                })),
+                Arc::new(StdMutex::new(Some(Err("解压失败".into())))),
+            );
+        }
+
+        poll_local_models(ui, &ctx, &slot);
+        assert_eq!(ui.get_local_status_level(), 3);
+        assert!(ui.get_local_status_text().as_str().contains("解压失败"));
+        assert!(
+            save.config()
+                .models
+                .provider(LOCAL_PROVIDER_ID)
+                .unwrap()
+                .models
+                .iter()
+                .any(|m| m.id == ok_spec.id)
+        );
+
+        rt.block_on(gw.shutdown());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_ready_edge_is_preserved_across_button_refresh_and_sibling_model_download() {
+        let _ = VrcSlintPlatform::install();
+        let host = SettingsWindowHost::new(840, 720).expect("offscreen settings");
+        let ui = &host.ui;
+
+        let root = make_temp_dir("edge-preserve");
+        let mut cfg = AppConfig::default();
+        cfg.local_models.storage_dir = root.to_string_lossy().into_owned();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let gw = LocalGateway::start(rt.handle(), cfg.local_models.clone()).unwrap();
+        let save =
+            crate::config_save::ConfigSave::new(Rc::new(RefCell::new(cfg)), Default::default());
+        let actions = crate::settings_desktop::ActionQueue::default();
+        let slot = LocalModelSlotState::new(gw.clone(), rt.handle().clone());
+        let ctx = Context::new(ui, &save, &actions, Some(Rc::clone(&slot)));
+        bind(ui, &ctx, &slot);
+
+        let local_cfg = save.config().local_models.clone();
+        let write_dummy_sherpa = || {
+            std::fs::create_dir_all(local_cfg.sherpa_runtime_dir()).unwrap();
+            let mut pe = vec![0u8; 128];
+            pe[0] = b'M';
+            pe[1] = b'Z';
+            std::fs::write(local_cfg.sherpa_server_exe_path(), &pe).unwrap();
+        };
+
+        // Scenario A: Model A advances from DownloadingRuntime -> DownloadingModel in the
+        // background, and before poll_local_models ticks, a button click invokes
+        // refresh_panel_and_record (here via Cancel on another model).
+        let latest_a = Arc::new(StdMutex::new(LocalDownloadProgress {
+            model_id: "sherpa-sensevoice-small-int8".into(),
+            stage: LocalDownloadStage::DownloadingRuntime,
+            downloaded_bytes: 10,
+            total_bytes: Some(100),
+            speed_bps: 10,
+            mirror_label: "GitHub".into(),
+        }));
+        {
+            let mut s = slot.borrow_mut();
+            let _ = s.downloads.insert_mock_for_test(
+                "sherpa-sensevoice-small-int8".into(),
+                Arc::clone(&latest_a),
+                Arc::new(StdMutex::new(None)),
+            );
+            s.downloads.bump_progress_rev_for_test();
+        }
+        poll_local_models(ui, &ctx, &slot);
+        assert!(ui.get_local_sherpa_card().downloading);
+        assert!(!ui.get_local_sherpa_card().installed);
+
+        write_dummy_sherpa();
+        *latest_a.lock().unwrap() = LocalDownloadProgress {
+            model_id: "sherpa-sensevoice-small-int8".into(),
+            stage: LocalDownloadStage::DownloadingModel,
+            downloaded_bytes: 20,
+            total_bytes: Some(200),
+            speed_bps: 20,
+            mirror_label: "魔搭社区".into(),
+        };
+        slot.borrow().downloads.bump_progress_rev_for_test();
+
+        // Trigger refresh_panel_and_record BEFORE poll_local_models runs.
+        ui.invoke_local_cancel_download_clicked("qwen3-1.7b-q4".into());
+        assert!(!ui.get_local_sherpa_card().downloading);
+        assert!(
+            ui.get_local_sherpa_card().installed,
+            "refresh_panel_and_record must not swallow the runtime-ready edge"
+        );
+
+        // Scenario B: While Model A stays in DownloadingModel (last_model_past_runtime[1] == true),
+        // the runtime is removed on disk + refreshed, and Model B finishes DownloadingRuntime.
+        let _ = std::fs::remove_dir_all(local_cfg.sherpa_runtime_dir());
+        ui.invoke_local_refresh_clicked();
+        assert!(!ui.get_local_sherpa_card().installed);
+
+        let latest_b = Arc::new(StdMutex::new(LocalDownloadProgress {
+            model_id: "sherpa-funasr-nano-int8".into(),
+            stage: LocalDownloadStage::DownloadingRuntime,
+            downloaded_bytes: 30,
+            total_bytes: Some(100),
+            speed_bps: 10,
+            mirror_label: "GitHub".into(),
+        }));
+        {
+            let mut s = slot.borrow_mut();
+            let _ = s.downloads.insert_mock_for_test(
+                "sherpa-funasr-nano-int8".into(),
+                Arc::clone(&latest_b),
+                Arc::new(StdMutex::new(None)),
+            );
+            s.downloads.bump_progress_rev_for_test();
+        }
+        poll_local_models(ui, &ctx, &slot);
+        assert!(ui.get_local_sherpa_card().downloading);
+
+        write_dummy_sherpa();
+        *latest_b.lock().unwrap() = LocalDownloadProgress {
+            model_id: "sherpa-funasr-nano-int8".into(),
+            stage: LocalDownloadStage::DownloadingModel,
+            downloaded_bytes: 10,
+            total_bytes: Some(200),
+            speed_bps: 10,
+            mirror_label: "魔搭社区".into(),
+        };
+        slot.borrow().downloads.bump_progress_rev_for_test();
+        poll_local_models(ui, &ctx, &slot);
+        assert!(!ui.get_local_sherpa_card().downloading);
+        assert!(
+            ui.get_local_sherpa_card().installed,
+            "ending runtime download while sibling model is already in DownloadingModel must flip card to Ready"
+        );
 
         rt.block_on(gw.shutdown());
         let _ = std::fs::remove_dir_all(&root);

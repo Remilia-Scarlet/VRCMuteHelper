@@ -195,7 +195,10 @@ pub(super) fn populate_local_panel(
         let statuses = engine.statuses(&state.gateway);
         let rt_dir = engine.runtime_dir(local_cfg);
         let check = state.disk_cache.check_for(engine);
-        let progress = state.download_progress_snapshot(engine.download_key());
+        let engine_installed = *check == LocalRuntimeCheck::Ready;
+        let progress = state
+            .downloads
+            .active_engine_download(engine, engine_installed);
         let card = RuntimeCardView::build(engine, &rt_dir, &statuses, check, progress.as_ref());
         apply_runtime_card(ui, engine, &card);
     }
@@ -210,12 +213,13 @@ pub(super) fn populate_local_models_list(state: &LocalModelSlotState, cap_filter
         .filter(|spec| cap_filter == -1 || spec.capability.as_ui_index() == cap_filter)
         .map(|spec| {
             let installed = state.disk_cache.is_installed(spec.id);
-            let (downloading, progress, status_text) = match state.downloads.get(spec.id) {
-                Some(active) => match active.latest_snapshot() {
+            let (downloading, progress, status_text) = if state.downloads.contains(spec.id) {
+                match state.downloads.progress_snapshot(spec.id) {
                     Some(p) => (true, p.fraction(), format_download_status(&p)),
                     None => (true, 0.0, "准备下载...".to_string()),
-                },
-                None => (false, 0.0, String::new()),
+                }
+            } else {
+                (false, 0.0, String::new())
             };
 
             vrc_render::LocalModelRow {
