@@ -253,6 +253,13 @@ const SCENES: &[SceneSpec] = &[
         description: "Translate 实时翻译字幕窗口（先转文字后翻译模式）",
     },
     SceneSpec {
+        name: "translate_hud_multi",
+        group: "translate",
+        default_w: 960,
+        default_h: 720,
+        description: "Translate 实时翻译字幕窗口（多人说话人区分展示：S1-S4 彩色标签）",
+    },
+    SceneSpec {
         name: "translate_hud_tip2",
         group: "translate",
         default_w: 960,
@@ -1203,22 +1210,35 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.ui.set_vr_mode(true);
             host.ui.set_editable_mode(true);
             host.ui.set_vr_keyboard_open(true);
-            host.ui.set_status_text("待命".into());
+            host.ui.set_status_text("识别中".into());
             host.ui.set_status_level(1);
-            host.ui.set_draft_text("今天天气真不错，".into());
+            host.ui.set_mic_name("Steam Streaming Microphone".into());
+            host.ui.set_vad_active(true);
+            let bars = Rc::new(VecModel::from(vec![
+                0.2_f32, 0.45, 0.8, 0.65, 0.9, 0.5, 0.35, 0.7, 0.85, 0.6, 0.4, 0.55, 0.3, 0.2,
+            ]));
+            host.ui.set_wave_bars(bars.into());
+            host.ui
+                .set_draft_text("大家好，今天晚上一起去逛新的夜景世界".into());
+            host.ui.set_preview_translation_text(
+                "Hello everyone, let's visit the new night-view world tonight!".into(),
+            );
+            host.ui.set_translate_en(true);
+            host.ui.set_send_translation_only(true);
             host.ui.set_vr_ime_badge("中".into());
             host.ui.set_vr_ime_native(true);
-            host.ui.set_vr_ime_reading("nihao".into());
+            host.ui.set_vr_ime_reading("ba".into());
             let cands = Rc::new(VecModel::from(vec![
-                SharedString::from("1. 你好"),
-                SharedString::from("2. 拟好"),
-                SharedString::from("3. 妮好"),
-                SharedString::from("4. 逆号"),
+                SharedString::from("1. 吧"),
+                SharedString::from("2. 罢"),
+                SharedString::from("3. 把"),
+                SharedString::from("4. 巴"),
+                SharedString::from("5. 霸"),
             ]));
             host.ui.set_vr_candidates(cands.into());
             host.ui.set_vr_candidate_selected(0);
             host.ui.set_vr_cand_has_next(true);
-            host.ui.set_char_count(8);
+            host.ui.set_char_count(17);
             host.surface
                 .render_if_needed()
                 .expect("render speak_vr_keyboard")
@@ -1316,6 +1336,69 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.surface
                 .render_if_needed()
                 .expect("render translate_hud_cascade")
+                .to_vec()
+        }
+        "translate_hud_multi" => {
+            let mut host = TranslateHudHost::new(w, h).expect("create TranslateHudHost");
+            host.ui.set_status_text("实时同传中".into());
+            host.ui.set_status_level(1);
+            host.ui.set_source_label("VRChat.exe".into());
+            host.ui.set_sync_to_osc(true);
+            host.ui.set_footer_hint_index(1);
+            let items = Rc::new(VecModel::from(vec![
+                SubtitleItem {
+                    speaker_id: "S1".into(),
+                    speaker_color: Color::from_rgb_u8(0x38, 0xbd, 0xf8),
+                    source_lang: "EN".into(),
+                    original_text: "Anyone up for a round of Murder 4 after this?".into(),
+                    translated_text: "待会儿有人想一起玩一局 Murder 4 吗？".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S2".into(),
+                    speaker_color: Color::from_rgb_u8(0xfb, 0x92, 0x3c),
+                    source_lang: "JA".into(),
+                    original_text: "いいですね！でもちょっとだけアバター変えてきます。".into(),
+                    translated_text: "好呀！不过我先去稍微换一下模型。".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S3".into(),
+                    speaker_color: Color::from_rgb_u8(0xa7, 0x8b, 0xfa),
+                    source_lang: "KO".into(),
+                    original_text: "저도 같이 갈게요! 거울 앞에서 잠깐만 기다려 주세요.".into(),
+                    translated_text: "我也一起去！请在镜子前面稍等我一下。".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S1".into(),
+                    speaker_color: Color::from_rgb_u8(0x38, 0xbd, 0xf8),
+                    source_lang: "EN".into(),
+                    original_text: "No rush, we'll open a Friends+ instance and drop a portal.".into(),
+                    translated_text: "不着急，我们先开个好友房然后放个传送门。".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S4".into(),
+                    speaker_color: Color::from_rgb_u8(0x34, 0xd3, 0x99),
+                    source_lang: "JA".into(),
+                    original_text: "あ、新しいワールドの夜景もすごく綺麗だったよ！".into(),
+                    translated_text: "对了，新世界的夜景也超级漂亮哦！".into(),
+                    is_final: true,
+                },
+                SubtitleItem {
+                    speaker_id: "S2".into(),
+                    speaker_color: Color::from_rgb_u8(0xfb, 0x92, 0x3c),
+                    source_lang: "JA".into(),
+                    original_text: "準備できたよ、今すぐポータルに入るね…".into(),
+                    translated_text: "我准备好啦，马上进传送门…".into(),
+                    is_final: false,
+                },
+            ]));
+            host.ui.set_items(items.into());
+            host.surface
+                .render_if_needed()
+                .expect("render translate_hud_multi")
                 .to_vec()
         }
         "translate_hud_tall" | "translate_hud_scrolled" => {
