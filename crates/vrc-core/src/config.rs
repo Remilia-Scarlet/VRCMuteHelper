@@ -246,7 +246,6 @@ pub struct TranslateProviderConfig {
     pub target_language: String,
     pub enable_speaker_diarization: bool,
     pub skip_chinese_translation: bool,
-    pub show_original_text: bool,
     pub idle_timeout_secs: u64,
 }
 
@@ -266,7 +265,6 @@ impl Default for TranslateProviderConfig {
             target_language: "zh".to_string(),
             enable_speaker_diarization: true,
             skip_chinese_translation: true,
-            show_original_text: true,
             idle_timeout_secs: 25,
         }
     }
@@ -696,6 +694,21 @@ mod tests {
         assert!(cfg.speak_provider.translate_ko);
         assert_eq!(cfg.translate_provider.target_language, "ja");
         assert_eq!(cfg.edit_models(apply), Ok(((), false)));
+    }
+
+    #[test]
+    fn load_ignores_legacy_show_original_text_field() {
+        let dir = TestDir::new();
+        let path = dir.join("config.json");
+        let raw = r#"{
+            "translate_provider": {
+                "show_original_text": false,
+                "target_language": "zh"
+            }
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let cfg = AppConfig::load(&path).expect("legacy config must still load");
+        assert_eq!(cfg.translate_provider.target_language, "zh");
     }
 
     #[test]

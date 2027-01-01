@@ -117,7 +117,10 @@ impl SpeakSessionManager {
         let only = self.policy.translation_only();
         let targets = self.policy.targets();
         // Translate whenever any sentence in the group is missing any enabled target language.
-        let translate = targets.any() && group.iter().any(|u| !u.missing_codes(targets).is_empty());
+        let translate = targets.any()
+            && group
+                .iter()
+                .any(|u| !chatbox::missing_codes_for(u, targets).is_empty());
         if translate && only && !self.translations.available() && !self.policy.manual_edit_active()
         {
             self.translation_error(Some(

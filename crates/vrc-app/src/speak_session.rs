@@ -2,13 +2,13 @@
 //!
 //! Splits responsibilities into cohesive submodules:
 //! - `controller`: Main-thread [`SpeakController`] handle, command queue, and HUD state application.
-//! - `chatbox`: 10-second two-sentence per-language merging (`ChatboxHistoryMerger`) and configurable max-char truncation (default 144).
+//! - `chatbox`: Speak translation target selection, manual preview formatting, and re-exports from [`crate::chatbox_pool`].
 //! - `capture` and `recognition`: independent audio epochs, active and finishing STT streams.
 //! - `manual_draft` and `preview`: editable and read-only text snapshots.
 //! - `translation` and `sending`: cancellable previews and ordered confirmations.
 //! - `commands`, `editing`, `speech`: synchronous transitions coordinated by this task.
 //! - `policy` and `usage`: effective preferences and metering. Retry timing is shared via `session_common`.
-//! - `osc_sender`: Rate-limited UDP OSC delivery task and `/chatbox/typing` coordination.
+//! - `osc_sender`: Ordered Speak confirmation outbox forwarding into [`crate::chatbox_pool`].
 //! - `transcript`: Committed/partial sentence accumulation (`SpeakTranscriptBuffer`).
 //! - `waveform`: 14-bar rolling audio meter ring buffer (`WaveformRing`).
 
@@ -37,12 +37,15 @@ use recognition::Recognition;
 use translation::{JobId, TranslationJobs};
 use usage::UsageReporter;
 
-pub use chatbox::{CHATBOX_PREV_RETENTION, ChatboxHistoryMerger, SpeakTranslateTargets};
+pub use chatbox::SpeakTranslateTargets;
+#[cfg(test)]
+pub use chatbox::{CHATBOX_PREV_RETENTION, ChatboxHistoryMerger};
 pub use controller::SpeakController;
 pub use transcript::SpeakTranscriptBuffer;
 pub use waveform::{WAVEFORM_BAR_COUNT, WaveformRing};
 
-use osc_sender::{OscTaskMsg, Outbox};
+use crate::chatbox_pool::ChatboxPoolMsg;
+use osc_sender::Outbox;
 use std::time::Duration;
 #[cfg(test)]
 use {
@@ -158,8 +161,6 @@ pub enum SpeakUiUpdate {
         text: String,
     },
     ClearManualRetries,
-    ChatboxSent(String),
-    ChatboxTyping(bool),
     UsageUpdated(UsageSnapshot),
 }
 
@@ -191,7 +192,7 @@ impl SpeakSessionManager {
         usage_store: Option<SharedUsageStore>,
         cmd_rx: mpsc::UnboundedReceiver<SpeakCommand>,
         ui_tx: mpsc::UnboundedSender<SpeakUiUpdate>,
-        osc_tx: mpsc::UnboundedSender<OscTaskMsg>,
+        osc_tx: mpsc::UnboundedSender<ChatboxPoolMsg>,
     ) -> Self {
         Self {
             generation: 0,

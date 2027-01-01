@@ -104,6 +104,7 @@ fn manager(mode: TranslateMode) -> TranslateSessionManager {
             std::thread::current().id()
         ))),
         None,
+        None,
         providers,
         mpsc::unbounded_channel().1,
         mpsc::unbounded_channel().0,
@@ -1081,4 +1082,291 @@ fn buffer_rollover_keeps_recording_new_finals_without_duplicating_old_ones() {
     assert_eq!(entries.last().unwrap().translated_text, "早上好");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn osc_sync_dispatches_only_new_finals_with_mandarin_and_empty_mt_fallback() {
+    use crate::chatbox_pool::ChatboxPoolMsg;
+
+    let mut m = manager(TranslateMode::LiveTranslate);
+    let (pool_tx, mut pool_rx) = mpsc::unbounded_channel();
+    m.chatbox_tx = Some(pool_tx);
+
+    // 1) Finalized while sync is OFF must NOT replay when sync is enabled later.
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "old_final".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "古い".into(),
+            translated_text: "旧字幕".into(),
+            is_final: true,
+        },
+    );
+    assert!(pool_rx.try_recv().is_err());
+
+    // 2) Enable sync -> sends SetTranslateSync(true) only, no replay of old_final.
+    m.handle_command(TranslateCommand::SetSyncToOsc(true));
+    assert!(matches!(
+        pool_rx.try_recv(),
+        Ok(ChatboxPoolMsg::SetTranslateSync(true))
+    ));
+    assert!(pool_rx.try_recv().is_err());
+
+    // 3) Partial updates must NOT dispatch.
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "ja_1".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "こん".into(),
+            translated_text: "你".into(),
+            is_final: false,
+        },
+    );
+    assert!(pool_rx.try_recv().is_err());
+
+    // 4) Finalized foreign utterance dispatches translated_text only (once).
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "ja_1".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "こんにちは".into(),
+            translated_text: "你好".into(),
+            is_final: true,
+        },
+    );
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "ja_1".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "こんにちは".into(),
+            translated_text: "你好！".into(),
+            is_final: true,
+        },
+    );
+    assert!(matches!(
+        pool_rx.try_recv(),
+        Ok(ChatboxPoolMsg::TranslatePush(t)) if t == "你好"
+    ));
+    assert!(pool_rx.try_recv().is_err());
+
+    // 5) Mandarin skip (`single_line_original`) and empty translation fall back to original_text.
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "zh_1".into(),
+            speaker_id: "S2".into(),
+            source_lang: "zh".into(),
+            original_text: "今天天气不错".into(),
+            translated_text: "被改写的译文".into(),
+            is_final: true,
+        },
+    );
+    assert!(matches!(
+        pool_rx.try_recv(),
+        Ok(ChatboxPoolMsg::TranslatePush(t)) if t == "今天天气不错"
+    ));
+
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "en_empty".into(),
+            speaker_id: "S2".into(),
+            source_lang: "en".into(),
+            original_text: "Fallback line".into(),
+            translated_text: String::new(),
+            is_final: true,
+        },
+    );
+    assert!(matches!(
+        pool_rx.try_recv(),
+        Ok(ChatboxPoolMsg::TranslatePush(t)) if t == "Fallback line"
+    ));
+
+    // 6) Clear must NOT broadcast an aborted pending partial.
+    m.on_live_update(
+        1,
+        TranslateEvent {
+            utterance_id: "pending_clear".into(),
+            speaker_id: "S1".into(),
+            source_lang: "en".into(),
+            original_text: "Should not send".into(),
+            translated_text: "不该发送".into(),
+            is_final: false,
+        },
+    );
+    m.handle_command(TranslateCommand::Clear);
+    assert!(pool_rx.try_recv().is_err());
+
+    // 7) StopListening preserves sync_to_osc state (Option B) and does not send SetTranslateSync(false).
+    m.stop_listening();
+    assert!(m.sync_to_osc);
+    assert!(pool_rx.try_recv().is_err());
+}
+
+#[test]
+fn osc_sync_skips_aborted_partials_on_live_and_cascade_errors() {
+    use crate::chatbox_pool::ChatboxPoolMsg;
+
+    // LiveTranslate: session error promotes pending subtitle for display without sending to OSC.
+    let mut live = manager(TranslateMode::LiveTranslate);
+    let (live_pool_tx, mut live_pool_rx) = mpsc::unbounded_channel();
+    live.chatbox_tx = Some(live_pool_tx);
+    live.handle_command(TranslateCommand::SetSyncToOsc(true));
+    assert!(matches!(
+        live_pool_rx.try_recv(),
+        Ok(ChatboxPoolMsg::SetTranslateSync(true))
+    ));
+    live.live.active = Some(Stream {
+        session_id: 1,
+        audio_tx: crate::provider_audio::ProviderAudioTx::new(mpsc::channel(4).0, "Live", 1),
+        cancel_tx: watch::channel(false).0,
+        connected_since: None,
+    });
+    live.next_session_id = 1;
+    send(
+        &mut live,
+        1,
+        Event::Update(TranslateEvent {
+            utterance_id: "u1".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "途中".into(),
+            translated_text: "说到一半".into(),
+            is_final: false,
+        }),
+    );
+    assert!(live_pool_rx.try_recv().is_err());
+    send(
+        &mut live,
+        1,
+        Event::Error(SpeechError::Protocol("disconnected".into())),
+    );
+    assert!(live.subtitles.entries()[0].is_final);
+    assert!(live_pool_rx.try_recv().is_err());
+
+    // Cascade: ASR stream error finalizes untranslated partial without sending to OSC.
+    let mut cas = manager(TranslateMode::CascadeAsrMt);
+    let (cas_pool_tx, mut cas_pool_rx) = mpsc::unbounded_channel();
+    cas.chatbox_tx = Some(cas_pool_tx);
+    cas.handle_command(TranslateCommand::SetSyncToOsc(true));
+    assert!(matches!(
+        cas_pool_rx.try_recv(),
+        Ok(ChatboxPoolMsg::SetTranslateSync(true))
+    ));
+    cas.cascade.active = Some(Stream {
+        session_id: 1,
+        audio_tx: crate::provider_audio::ProviderAudioTx::new(mpsc::channel(4).0, "Cas", 1),
+        cancel_tx: watch::channel(false).0,
+        connected_since: None,
+    });
+    cas.next_session_id = 1;
+    send(
+        &mut cas,
+        1,
+        Event::Transcript(SttEvent {
+            sentence_id: "s1".into(),
+            text: "untranslated half".into(),
+            is_final: false,
+        }),
+    );
+    assert!(cas_pool_rx.try_recv().is_err());
+    send(
+        &mut cas,
+        1,
+        Event::Error(SpeechError::Protocol("asr dropped".into())),
+    );
+    assert!(cas.subtitles.entries()[0].is_final);
+    assert!(cas_pool_rx.try_recv().is_err());
+}
+
+#[test]
+fn osc_sync_skips_failed_cascade_mt_entries() {
+    use crate::chatbox_pool::ChatboxPoolMsg;
+
+    let mut cas = manager(TranslateMode::CascadeAsrMt);
+    let (pool_tx, mut pool_rx) = mpsc::unbounded_channel();
+    cas.chatbox_tx = Some(pool_tx);
+    cas.handle_command(TranslateCommand::SetSyncToOsc(true));
+    assert!(matches!(
+        pool_rx.try_recv(),
+        Ok(ChatboxPoolMsg::SetTranslateSync(true))
+    ));
+
+    // 1) Transient MT error after receiving a partial SSE Delta: entry is finalized locally
+    // with the partial text preserved, and MUST NOT be sent to OSC.
+    cas.subtitles.upsert(
+        TranslateEvent {
+            utterance_id: "cas_1_transient".into(),
+            speaker_id: "S1".into(),
+            source_lang: "ja".into(),
+            original_text: "こんばんは".into(),
+            translated_text: String::new(),
+            is_final: false,
+        },
+        true,
+        "zh",
+    );
+    cas.handle_cascade_mt_msg(CascadeTranslationMsg::Delta {
+        generation: cas.generation,
+        utterance_id: "cas_1_transient".into(),
+        translated_text: "晚上".into(),
+    });
+    assert!(pool_rx.try_recv().is_err());
+
+    cas.handle_cascade_mt_msg(CascadeTranslationMsg::Error {
+        generation: cas.generation,
+        utterance_id: "cas_1_transient".into(),
+        err: SpeechError::Connection("timeout".into()),
+    });
+    assert!(cas.subtitles.entries()[0].is_final);
+    assert_eq!(cas.subtitles.entries()[0].translated_text, "晚上");
+    assert!(pool_rx.try_recv().is_err());
+
+    // 2) Fatal MT error with no prior Delta + another pending utterance: both are finalized
+    // locally for HUD display and NEITHER is sent to OSC.
+    cas.subtitles.upsert(
+        TranslateEvent {
+            utterance_id: "cas_1_fatal".into(),
+            speaker_id: "S1".into(),
+            source_lang: "en".into(),
+            original_text: "Hello there".into(),
+            translated_text: String::new(),
+            is_final: false,
+        },
+        true,
+        "zh",
+    );
+    cas.subtitles.upsert(
+        TranslateEvent {
+            utterance_id: "cas_1_pending".into(),
+            speaker_id: "S2".into(),
+            source_lang: "en".into(),
+            original_text: "Still speaking".into(),
+            translated_text: String::new(),
+            is_final: false,
+        },
+        true,
+        "zh",
+    );
+    cas.handle_cascade_mt_msg(CascadeTranslationMsg::Error {
+        generation: cas.generation,
+        utterance_id: "cas_1_fatal".into(),
+        err: SpeechError::AuthFailed {
+            code: "401".into(),
+            message: "invalid api key".into(),
+        },
+    });
+    assert!(cas.subtitles.entries()[1].is_final);
+    assert!(cas.subtitles.entries()[2].is_final);
+    assert_eq!(cas.subtitles.entries()[1].original_text, "Hello there");
+    assert_eq!(cas.subtitles.entries()[2].original_text, "Still speaking");
+    assert!(pool_rx.try_recv().is_err());
 }

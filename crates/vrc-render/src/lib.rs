@@ -735,18 +735,18 @@ mod tests {
         assert!(sw_narrow < sw && sw_narrow > 100.0);
         assert!((speak.ui.get_header_drag_x() + sw_narrow - speak.ui.get_lock_btn_x()).abs() <= 1.0);
 
-        // 2. TranslateHud: drag zone stops cleanly before the leftmost action button ("原文").
+        // 2. TranslateHud: drag zone stops cleanly before the leftmost action button ("锁定").
         let mut tr = TranslateHudHost::new(960, 540).expect("create TranslateHudHost");
         let _ = tr.surface.render_if_needed();
         let tr_drag_hits = Rc::new(Cell::new(0u32));
-        let tr_orig_hits = Rc::new(Cell::new(0u32));
+        let tr_lock_hits = Rc::new(Cell::new(0u32));
         {
             let d = Rc::clone(&tr_drag_hits);
             tr.ui.on_drag_surface_pressed(move || d.set(d.get() + 1));
         }
         {
-            let o = Rc::clone(&tr_orig_hits);
-            tr.ui.on_toggle_show_original(move || o.set(o.get() + 1));
+            let l = Rc::clone(&tr_lock_hits);
+            tr.ui.on_toggle_lock(move || l.set(l.get() + 1));
         }
 
         let tx = tr.ui.get_header_drag_x();
@@ -756,19 +756,19 @@ mod tests {
         let t_mid_y = ty + th * 0.5;
         assert!(tw > 200.0 && th >= 40.0, "Translate header drag rect invalid: ({tx}, {ty}, {tw}, {th})");
 
-        // 2px inside right edge -> drags window, does NOT toggle "原文".
+        // 2px inside right edge -> drags window, does NOT toggle "锁定".
         tr.surface.inject_pointer_moved(tx + tw - 2.0, t_mid_y);
         tr.surface.inject_pointer_pressed(tx + tw - 2.0, t_mid_y);
         tr.surface.inject_pointer_released(tx + tw - 2.0, t_mid_y);
         assert_eq!(tr_drag_hits.get(), 1);
-        assert_eq!(tr_orig_hits.get(), 0);
+        assert_eq!(tr_lock_hits.get(), 0);
 
-        // 2px past right edge -> toggles "原文", does NOT drag window.
+        // 2px past right edge -> toggles "锁定", does NOT drag window.
         tr.surface.inject_pointer_moved(tx + tw + 2.0, t_mid_y);
         tr.surface.inject_pointer_pressed(tx + tw + 2.0, t_mid_y);
         tr.surface.inject_pointer_released(tx + tw + 2.0, t_mid_y);
         assert_eq!(tr_drag_hits.get(), 1);
-        assert_eq!(tr_orig_hits.get(), 1);
+        assert_eq!(tr_lock_hits.get(), 1);
     }
 
     #[test]
@@ -1160,9 +1160,9 @@ mod tests {
         );
 
         // 5) Clicking the floating jump-to-bottom button resets scroll_from_bottom to 0 without dragging.
-        // Viewport bottom is ~510px (540 - 10 padding - ~20 footer); button sits at bottom-right (x≈870, y≈478).
+        // Viewport bottom sits above the 40px bottom action bar + footer (~456px); pill sits at y≈414..446.
         let mut jumped = false;
-        for y in (455..=505).step_by(5) {
+        for y in (400..=455).step_by(5) {
             let drag_before_step = drag_hits.get();
             host.surface.inject_pointer_moved(870.0, y as f32);
             host.surface.inject_pointer_pressed(870.0, y as f32);

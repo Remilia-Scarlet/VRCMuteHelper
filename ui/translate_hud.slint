@@ -21,7 +21,7 @@ export component TranslateHud inherits Window {
     in property <bool> local-model-loading: false;
     property <string> display-status-text: root.local-model-loading ? "本地模型加载中" : root.status-text;
     in property <string> error-detail: "";
-    in property <bool> show-original: true;
+    in property <bool> sync-to-osc: false;
     in property <bool> locked: false;
     in property <bool> resize-highlight: false;
     in property <[SubtitleItem]> items: [];
@@ -39,7 +39,7 @@ export component TranslateHud inherits Window {
 
     callback close-clicked;
     callback toggle-lock;
-    callback toggle-show-original;
+    callback toggle-sync-to-osc;
     callback clear-clicked;
     callback history-clicked;
     callback settings-clicked;
@@ -90,6 +90,7 @@ export component TranslateHud inherits Window {
                     alignment: space-between;
 
                     HorizontalLayout {
+                        horizontal-stretch: 1;
                         spacing: 10px;
                         alignment: start;
 
@@ -106,6 +107,8 @@ export component TranslateHud inherits Window {
                         }
 
                         Text {
+                            horizontal-stretch: 1;
+                            min-width: 60px;
                             text: root.source-label != ""
                                 ? ("Translate 窗口 · " + root.display-status-text + " · " + root.source-label)
                                 : ("Translate 窗口 · " + root.display-status-text);
@@ -120,53 +123,6 @@ export component TranslateHud inherits Window {
                     header-actions := HorizontalLayout {
                         spacing: 8px;
                         alignment: end;
-
-                        Rectangle {
-                            width: 66px;
-                            height: 34px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 9px;
-                            background: root.show-original
-                                ? (orig-touch.has-hover ? #285778 : #1e425c)
-                                : (orig-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
-                            border-width: 1px;
-                            border-color: orig-touch.has-hover || root.show-original ? Theme.border-active : Theme.border-color;
-                            orig-touch := TouchArea {
-                                clicked => { root.toggle-show-original(); }
-                            }
-                            Text {
-                                text: "原文";
-                                color: root.show-original ? #7dd3fc : Theme.text-secondary;
-                                font-size: 15px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Rectangle {
-                            width: 66px;
-                            height: 34px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 9px;
-                            background: clr-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
-                            border-width: 1px;
-                            border-color: clr-touch.has-hover ? Theme.border-active : Theme.border-color;
-                            clr-touch := TouchArea {
-                                clicked => {
-                                    root.scroll-from-bottom = 0px;
-                                    root.clear-clicked();
-                                }
-                            }
-                            Text {
-                                text: "清空";
-                                color: Theme.text-primary;
-                                font-size: 15px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
 
                         lock-btn := Rectangle {
                             width: 66px;
@@ -225,27 +181,6 @@ export component TranslateHud inherits Window {
                             }
                             Text {
                                 text: "设置";
-                                color: Theme.text-primary;
-                                font-size: 15px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Rectangle {
-                            width: 66px;
-                            height: 34px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 9px;
-                            background: close-touch.has-hover ? Theme.accent-danger-hover : Theme.accent-danger;
-                            border-width: 1px;
-                            border-color: close-touch.has-hover ? #fda4af : #f43f5e88;
-                            close-touch := TouchArea {
-                                clicked => { root.close-clicked(); }
-                            }
-                            Text {
-                                text: "关闭";
                                 color: Theme.text-primary;
                                 font-size: 15px;
                                 font-weight: 600;
@@ -380,7 +315,7 @@ export component TranslateHud inherits Window {
                                     wrap: word-wrap;
                                 }
 
-                                if root.show-original && item.original-text != "" && (item.translated-text != "" || !item.is-final) : Text {
+                                if item.original-text != "" && (item.translated-text != "" || !item.is-final) : Text {
                                     text: item.original-text;
                                     color: Theme.text-secondary;
                                     font-size: 22px;
@@ -488,6 +423,122 @@ export component TranslateHud inherits Window {
                             color: #e0f2fe;
                             font-size: 13px;
                             font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // Bottom action bar: OSC sync toggle on the left, reserved flexible space, Clear/Close on the right.
+            HorizontalLayout {
+                height: 40px;
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Rectangle {
+                        height: 40px;
+                        border-radius: 9px;
+                        background: root.sync-to-osc
+                            ? (osc-touch.has-hover ? #38bdf838 : #38bdf824)
+                            : (osc-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral);
+                        border-width: 1px;
+                        border-color: root.sync-to-osc || osc-touch.has-hover
+                            ? Theme.border-active
+                            : Theme.border-color;
+
+                        osc-touch := TouchArea {
+                            clicked => { root.toggle-sync-to-osc(); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 14px;
+                            spacing: 7px;
+                            alignment: center;
+
+                            Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: root.sync-to-osc ? Theme.accent-primary : #0d1320;
+                                border-width: 1.5px;
+                                border-color: root.sync-to-osc ? Theme.accent-primary : #64748b;
+
+                                if root.sync-to-osc : Path {
+                                    x: 2px;
+                                    y: 2px;
+                                    width: 12px;
+                                    height: 12px;
+                                    viewbox-x: 0;
+                                    viewbox-y: 0;
+                                    viewbox-width: 16;
+                                    viewbox-height: 16;
+                                    stroke: #09101a;
+                                    stroke-width: 2.4px;
+                                    fill: transparent;
+                                    commands: "M 3 8.5 L 6.5 12 L 13 4.5";
+                                }
+                            }
+
+                            Text {
+                                text: "同步发送到OSC";
+                                color: root.sync-to-osc ? #e0f2fe : Theme.text-primary;
+                                font-size: 15px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    Rectangle {
+                        width: 84px;
+                        height: 40px;
+                        border-radius: 9px;
+                        background: clr-touch.has-hover ? Theme.accent-neutral-hover : Theme.accent-neutral;
+                        border-width: 1px;
+                        border-color: clr-touch.has-hover ? Theme.border-active : Theme.border-color;
+                        clr-touch := TouchArea {
+                            clicked => {
+                                root.scroll-from-bottom = 0px;
+                                root.clear-clicked();
+                            }
+                        }
+                        Text {
+                            text: "清空";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 84px;
+                        height: 40px;
+                        border-radius: 9px;
+                        background: close-touch.has-hover ? Theme.accent-danger-hover : Theme.accent-danger;
+                        border-width: 1px;
+                        border-color: close-touch.has-hover ? #fda4af : #f43f5e88;
+                        close-touch := TouchArea {
+                            clicked => { root.close-clicked(); }
+                        }
+                        Text {
+                            text: "关闭";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
                             vertical-alignment: center;
                         }
                     }

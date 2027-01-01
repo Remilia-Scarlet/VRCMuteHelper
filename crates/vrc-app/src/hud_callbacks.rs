@@ -189,13 +189,13 @@ pub(crate) fn bind_hud_callbacks(
     }
     {
         let ui_weak = translate_hud.ui.as_weak();
-        let save = config_save.clone();
-        translate_hud.ui.on_toggle_show_original(move || {
-            info!("Slint callback fired: TranslateHud::toggle_show_original");
+        let tr_cmd_tx = translate_ctrl.command_sender();
+        translate_hud.ui.on_toggle_sync_to_osc(move || {
+            info!("Slint callback fired: TranslateHud::toggle_sync_to_osc");
             if let Some(ui) = ui_weak.upgrade() {
-                let next = !ui.get_show_original();
-                ui.set_show_original(next);
-                save.edit(|cfg| cfg.translate_provider.show_original_text = next);
+                let next = !ui.get_sync_to_osc();
+                ui.set_sync_to_osc(next);
+                let _ = tr_cmd_tx.send(TranslateCommand::SetSyncToOsc(next));
             }
         });
     }

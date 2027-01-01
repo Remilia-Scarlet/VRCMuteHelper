@@ -86,11 +86,36 @@ impl OscClient {
     }
 
     /// Send a single chatbox message immediately (`/chatbox/input`, `[String, Bool(true)]`).
+    ///
+    /// Uses VRChat's 2-argument form which plays the default notification sound effect.
     pub fn send_chatbox_input(&mut self, text: &str, immediate: bool) -> Result<(), OscError> {
         let packet = encode_chatbox_input(text, immediate)?;
         self.send_raw(&packet)?;
         self.last_sent_at = Some(Instant::now());
         debug!(target = %self.target_addr(), chars = text.chars().count(), immediate, "Sent OSC /chatbox/input");
+        Ok(())
+    }
+
+    /// Send a single chatbox message with explicit notification sound control
+    /// (`/chatbox/input`, `[String, Bool(immediate), Bool(play_sfx)]`).
+    ///
+    /// Pass `play_sfx = false` to update or clear the bubble silently without chiming.
+    pub fn send_chatbox_input_with_sfx(
+        &mut self,
+        text: &str,
+        immediate: bool,
+        play_sfx: bool,
+    ) -> Result<(), OscError> {
+        let packet = encode_chatbox_input_with_sfx(text, immediate, play_sfx)?;
+        self.send_raw(&packet)?;
+        self.last_sent_at = Some(Instant::now());
+        debug!(
+            target = %self.target_addr(),
+            chars = text.chars().count(),
+            immediate,
+            play_sfx,
+            "Sent OSC /chatbox/input (with sfx flag)"
+        );
         Ok(())
     }
 
@@ -123,6 +148,25 @@ pub fn encode_chatbox_input(text: &str, immediate: bool) -> Result<Vec<u8>, OscE
     Ok(encoder::encode(&msg)?)
 }
 
+/// Encode a VRChat `/chatbox/input` OSC UDP packet with `(text, immediate, play_sfx)` arguments.
+///
+/// VRChat treats the third boolean as whether to play the chatbox notification sound.
+pub fn encode_chatbox_input_with_sfx(
+    text: &str,
+    immediate: bool,
+    play_sfx: bool,
+) -> Result<Vec<u8>, OscError> {
+    let msg = OscPacket::Message(OscMessage {
+        addr: "/chatbox/input".to_string(),
+        args: vec![
+            OscType::String(text.to_string()),
+            OscType::Bool(immediate),
+            OscType::Bool(play_sfx),
+        ],
+    });
+    Ok(encoder::encode(&msg)?)
+}
+
 /// Encode a VRChat `/chatbox/typing` OSC UDP packet with a single boolean typing flag.
 pub fn encode_chatbox_typing(typing: bool) -> Result<Vec<u8>, OscError> {
     let msg = OscPacket::Message(OscMessage {
@@ -148,6 +192,43 @@ mod tests {
                     vec![
                         OscType::String("你好 VRChat".to_string()),
                         OscType::Bool(true)
+                    ]
+                );
+            }
+            _ => panic!("expected OscPacket::Message"),
+        }
+    }
+
+    #[test]
+    fn encode_and_decode_chatbox_input_with_sfx() {
+        let bytes = encode_chatbox_input_with_sfx("こんにちは", true, false).expect("encode");
+        let (_, packet) = rosc::decoder::decode_udp(&bytes).expect("decode");
+        match packet {
+            OscPacket::Message(msg) => {
+                assert_eq!(msg.addr, "/chatbox/input");
+                assert_eq!(
+                    msg.args,
+                    vec![
+                        OscType::String("こんにちは".to_string()),
+                        OscType::Bool(true),
+                        OscType::Bool(false),
+                    ]
+                );
+            }
+            _ => panic!("expected OscPacket::Message"),
+        }
+
+        let clear_bytes = encode_chatbox_input_with_sfx("", true, false).expect("encode clear");
+        let (_, clear_packet) = rosc::decoder::decode_udp(&clear_bytes).expect("decode clear");
+        match clear_packet {
+            OscPacket::Message(msg) => {
+                assert_eq!(msg.addr, "/chatbox/input");
+                assert_eq!(
+                    msg.args,
+                    vec![
+                        OscType::String(String::new()),
+                        OscType::Bool(true),
+                        OscType::Bool(false),
                     ]
                 );
             }

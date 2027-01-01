@@ -254,7 +254,6 @@ impl<'a> DesktopLoop<'a> {
                 SettingsAction::Change(change) => change.apply(
                     self.session.speak_ctrl,
                     self.session.translate_ctrl,
-                    &self.session.translate_hud,
                     &self.session.desktop_settings,
                 ),
                 SettingsAction::ToggleDesktopHud(hud) => match hud {

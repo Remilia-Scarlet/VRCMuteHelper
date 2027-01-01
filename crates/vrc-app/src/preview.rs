@@ -117,7 +117,7 @@ impl<'a> PreviewLoop<'a> {
         session
             .desktop_settings
             .set_banner("桌面 3D 预览已联动：调整坐标或保存 Key 将实时生效", 0);
-        let title = "VRCMuteHelper 桌面预览 | 左键统一交互（点按钮/拖空白/拉边缩放） · 滚轮远近 · [1]Speak [2]Translate [Space]+字幕 [O]原文 [R]重置";
+        let title = "VRCMuteHelper 桌面预览 | 左键统一交互（点按钮/拖空白/拉边缩放） · 滚轮远近 · [1]Speak [2]Translate [Space]+字幕 [R]重置";
         let window = win32_host::PreviewWindow::create(1280, 720, title)?;
         let (init_w, init_h) = window.client_size();
         let compositor = DesktopCompositor::new(init_w, init_h);
@@ -240,7 +240,6 @@ impl<'a> PreviewLoop<'a> {
                     change.apply(
                         self.session.speak_ctrl,
                         self.session.translate_ctrl,
-                        &self.session.translate_hud,
                         &self.session.desktop_settings,
                     );
                     self.scene_dirty = true;
@@ -381,21 +380,21 @@ impl<'a> PreviewLoop<'a> {
         if std::mem::take(&mut ev.push_subtitle) {
             let item = self.extra_samples[self.next_sample_idx % self.extra_samples.len()].clone();
             self.next_sample_idx += 1;
+            if self.session.translate_hud.ui.get_sync_to_osc() {
+                let text = if !item.translated_text.is_empty() {
+                    item.translated_text.to_string()
+                } else {
+                    item.original_text.to_string()
+                };
+                let _ = self
+                    .session
+                    .chatbox_pool
+                    .sender()
+                    .send(crate::chatbox_pool::ChatboxPoolMsg::TranslatePush(text));
+            }
             self.session.translate_ctrl.push_preview_sample(item);
             self.scene_dirty = true;
             info!("Preview appended sample subtitle");
-        }
-        if std::mem::take(&mut ev.toggle_original) {
-            let next = !self.session.translate_hud.ui.get_show_original();
-            self.session.translate_hud.ui.set_show_original(next);
-            self.session
-                .save
-                .edit(|cfg| cfg.translate_provider.show_original_text = next);
-            self.scene_dirty = true;
-            info!(
-                show_original = next,
-                "Preview toggled original text visibility"
-            );
         }
 
         if std::mem::take(&mut ev.reset_poses) {
@@ -469,15 +468,16 @@ impl<'a> PreviewLoop<'a> {
             cur_speak,
             self.vr_keyboard_open,
         );
-        if let Some(sent_text) = self.session.speak_ctrl.take_chatbox_sent() {
-            let count = sent_text.chars().count() as i32;
-            self.chatbox_preview.ui.set_message_text(sent_text.into());
-            self.chatbox_preview.ui.set_char_count(count);
-            self.chatbox_preview.ui.set_typing(false);
-            self.scene_dirty = true;
-        }
-        if let Some(typing) = self.session.speak_ctrl.take_chatbox_typing() {
-            self.chatbox_preview.ui.set_typing(typing);
+        if self.session.chatbox_pool.poll_events() {
+            if let Some(sent_text) = self.session.chatbox_pool.take_sent() {
+                let count = sent_text.chars().count() as i32;
+                self.chatbox_preview.ui.set_message_text(sent_text.into());
+                self.chatbox_preview.ui.set_char_count(count);
+                self.chatbox_preview.ui.set_typing(false);
+            }
+            if let Some(typing) = self.session.chatbox_pool.take_typing() {
+                self.chatbox_preview.ui.set_typing(typing);
+            }
             self.scene_dirty = true;
         }
         if let Some(snap) = self.session.speak_ctrl.take_usage_update() {

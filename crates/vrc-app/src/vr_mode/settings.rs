@@ -86,7 +86,6 @@ impl VrLoop<'_> {
             SettingsAction::Change(change) => change.apply(
                 self.speak_ctrl,
                 self.translate_ctrl,
-                &self.translate_hud,
                 &self.desktop_settings,
             ),
             SettingsAction::ToggleDesktopHud(_) => {

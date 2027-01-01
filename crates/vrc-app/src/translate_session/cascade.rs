@@ -202,6 +202,8 @@ impl TranslateSessionManager {
             }
         }
         if changed {
+            // Aborted ASR partials finalized on stream error must not broadcast untranslated text to OSC.
+            self.subtitles.mark_all_finals_osc_dispatched();
             self.publish_subtitles();
         }
     }
@@ -365,6 +367,8 @@ impl TranslateSessionManager {
                     .subtitles
                     .apply_translation_fill(&utterance_id, String::new(), true)
                 {
+                    // Failed MT (untranslated or partially streamed) must not broadcast to OSC.
+                    self.subtitles.mark_all_finals_osc_dispatched();
                     self.publish_subtitles();
                 }
                 if err.is_fatal() {
@@ -377,6 +381,8 @@ impl TranslateSessionManager {
                     self.cascade.cancel();
                     self.cancel_finishing();
                     if self.subtitles.finish_pending() {
+                        // Aborted partials promoted after a fatal MT error must not broadcast to OSC.
+                        self.subtitles.mark_all_finals_osc_dispatched();
                         self.publish_subtitles();
                     }
                     self.emit_status_with_detail(

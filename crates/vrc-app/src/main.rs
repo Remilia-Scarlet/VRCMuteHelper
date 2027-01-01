@@ -8,7 +8,7 @@
 //!
 //! Key supporting subsystems:
 //! - [`desktop_overlay`] / [`hud_layout`] / [`hud_callbacks`]: Desktop layered overlay host, HUD sizing, and shared Slint callbacks.
-//! - [`speak_session`] / [`translate_session`]: Async Speak and Translate audio/AI pipelines.
+//! - [`speak_session`] / [`translate_session`] / [`chatbox_pool`]: Async Speak/Translate pipelines and shared OSC Chatbox pool.
 //! - [`debug_audio`]: `--debug` per-session recognition audio WAV dumper.
 //! - [`speak_editor`] / [`speak_input`] / [`vr_keyboard`] / [`vr_ime_bridge`]: Draft editing and VR IME.
 //! - [`settings_desktop`] / [`settings_actions`] / [`config_save`]: Shared Settings UI and debounced persistence.
@@ -16,6 +16,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chatbox_pool;
 mod config_save;
 mod debug_audio;
 #[cfg(windows)]
@@ -47,6 +48,7 @@ mod hud_callbacks;
 mod vr_mode;
 
 use anyhow::Result;
+use chatbox_pool::ChatboxPoolHandle;
 use config_save::ConfigSave;
 use hud_callbacks::{bind_hud_callbacks, HudSignals};
 use hud_layout::{hud_pixel_size_for_pose, speak_pose_from_cfg, translate_pose_from_cfg};
@@ -75,6 +77,7 @@ struct UiSession<'a> {
     signals: HudSignals,
     speak_ctrl: &'a mut SpeakController,
     translate_ctrl: &'a mut TranslateController,
+    chatbox_pool: &'a mut ChatboxPoolHandle,
     local_lifecycle: LocalHudLifecycle,
     #[cfg(windows)]
     desktop_settings: DesktopSettingsHost,
@@ -152,17 +155,24 @@ fn main() -> Result<()> {
         .borrow_mut()
         .models
         .set_local_base_url(local_gateway.base_url());
+    let mut chatbox_pool = ChatboxPoolHandle::spawn(
+        config.borrow().osc.clone(),
+        runtime.handle(),
+        Some(history.clone()),
+        preview_mode,
+    );
     let mut speak = SpeakController::spawn(
         &config.borrow(),
         runtime.handle(),
         usage.clone(),
-        history.clone(),
+        chatbox_pool.sender(),
     );
     let mut translate = TranslateController::spawn(
         &config.borrow(),
         runtime.handle(),
         usage,
         history.clone(),
+        chatbox_pool.sender(),
         Rc::new(VecModel::default()),
     );
     let result = run_ui(
@@ -173,20 +183,22 @@ fn main() -> Result<()> {
         force_desktop_overlay,
         &mut speak,
         &mut translate,
+        &mut chatbox_pool,
         local_gateway.clone(),
         runtime.handle().clone(),
     );
-    // Stop both pipelines even when UI setup or a frame failed.
-    let (speak_result, translate_result) =
-        runtime.block_on(async {
-            let (s, t) = tokio::join!(speak.shutdown(), translate.shutdown());
-            local_gateway.shutdown().await;
-            (s, t)
-        });
+    // Stop both pipelines first, then shut down the shared OSC pool and local gateway.
+    let (speak_result, translate_result, pool_result) = runtime.block_on(async {
+        let (s, t) = tokio::join!(speak.shutdown(), translate.shutdown());
+        let p = chatbox_pool.shutdown().await;
+        local_gateway.shutdown().await;
+        (s, t, p)
+    });
     local_gateway.shutdown_blocking();
     result?;
     speak_result?;
     translate_result?;
+    pool_result?;
     Ok(())
 }
 
@@ -198,6 +210,7 @@ fn run_ui(
     force_desktop_overlay: bool,
     speak_ctrl: &mut SpeakController,
     translate_ctrl: &mut TranslateController,
+    chatbox_pool: &mut ChatboxPoolHandle,
     local_gateway: LocalGateway,
     tokio_handle: tokio::runtime::Handle,
 ) -> Result<()> {
@@ -228,9 +241,8 @@ fn run_ui(
         .set_locked(config.borrow().windows.speak.locked);
 
     let translate_hud = TranslateHudHost::new(initial_translate_w, initial_translate_h)?;
-    translate_hud
-        .ui
-        .set_show_original(config.borrow().translate_provider.show_original_text);
+    // Always start unchecked to prevent accidentally broadcasting others' speech on launch.
+    translate_hud.ui.set_sync_to_osc(false);
     translate_hud
         .ui
         .set_locked(config.borrow().windows.translate.locked);
@@ -270,6 +282,7 @@ fn run_ui(
         signals,
         speak_ctrl,
         translate_ctrl,
+        chatbox_pool,
         local_lifecycle,
         #[cfg(windows)]
         desktop_settings,
@@ -328,17 +341,23 @@ mod tests {
             30,
         );
         let runtime = tokio::runtime::Handle::current();
-        let speak = SpeakController::spawn(&cfg, &runtime, usage.clone(), history.clone());
-        let translate = TranslateController::spawn(&cfg, &runtime, usage, history, Rc::default());
+        let pool = ChatboxPoolHandle::spawn(cfg.osc.clone(), &runtime, None, false);
+        let speak = SpeakController::spawn(&cfg, &runtime, usage.clone(), pool.sender());
+        let translate =
+            TranslateController::spawn(&cfg, &runtime, usage, history, pool.sender(), Rc::default());
         let speak_tx = speak.command_sender();
         let translate_tx = translate.command_sender();
-        let (a, b) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(speak.shutdown(), translate.shutdown())
+        let pool_tx = pool.sender();
+        let (a, b, p) = tokio::time::timeout(Duration::from_secs(3), async {
+            let (a, b) = tokio::join!(speak.shutdown(), translate.shutdown());
+            let p = pool.shutdown().await;
+            (a, b, p)
         })
         .await
         .expect("controllers must not wait for UI senders to drop");
         a.unwrap();
         b.unwrap();
-        assert!(speak_tx.is_closed() && translate_tx.is_closed());
+        p.unwrap();
+        assert!(speak_tx.is_closed() && translate_tx.is_closed() && pool_tx.is_closed());
     }
 }

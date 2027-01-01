@@ -6,19 +6,17 @@ use std::sync::Arc;
 
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
-use vrc_core::{AppConfig, SharedHistoryStore, SharedUsageStore, UsageSnapshot};
+use vrc_core::{AppConfig, SharedUsageStore, UsageSnapshot};
 use vrc_render::{Model, ModelRc, SpeakHudHost, VecModel};
 use vrc_speech::{SpeechToTextProvider, build_stt_provider};
 
-use super::{
-    SpeakCommand, SpeakSessionManager, SpeakUiUpdate, WAVEFORM_BAR_COUNT, WaveformRing,
-    osc_sender::run_osc_sender,
-};
+use crate::chatbox_pool::ChatboxPoolMsg;
+
+use super::{SpeakCommand, SpeakSessionManager, SpeakUiUpdate, WAVEFORM_BAR_COUNT, WaveformRing};
 
 /// Main-thread handle bridging Slint `SpeakHudHost` with the background `tokio` Speak pipeline.
 pub struct SpeakController {
     session: tokio::task::JoinHandle<()>,
-    osc: tokio::task::JoinHandle<()>,
     cmd_tx: mpsc::UnboundedSender<SpeakCommand>,
     ui_rx: mpsc::UnboundedReceiver<SpeakUiUpdate>,
     wave_ring: WaveformRing,
@@ -26,8 +24,6 @@ pub struct SpeakController {
     ui_generation: u64,
     listening_requested: bool,
     pending_usage: Option<UsageSnapshot>,
-    pending_chatbox_sent: Option<String>,
-    pending_chatbox_typing: Option<bool>,
     pending_speech_chunks: Vec<(u64, String, bool)>,
     pending_retry_draft: Option<String>,
     pending_manual_translation: Option<String>,
@@ -40,15 +36,13 @@ impl SpeakController {
         cfg: &AppConfig,
         runtime: &TokioHandle,
         usage_store: SharedUsageStore,
-        history_store: SharedHistoryStore,
+        chatbox_tx: mpsc::UnboundedSender<ChatboxPoolMsg>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
-        let (osc_tx, osc_rx) = mpsc::unbounded_channel();
 
-        let osc_cfg = cfg.osc.clone();
-        let max_chars = osc_cfg.max_chars_per_message;
-        let auto_send = osc_cfg.auto_send;
+        let max_chars = cfg.osc.max_chars_per_message;
+        let auto_send = cfg.osc.auto_send;
         let audio_cfg = cfg.audio.clone();
         let speak_cfg = cfg.speak_provider.clone();
         let resolved_asr = cfg.models.active_speak_asr();
@@ -63,12 +57,6 @@ impl SpeakController {
             .map(|m| m.billing_key())
             .unwrap_or_else(|| speak_cfg.model.clone());
         let recognition = super::Recognition::new(provider, billing_model);
-        let osc = runtime.spawn(run_osc_sender(
-            osc_cfg,
-            osc_rx,
-            ui_tx.clone(),
-            Some(history_store),
-        ));
         let mut manager = SpeakSessionManager::new(
             audio_cfg,
             speak_cfg,
@@ -78,7 +66,7 @@ impl SpeakController {
             Some(usage_store),
             cmd_rx,
             ui_tx,
-            osc_tx,
+            chatbox_tx,
         );
         manager.translations.replace_model(resolved_mt.as_ref());
         let session = runtime.spawn(manager.run());
@@ -86,7 +74,6 @@ impl SpeakController {
         let wave_model = Rc::new(VecModel::from(vec![0.0f32; WAVEFORM_BAR_COUNT]));
         Self {
             session,
-            osc,
             cmd_tx,
             ui_rx,
             wave_ring: WaveformRing::default(),
@@ -94,8 +81,6 @@ impl SpeakController {
             ui_generation: 0,
             listening_requested: false,
             pending_usage: None,
-            pending_chatbox_sent: None,
-            pending_chatbox_typing: None,
             pending_speech_chunks: Vec::new(),
             pending_retry_draft: None,
             pending_manual_translation: None,
@@ -107,18 +92,6 @@ impl SpeakController {
     /// Take the latest live usage snapshot emitted since the last frame, if any.
     pub fn take_usage_update(&mut self) -> Option<UsageSnapshot> {
         self.pending_usage.take()
-    }
-
-    /// Take the latest OSC Chatbox message payload sent since the last frame (for `--preview` simulator).
-    #[cfg(windows)]
-    pub fn take_chatbox_sent(&mut self) -> Option<String> {
-        self.pending_chatbox_sent.take()
-    }
-
-    /// Take the latest OSC Chatbox typing indicator state since the last frame (for `--preview` simulator).
-    #[cfg(windows)]
-    pub fn take_chatbox_typing(&mut self) -> Option<bool> {
-        self.pending_chatbox_typing.take()
     }
 
     /// Drain pending fine-grained speech chunks emitted for desktop manual editable mode.
@@ -301,14 +274,6 @@ impl SpeakController {
                     self.retry_drafts.clear();
                     self.pending_retry_draft = None;
                 }
-                SpeakUiUpdate::ChatboxSent(text) => {
-                    self.pending_chatbox_sent = Some(text);
-                    changed = true;
-                }
-                SpeakUiUpdate::ChatboxTyping(typing) => {
-                    self.pending_chatbox_typing = Some(typing);
-                    changed = true;
-                }
                 SpeakUiUpdate::UsageUpdated(snap) => {
                     self.pending_usage = Some(snap);
                 }
@@ -335,8 +300,7 @@ impl SpeakController {
 
     pub async fn shutdown(self) -> Result<(), tokio::task::JoinError> {
         let _ = self.cmd_tx.send(SpeakCommand::Shutdown);
-        let (session, osc) = tokio::join!(self.session, self.osc);
-        session.and(osc)
+        self.session.await
     }
 }
 
@@ -373,10 +337,8 @@ mod tests {
             .build()
             .unwrap();
         let session = rt.spawn(async {});
-        let osc = rt.spawn(async {});
         let ctrl = SpeakController {
             session,
-            osc,
             cmd_tx,
             ui_rx,
             wave_ring: WaveformRing::default(),
@@ -384,8 +346,6 @@ mod tests {
             ui_generation: 0,
             listening_requested: true,
             pending_usage: None,
-            pending_chatbox_sent: None,
-            pending_chatbox_typing: None,
             pending_speech_chunks: Vec::new(),
             pending_retry_draft: None,
             pending_manual_translation: None,

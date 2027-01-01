@@ -1,5 +1,6 @@
 use super::tests::drain_sent;
 use super::*;
+use crate::chatbox_pool::{ChatboxPoolEvent, ChatboxPoolMsg, QueuedSpeakText, run_chatbox_pool};
 use crate::settings_actions::ModelChange;
 
 struct TestProvider;
@@ -25,7 +26,7 @@ impl SpeechToTextProvider for TestProvider {
 fn manager() -> (
     SpeakSessionManager,
     mpsc::UnboundedReceiver<SpeakUiUpdate>,
-    mpsc::UnboundedReceiver<OscTaskMsg>,
+    mpsc::UnboundedReceiver<ChatboxPoolMsg>,
 ) {
     let (_, cmd_rx) = mpsc::unbounded_channel();
     let (ui_tx, ui_rx) = mpsc::unbounded_channel();
@@ -421,7 +422,7 @@ fn translation_only_never_falls_back_and_restores_draft() {
             }
         }
         while let Ok(msg) = osc.try_recv() {
-            assert!(!matches!(msg, OscTaskMsg::SendText(_)), "{case}");
+            assert!(!matches!(msg, ChatboxPoolMsg::SpeakSend(_)), "{case}");
         }
         let mut status = None;
         let mut draft = None;
@@ -429,7 +430,6 @@ fn translation_only_never_falls_back_and_restores_draft() {
             match msg {
                 SpeakUiUpdate::Status { level, .. } => status = Some(level),
                 SpeakUiUpdate::Transcript { original_text, .. } => draft = Some(original_text),
-                SpeakUiUpdate::ChatboxSent(_) => panic!("false success: {case}"),
                 _ => {}
             }
         }
@@ -498,10 +498,14 @@ fn failed_write_does_not_replace_last_successful_utterance() {
     mgr.finish_send(None, "first", &[]);
     assert_eq!(drain_sent(&mut osc, &mut history), ["first"]);
     mgr.finish_send(None, "failed", &[]);
-    let OscTaskMsg::SendText(failed) = osc.try_recv().unwrap() else {
+    let ChatboxPoolMsg::SpeakSend(failed) = osc.try_recv().unwrap() else {
         panic!()
     };
-    assert!(failed.write_to(&mut history, |_| Err(())).is_err());
+    assert!(
+        failed
+            .write_to(history.pool_mut(), Instant::now(), |_| Err(()))
+            .is_err()
+    );
     mgr.finish_send(None, "last", &[]);
     assert_eq!(drain_sent(&mut osc, &mut history), ["first\nlast"]);
 }
@@ -527,7 +531,7 @@ fn reverse_translation_completion_preserves_confirmation_order_and_privacy() {
     }
     assert_eq!(
         drain_sent(&mut osc, &mut history),
-        ["1", "1\n2", "2\nthird"]
+        ["1", "1\n2", "1\n2\nthird"]
     );
 }
 
@@ -567,17 +571,31 @@ fn failed_auto_translation_does_not_consume_new_partial_or_join_next_auto_send()
 
 #[test]
 fn manual_confirmation_is_not_a_udp_success() {
-    let (mut mgr, mut ui, _osc) = manager();
+    let (mut mgr, _ui, mut osc) = manager();
     confirm(&mut mgr, "确认");
-    while let Ok(msg) = ui.try_recv() {
-        assert!(!matches!(msg, SpeakUiUpdate::ChatboxSent(_)));
+    let mut sends = Vec::new();
+    while let Ok(msg) = osc.try_recv() {
+        if let ChatboxPoolMsg::SpeakSend(item) = msg {
+            sends.push(item);
+        }
     }
+    assert_eq!(sends.len(), 1, "expected exactly one queued SpeakSend");
+    let item = sends.pop().unwrap();
+
+    // Cancelling before the pool dispatches must prevent any UDP write.
+    mgr.handle_clear();
+    let mut history = ChatboxHistoryMerger::new(144, CHATBOX_PREV_RETENTION);
+    let result: Result<Option<String>, ()> =
+        item.write_to(history.pool_mut(), Instant::now(), |_| {
+            panic!("cancelled confirmation must not write UDP");
+        });
+    assert!(matches!(result, Ok(None)));
 }
 
 #[tokio::test]
 async fn clear_or_close_cancels_cooldown_and_forgets_history() {
     for close in [false, true] {
-        let (mut mgr, mut ui, osc) = manager();
+        let (mut mgr, _ui, osc) = manager();
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let cfg = vrc_core::OscConfig {
             port: socket.local_addr().unwrap().port(),
@@ -585,7 +603,8 @@ async fn clear_or_close_cancels_cooldown_and_forgets_history() {
             send_typing_indicator: false,
             ..Default::default()
         };
-        let sender = tokio::spawn(osc_sender::run_osc_sender(cfg, osc, mgr.ui_tx.clone(), None));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let sender = tokio::spawn(run_chatbox_pool(cfg, osc, Some(ev_tx), None));
         confirm(&mut mgr, "first");
         confirm(&mut mgr, "cancel");
         confirm(&mut mgr, "also cancel");
@@ -612,8 +631,8 @@ async fn clear_or_close_cancels_cooldown_and_forgets_history() {
             vrc_core::osc::encode_chatbox_input("after", true).unwrap()
         );
         let mut sent = vec![];
-        while let Ok(msg) = ui.try_recv() {
-            if let SpeakUiUpdate::ChatboxSent(text) = msg {
+        while let Ok(msg) = ev_rx.try_recv() {
+            if let ChatboxPoolEvent::Sent(text) = msg {
                 sent.push(text);
             }
         }
@@ -1222,7 +1241,7 @@ async fn active_stt_error_clears_residual_partial_and_fatal_stops_typing() {
     assert!(!mgr.recognition.speech_open());
     let mut saw_typing_false = false;
     while let Ok(msg) = osc.try_recv() {
-        if matches!(msg, OscTaskMsg::Typing(false)) {
+        if matches!(msg, ChatboxPoolMsg::Typing(false)) {
             saw_typing_false = true;
         }
     }
@@ -1416,36 +1435,38 @@ async fn osc_sender_processes_typing_immediately_during_chatbox_cooldown() {
         ..vrc_core::OscConfig::default()
     };
     let (tx, rx) = mpsc::unbounded_channel();
-    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-    let handle = tokio::spawn(super::osc_sender::run_osc_sender(osc_cfg, rx, ui_tx, None));
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let handle = tokio::spawn(run_chatbox_pool(osc_cfg, rx, Some(ev_tx), None));
 
     let (_c1, rx1) = watch::channel(false);
     let (_c2, rx2) = watch::channel(false);
-    tx.send(OscTaskMsg::SendText(
-        super::osc_sender::QueuedText::for_test(ChatboxUtterance::new("First", &[]), rx1),
-    ))
+    tx.send(ChatboxPoolMsg::SpeakSend(QueuedSpeakText::for_test(
+        ChatboxUtterance::new("First", &[]),
+        rx1,
+    )))
     .unwrap();
     // Wait until First is sent (starts 1500ms cooldown).
-    let ev = tokio::time::timeout(Duration::from_secs(1), ui_rx.recv())
+    let ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(ev, SpeakUiUpdate::ChatboxSent(_)));
-    let _ = tokio::time::timeout(Duration::from_millis(200), ui_rx.recv()).await; // Typing(false)
+    assert!(matches!(ev, ChatboxPoolEvent::Sent(_)));
+    let _ = tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await; // Typing(false)
 
-    // Queue a second SendText (blocked by 1500ms cooldown) AND immediately send Typing(true).
-    tx.send(OscTaskMsg::SendText(
-        super::osc_sender::QueuedText::for_test(ChatboxUtterance::new("Second", &[]), rx2),
-    ))
+    // Queue a second SpeakSend (blocked by 1500ms cooldown) AND immediately send Typing(true).
+    tx.send(ChatboxPoolMsg::SpeakSend(QueuedSpeakText::for_test(
+        ChatboxUtterance::new("Second", &[]),
+        rx2,
+    )))
     .unwrap();
-    tx.send(OscTaskMsg::Typing(true)).unwrap();
+    tx.send(ChatboxPoolMsg::Typing(true)).unwrap();
 
     // Typing(true) MUST be processed promptly (< 300ms), NOT blocked behind the 1500ms cooldown.
-    let typing_ev = tokio::time::timeout(Duration::from_millis(300), ui_rx.recv())
+    let typing_ev = tokio::time::timeout(Duration::from_millis(300), ev_rx.recv())
         .await
         .expect("Typing(true) must not be blocked by chatbox send cooldown")
         .unwrap();
-    assert!(matches!(typing_ev, SpeakUiUpdate::ChatboxTyping(true)));
+    assert!(matches!(typing_ev, ChatboxPoolEvent::Typing(true)));
 
     drop(tx);
     handle.abort();

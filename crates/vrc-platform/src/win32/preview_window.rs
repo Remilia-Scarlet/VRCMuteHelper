@@ -49,7 +49,6 @@ pub enum PreviewRawEvent {
     ToggleSpeak,
     ToggleTranslate,
     PushSubtitle,
-    ToggleOriginal,
     ResetPoses,
 }
 
@@ -290,8 +289,6 @@ unsafe extern "system" fn wnd_proc(
                     s.events.push(PreviewRawEvent::ToggleTranslate);
                 } else if vk == VK_SPACE.0 || vk == 0xBB {
                     s.events.push(PreviewRawEvent::PushSubtitle);
-                } else if vk == b'O' as u16 {
-                    s.events.push(PreviewRawEvent::ToggleOriginal);
                 } else if vk == b'R' as u16 {
                     s.events.push(PreviewRawEvent::ResetPoses);
                 }

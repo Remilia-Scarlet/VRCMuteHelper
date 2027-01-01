@@ -4,17 +4,23 @@ use vrc_speech::SttEvent;
 
 // Simulate successful UDP writes. Unsent messages must not participate in merging.
 pub(super) fn drain_sent(
-    rx: &mut mpsc::UnboundedReceiver<OscTaskMsg>,
+    rx: &mut mpsc::UnboundedReceiver<ChatboxPoolMsg>,
     history: &mut ChatboxHistoryMerger,
 ) -> Vec<String> {
     let mut sent = Vec::new();
     while let Ok(msg) = rx.try_recv() {
         match msg {
-            OscTaskMsg::SendText(text) => {
-                sent.extend(text.write_to(history, |_| Ok::<_, ()>(())).unwrap());
+            ChatboxPoolMsg::SpeakSend(text) => {
+                sent.extend(
+                    text.write_to(history.pool_mut(), Instant::now(), |_| Ok::<_, ()>(()))
+                        .unwrap(),
+                );
             }
-            OscTaskMsg::Reset => history.clear(),
-            OscTaskMsg::Typing(_) => {}
+            ChatboxPoolMsg::SpeakReset => history.clear(),
+            ChatboxPoolMsg::Typing(_)
+            | ChatboxPoolMsg::TranslatePush(_)
+            | ChatboxPoolMsg::SetTranslateSync(_)
+            | ChatboxPoolMsg::Shutdown => {}
         }
     }
     sent
@@ -268,7 +274,7 @@ async fn exceeding_max_chars_truncates_and_stops_recognition() {
 }
 
 #[test]
-fn chatbox_merger_keeps_two_sentences_within_10s_and_respects_char_limit() {
+fn chatbox_merger_packs_sentences_within_10s_and_respects_char_limit() {
     let mut merger = ChatboxHistoryMerger::new(20, CHATBOX_PREV_RETENTION);
     let t0 = Instant::now();
 
@@ -285,11 +291,11 @@ fn chatbox_merger_keeps_two_sentences_within_10s_and_respects_char_limit() {
         Some("第一句很长的话。\n嗯。")
     );
 
-    // 3rd utterance within 10s -> keeps ONLY 2nd + 3rd, never 3 lines!
+    // 3rd utterance within 10s -> keeps all 3 lines while within 20 chars (8 + 1 + 2 + 1 + 3 = 15 <= 20)
     let t2 = t1 + Duration::from_secs(3);
     assert_eq!(
         merger.compose_at("走吧。", t2).as_deref(),
-        Some("嗯。\n走吧。")
+        Some("第一句很长的话。\n嗯。\n走吧。")
     );
 
     // Exceeding 20 chars when merged (3 + 1 + 17 = 21 > 20) -> sends new utterance alone!
@@ -313,7 +319,7 @@ fn chatbox_merger_keeps_two_sentences_within_10s_and_respects_char_limit() {
 }
 
 #[tokio::test]
-async fn auto_send_and_manual_send_share_two_sentence_merge_rule() {
+async fn auto_send_and_manual_send_share_pool_merge_rule() {
     struct DummyProvider;
     #[async_trait::async_trait]
     impl SpeechToTextProvider for DummyProvider {
@@ -388,12 +394,15 @@ async fn auto_send_and_manual_send_share_two_sentence_merge_rule() {
         ["今天天气真不错。\n嗯。"]
     );
 
-    // Manual send right after -> shares the exact same rule (merges with "嗯。")
+    // Manual send right after -> shares the exact same pool packing rule (keeps all 3 lines within 144 chars)
     mgr.capture.simulate(None);
     mgr.preview.transcript.set_final_exact("去拍照吧。".into());
     mgr.handle_send_text("去拍照吧。".into());
     let sent_texts = drain_sent(&mut osc_rx, &mut history);
-    assert_eq!(sent_texts, vec!["嗯。\n去拍照吧。".to_string()]);
+    assert_eq!(
+        sent_texts,
+        vec!["今天天气真不错。\n嗯。\n去拍照吧。".to_string()]
+    );
 }
 
 #[tokio::test]
@@ -969,10 +978,10 @@ async fn desktop_manual_mode_auto_debounce_and_cached_send_reuse_translations() 
 
 #[tokio::test(start_paused = true)]
 async fn draft_typing_aggregates_with_speech_and_expires_after_idle() {
-    fn drain_typing(rx: &mut mpsc::UnboundedReceiver<OscTaskMsg>) -> Vec<bool> {
+    fn drain_typing(rx: &mut mpsc::UnboundedReceiver<ChatboxPoolMsg>) -> Vec<bool> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            if let OscTaskMsg::Typing(v) = msg {
+            if let ChatboxPoolMsg::Typing(v) = msg {
                 out.push(v);
             }
         }

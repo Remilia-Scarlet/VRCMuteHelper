@@ -1243,7 +1243,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 host.ui.set_status_level(1);
             }
             host.ui.set_source_label("VRChat.exe".into());
-            host.ui.set_show_original(true);
+            host.ui.set_sync_to_osc(false);
             if name == "translate_hud_tip2" {
                 host.ui.set_footer_hint_index(1);
             }
@@ -1284,7 +1284,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.ui.set_status_text("识别中".into());
             host.ui.set_status_level(1);
             host.ui.set_source_label("VRChat.exe".into());
-            host.ui.set_show_original(true);
+            host.ui.set_sync_to_osc(true);
             host.ui.set_footer_hint_index(1);
             let items = Rc::new(VecModel::from(vec![
                 SubtitleItem {
@@ -1323,7 +1323,7 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
             host.ui.set_status_text("监听中(级联)".into());
             host.ui.set_status_level(1);
             host.ui.set_source_label("VRChat.exe".into());
-            host.ui.set_show_original(true);
+            host.ui.set_sync_to_osc(true);
             let sample_pairs = [
                 ("S1", (0x38, 0xbd, 0xf8), "ja", "こんばんは！今日は人が多いですね。", "晚上好！今天人好多啊。"),
                 ("S2", (0xfb, 0x92, 0x3c), "en", "Yeah, the weekend lobby is always packed.", "是啊，周末大厅总是人山人海的。"),

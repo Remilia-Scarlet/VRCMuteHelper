@@ -16,7 +16,6 @@ pub struct WindowEvents {
     pub toggle_speak: bool,
     pub toggle_translate: bool,
     pub push_subtitle: bool,
-    pub toggle_original: bool,
     pub reset_poses: bool,
     pub needs_repaint: bool,
     pub ime_focus_passthrough: bool,
@@ -32,7 +31,6 @@ impl WindowEvents {
             toggle_speak: false,
             toggle_translate: false,
             push_subtitle: false,
-            toggle_original: false,
             reset_poses: false,
             needs_repaint: true,
             ime_focus_passthrough: false,
@@ -94,7 +92,6 @@ impl PreviewWindow {
                 PreviewRawEvent::ToggleSpeak => self.state.toggle_speak = true,
                 PreviewRawEvent::ToggleTranslate => self.state.toggle_translate = true,
                 PreviewRawEvent::PushSubtitle => self.state.push_subtitle = true,
-                PreviewRawEvent::ToggleOriginal => self.state.toggle_original = true,
                 PreviewRawEvent::ResetPoses => self.state.reset_poses = true,
             }
         }

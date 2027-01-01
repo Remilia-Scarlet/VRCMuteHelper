@@ -5,7 +5,6 @@ use vrc_core::{
     AppConfig, AudioConfig, DesktopEditTranslateMode, ModelProtocol, ModelRegistry, ProviderPreset,
     ResolvedModel, SpeakProviderConfig, TranslateCaptureMode, TranslateMode, TranslateProviderConfig,
 };
-use vrc_render::TranslateHudHost;
 
 use crate::settings_desktop::DesktopSettingsHost;
 use crate::speak_session::{SpeakCommand, SpeakController};
@@ -174,7 +173,6 @@ pub(crate) enum SettingsChange {
 struct Effect {
     persist: bool,
     banner_message: Option<&'static str>,
-    show_original: Option<bool>,
     delivered: bool,
 }
 
@@ -210,7 +208,6 @@ impl SettingsChange {
         let mut effect = Effect {
             persist: false,
             banner_message: None,
-            show_original: None,
             delivered: true,
         };
         match self {
@@ -224,7 +221,6 @@ impl SettingsChange {
                 local_asr_pseudo_streaming,
                 banner_message,
             } => {
-                effect.show_original = Some(translate.show_original_text);
                 if asr_change != ModelChange::Unchanged || mt_change != ModelChange::Unchanged {
                     effect.delivered = speak_tx
                         .send(SpeakCommand::UpdateModels {
@@ -282,18 +278,14 @@ impl SettingsChange {
         effect
     }
 
-    /// Dispatch this change to Speak/Translate controllers, update HUD visibility flags, and persist config.
+    /// Dispatch this change to Speak/Translate controllers and persist config.
     pub fn apply(
         self,
         speak: &SpeakController,
         translate: &TranslateController,
-        hud: &TranslateHudHost,
         settings: &DesktopSettingsHost,
     ) {
         let effect = self.dispatch(&speak.command_sender(), &translate.command_sender());
-        if let Some(show) = effect.show_original {
-            hud.ui.set_show_original(show);
-        }
         if effect.persist {
             if !settings.persist_and_maybe_report(effect.banner_message) {
                 return;
@@ -321,12 +313,10 @@ mod tests {
         let mut cfg = AppConfig::default();
         let before = ActiveModels::capture(&cfg);
         cfg.models.bailian_mut().unwrap().api_key = "test".into();
-        cfg.translate_provider.show_original_text = false;
         let effect = before
             .saved(&cfg, Some("模型与翻译配置已保存并下发"))
             .dispatch(&s, &t);
         assert!(effect.delivered && effect.persist && effect.banner_message.is_some());
-        assert_eq!(effect.show_original, Some(false));
         assert!(matches!(
             sr.try_recv(),
             Ok(SpeakCommand::UpdateModels { asr: Some(asr), .. }) if asr.api_key == "test"

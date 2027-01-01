@@ -15,6 +15,7 @@ mod subtitle;
 #[cfg(test)]
 mod tests;
 
+use crate::chatbox_pool::ChatboxPoolMsg;
 use crate::session_common::{ReconnectState, retry_detail, wait_deadline};
 use cascade::CascadeState;
 pub use controller::TranslateController;
@@ -41,6 +42,7 @@ pub enum TranslateCommand {
     StartListening,
     StopListening,
     Clear,
+    SetSyncToOsc(bool),
     UpdateModels {
         translate: TranslateProviderConfig,
         /// Refresh labels for future requests without retiring the active stream.
@@ -81,6 +83,8 @@ pub struct TranslateSessionManager {
     translate_cfg: TranslateProviderConfig,
     usage_store: SharedUsageStore,
     history_store: Option<SharedHistoryStore>,
+    chatbox_tx: Option<mpsc::UnboundedSender<ChatboxPoolMsg>>,
+    sync_to_osc: bool,
     providers: Providers,
     live: LiveState,
     cascade: CascadeState,
@@ -114,6 +118,7 @@ impl TranslateSessionManager {
         max_entries: usize,
         usage_store: SharedUsageStore,
         history_store: Option<SharedHistoryStore>,
+        chatbox_tx: Option<mpsc::UnboundedSender<ChatboxPoolMsg>>,
         providers: Providers,
         cmd_rx: mpsc::UnboundedReceiver<TranslateCommand>,
         ui_tx: mpsc::UnboundedSender<TranslateUiUpdate>,
@@ -124,6 +129,8 @@ impl TranslateSessionManager {
             translate_cfg,
             usage_store,
             history_store,
+            chatbox_tx,
+            sync_to_osc: false,
             providers,
             live: LiveState::default(),
             cascade: CascadeState::new(),
@@ -209,6 +216,8 @@ impl TranslateSessionManager {
         self.cascade.cancel();
         self.cancel_finishing();
         if self.subtitles.finish_pending() {
+            // Aborted partials promoted on session reset must not broadcast to VRChat Chatbox.
+            self.subtitles.mark_all_finals_osc_dispatched();
             self.publish_subtitles();
         }
     }
@@ -288,6 +297,31 @@ impl TranslateSessionManager {
         });
     }
 
+    /// Forward any newly finalized subtitle entries to the shared OSC Chatbox pool.
+    ///
+    /// Always marks finalized entries as processed even when `sync_to_osc` is `false` so enabling
+    /// sync later never replays historical subtitles.
+    fn dispatch_finalized_subtitles_to_osc(&mut self) {
+        let sync = self.sync_to_osc;
+        let tx = self.chatbox_tx.as_ref();
+        self.subtitles.for_each_undispatched_final(|entry| {
+            if !sync {
+                return;
+            }
+            let Some(chatbox_tx) = tx else {
+                return;
+            };
+            let text = if entry.single_line_original || entry.translated_text.trim().is_empty() {
+                entry.original_text.trim()
+            } else {
+                entry.translated_text.trim()
+            };
+            if !text.is_empty() {
+                let _ = chatbox_tx.send(ChatboxPoolMsg::TranslatePush(text.to_string()));
+            }
+        });
+    }
+
     /// Push the current subtitle snapshot to the HUD without side effects.
     fn emit_subtitles(&self) {
         let _ = self.ui_tx.send(TranslateUiUpdate::Subtitles {
@@ -296,9 +330,10 @@ impl TranslateSessionManager {
         });
     }
 
-    /// Persist any newly finalized subtitles and push the updated snapshot to the HUD.
+    /// Persist any newly finalized subtitles, optionally forward to OSC, and update the HUD.
     pub(super) fn publish_subtitles(&mut self) {
         self.record_finalized_subtitles();
+        self.dispatch_finalized_subtitles_to_osc();
         self.emit_subtitles();
     }
 
@@ -307,8 +342,10 @@ impl TranslateSessionManager {
             TranslateCommand::StartListening => self.start_listening(),
             TranslateCommand::StopListening => self.stop_listening(),
             TranslateCommand::Clear => {
-                // Finalize and record any non-empty pending utterances before clearing the HUD.
+                // Finalize and record any non-empty pending utterances before clearing the HUD,
+                // without broadcasting aborted partials to VRChat Chatbox.
                 self.subtitles.finish_pending();
+                self.subtitles.mark_all_finals_osc_dispatched();
                 self.record_finalized_subtitles();
                 self.subtitles.clear();
                 self.reset_capture_gate();
@@ -316,6 +353,13 @@ impl TranslateSessionManager {
                 if self.listening && !self.retry.is_fatal() {
                     self.emit_idle_status();
                 }
+            }
+            TranslateCommand::SetSyncToOsc(enabled) => {
+                self.sync_to_osc = enabled;
+                if let Some(chatbox_tx) = &self.chatbox_tx {
+                    let _ = chatbox_tx.send(ChatboxPoolMsg::SetTranslateSync(enabled));
+                }
+                info!(enabled, "Updated Translate OSC sync toggle");
             }
             TranslateCommand::UpdateModels {
                 translate,
@@ -645,6 +689,10 @@ impl TranslateSessionManager {
                     .subtitles
                     .finish_pending_with_prefix(&format!("live_{session_id}_"))
                 {
+                    if matches!(event, Event::Error(_)) {
+                        // Aborted partials promoted after a provider error must not broadcast to OSC.
+                        self.subtitles.mark_all_finals_osc_dispatched();
+                    }
                     self.publish_subtitles();
                 }
                 if let Event::Error(err) = event {

@@ -18,6 +18,9 @@ pub struct SubtitleEntry {
     /// Tracks whether this finalized entry has already been persisted to history so repeated
     /// updates never append duplicate lines.
     recorded: bool,
+    /// Tracks whether this finalized entry has already been evaluated for OSC bubble dispatch so
+    /// enabling sync never replays old subtitles and aborted partials never broadcast.
+    osc_dispatched: bool,
 }
 
 impl SubtitleEntry {
@@ -147,6 +150,27 @@ impl SubtitleBuffer {
         }
     }
 
+    /// Visit each finalized entry that has not yet been evaluated for OSC dispatch, marking it
+    /// dispatched regardless of whether sync is currently enabled.
+    pub(super) fn for_each_undispatched_final(&mut self, mut dispatch: impl FnMut(&SubtitleEntry)) {
+        for entry in &mut self.entries {
+            if entry.is_final && !entry.osc_dispatched {
+                entry.osc_dispatched = true;
+                dispatch(entry);
+            }
+        }
+    }
+
+    /// Mark all currently finalized entries as already processed for OSC dispatch so aborted
+    /// partials promoted during `Clear` or session resets are never sent to VRChat Chatbox.
+    pub(super) fn mark_all_finals_osc_dispatched(&mut self) {
+        for entry in &mut self.entries {
+            if entry.is_final {
+                entry.osc_dispatched = true;
+            }
+        }
+    }
+
     /// Remove a retracted hypothesis; return false if already finalized or scrolled out.
     pub(super) fn remove_pending(&mut self, utterance_id: &str) -> bool {
         let before = self.entries.len();
@@ -209,6 +233,7 @@ impl SubtitleBuffer {
                 is_final: ev.is_final,
                 single_line_original,
                 recorded: false,
+                osc_dispatched: false,
             });
             self.trim();
         }

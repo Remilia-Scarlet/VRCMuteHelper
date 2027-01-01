@@ -105,6 +105,7 @@ impl<'a> VrLoop<'a> {
             signals,
             speak_ctrl,
             translate_ctrl,
+            chatbox_pool: _,
             local_lifecycle,
             #[cfg(windows)]
             desktop_settings,

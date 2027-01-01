@@ -162,7 +162,6 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
     // The HUD can change preferences while the settings window is already open.
     {
         let mut cfg = config.borrow_mut();
-        cfg.translate_provider.show_original_text = false;
         cfg.translate_provider.enable_speaker_diarization = false;
         cfg.translate_provider.skip_chinese_translation = false;
         cfg.translate_provider.target_language = "ja".into();
@@ -190,7 +189,6 @@ fn model_save_preserves_live_hud_preferences_and_supports_third_party_crud() {
     assert_eq!(actions.borrow().len(), action_count_before_noop);
 
     let saved = config.borrow().clone();
-    assert!(!saved.translate_provider.show_original_text);
     assert!(saved.speak_provider.translate_ko);
     assert!(saved.speak_provider.send_translation_only);
     assert_eq!(
