@@ -169,6 +169,13 @@ const SCENES: &[SceneSpec] = &[
         description: "控制台 - Token 消耗详情弹窗",
     },
     SceneSpec {
+        name: "settings_usage_dialog_tip",
+        group: "settings",
+        default_w: 840,
+        default_h: 720,
+        description: "控制台 - Token 消耗详情弹窗（未计价模型悬停提示）",
+    },
+    SceneSpec {
         name: "settings_update_dialog",
         group: "settings",
         default_w: 840,
@@ -1048,34 +1055,52 @@ fn render_scene(name: &str, w: u32, h: u32) -> Vec<u8> {
                 .expect("render settings_history")
                 .to_vec()
         }
-        "settings_usage_dialog" => {
+        "settings_usage_dialog" | "settings_usage_dialog_tip" => {
             let mut host = build_populated_settings(w, h);
             host.ui.set_active_tab(0);
             host.ui.set_show_usage_details_dialog(true);
             host.ui.set_usage_details_scope(1);
             host.ui
-                .set_usage_detail_summary("共 2 个模型 · 15.2K tok · ¥0.499".into());
+                .set_usage_detail_summary("共 5 个模型 · 31.1K tok · ¥0.084".into());
+            let make_row = |model: &str,
+                            input_text: &str,
+                            output_text: &str,
+                            total_text: &str,
+                            cost_text: &str| {
+                ModelUsageRow {
+                    model: model.into(),
+                    price_text: vrc_core::format_model_price_rate(model).into(),
+                    price_tip_title: vrc_core::model_price_tooltip_title(model).into(),
+                    price_tip: vrc_core::model_price_tooltip(model).into(),
+                    input_text: input_text.into(),
+                    output_text: output_text.into(),
+                    total_text: total_text.into(),
+                    cost_text: cost_text.into(),
+                }
+            };
             let rows = Rc::new(VecModel::from(vec![
-                ModelUsageRow {
-                    model: "qwen-audio-3.1-asr-flash-streaming".into(),
-                    price_text: "¥6 / ¥4.5".into(),
-                    price_tip: "".into(),
-                    input_text: "10.5K".into(),
-                    output_text: "1.2K".into(),
-                    total_text: "11.7K".into(),
-                    cost_text: "¥0.068".into(),
-                },
-                ModelUsageRow {
-                    model: "deepseek-v4.1-flash".into(),
-                    price_text: "¥2 / ¥8".into(),
-                    price_tip: "22:00-08:00 闲时半价".into(),
-                    input_text: "2.1K".into(),
-                    output_text: "1.4K".into(),
-                    total_text: "3.5K".into(),
-                    cost_text: "¥0.015".into(),
-                },
+                make_row(
+                    "qwen-audio-3.1-asr-flash-streaming",
+                    "10.5K",
+                    "1.2K",
+                    "11.7K",
+                    "¥0.068",
+                ),
+                make_row("deepseek-v4.1-flash (闲时)", "2.1K", "438 tok", "2.5K", "¥0.0039"),
+                make_row("deepseek-v4.1-flash", "2.1K", "1.4K", "3.5K", "¥0.015"),
+                make_row("[DeepSeek官方] deepseek-flash", "8.0K", "889 tok", "8.9K", "--"),
+                make_row("[本地模型] qwen3-1.7b-q4", "3.0K", "0 tok", "3.0K", "--"),
             ]));
             host.ui.set_usage_detail_rows(rows.into());
+            if name == "settings_usage_dialog_tip" {
+                let sample = "[DeepSeek官方] deepseek-flash";
+                host.ui
+                    .set_hovered_price_tip_title(vrc_core::model_price_tooltip_title(sample).into());
+                host.ui
+                    .set_hovered_price_tip(vrc_core::model_price_tooltip(sample).into());
+                host.ui.set_hovered_price_tip_row(3);
+                host.ui.set_hovered_price_tip_y(280.0);
+            }
             host.surface
                 .render_if_needed()
                 .expect("render settings_usage_dialog")

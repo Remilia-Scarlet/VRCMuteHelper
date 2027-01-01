@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use vrc_core::{
     format_cny, format_model_price_rate, format_tokens_compact,
-    known_model_token_prices_per_million_cny, model_price_tooltip, UsageSnapshot, UsageStats,
+    known_model_token_prices_per_million_cny, model_price_tooltip, model_price_tooltip_title,
+    UsageSnapshot, UsageStats,
 };
 use vrc_render::{ComponentHandle, ModelRc, ModelUsageRow, SettingsWindow, VecModel};
 
@@ -37,6 +38,7 @@ fn populate_usage_details_ui(ui: &SettingsWindow, snap: &UsageSnapshot, scope: i
             };
             ModelUsageRow {
                 price_text: format_model_price_rate(&model).into(),
+                price_tip_title: model_price_tooltip_title(&model).into(),
                 price_tip: model_price_tooltip(&model).into(),
                 model: model.into(),
                 input_text: format_tokens_compact(entry.input_tokens).into(),

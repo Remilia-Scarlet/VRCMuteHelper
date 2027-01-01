@@ -19,6 +19,10 @@ fn is_third_party_model_key(model: &str) -> bool {
     model.trim().starts_with('[')
 }
 
+fn is_local_model_key(model: &str) -> bool {
+    model.trim().starts_with("[本地模型]")
+}
+
 fn billing_model_key(model: &str, now_utc: DateTime<Utc>) -> String {
     let key = normalize_model_key(model);
     let lower = key.to_lowercase();
@@ -211,19 +215,42 @@ pub fn format_model_price_rate(model: &str) -> String {
     }
 }
 
-/// Optional hover tooltip explaining time-of-use pricing (e.g. DeepSeek off-peak half-price)
-/// or external-provider billing note.
-pub fn model_price_tooltip(model: &str) -> &'static str {
+/// Return `(title, body)` for a model's hover pricing tooltip, or `("", "")` if none applies.
+fn model_price_tooltip_parts(model: &str) -> (&'static str, &'static str) {
     let trimmed = model.trim();
-    if is_third_party_model_key(trimmed) {
-        return "其他服务商 / 中转站模型不套用阿里百炼官方单价，此处仅统计 Token 用量，实际费用请以对应服务商账单为准。";
-    }
-    let lower = trimmed.to_lowercase();
-    if lower.contains("deepseek") {
-        "忙时：输入 ¥2 / 输出 ¥8（每百万 tok）\n闲时：输入 ¥1 / 输出 ¥4（每百万 tok）\n什么是闲时：每日 22:00 - 次日 08:00（北京时间），单价按忙时半价计费。系统已按北京时间自动区分忙时与闲时分别统计。"
+    if is_local_model_key(trimmed) {
+        (
+            "本地模型计费说明",
+            "本地离线模型在您的设备上运行，不产生云端 API 费用，此处仅统计 Token 用量。",
+        )
+    } else if is_third_party_model_key(trimmed) {
+        (
+            "未计价说明",
+            "其他服务商 / 中转站模型不套用阿里百炼官方单价，此处仅统计 Token 用量，实际费用请以对应服务商账单为准。",
+        )
+    } else if trimmed.to_lowercase().contains("deepseek") {
+        (
+            "DeepSeek 忙时 / 闲时计费说明",
+            "忙时：输入 ¥2 / 输出 ¥8（每百万 tok）\n闲时：输入 ¥1 / 输出 ¥4（每百万 tok）\n什么是闲时：每日 22:00 - 次日 08:00（北京时间），单价按忙时半价计费。系统已按北京时间自动区分忙时与闲时分别统计。",
+        )
     } else {
-        ""
+        ("", "")
     }
+}
+
+/// Optional hover tooltip heading matching [`model_price_tooltip`].
+///
+/// Returns an empty string when the model has no pricing tooltip note.
+pub fn model_price_tooltip_title(model: &str) -> &'static str {
+    model_price_tooltip_parts(model).0
+}
+
+/// Optional hover tooltip body explaining time-of-use pricing (e.g. DeepSeek off-peak half-price),
+/// local offline execution, or external-provider billing note.
+///
+/// Returns an empty string when the model has no pricing tooltip note.
+pub fn model_price_tooltip(model: &str) -> &'static str {
+    model_price_tooltip_parts(model).1
 }
 
 /// Format token counts compactly for UI badges (e.g. `420 tok`, `12.5K tok`, `1.24M tok`).
@@ -274,6 +301,8 @@ mod tests {
         );
         assert_eq!(format_model_price_rate("[中转站] gpt-4o-mini"), "未计价");
         assert!(model_price_tooltip("[中转站] gpt-4o-mini").contains("其他服务商"));
+        assert_eq!(model_price_tooltip_title("[中转站] gpt-4o-mini"), "未计价说明");
+        assert!(!model_price_tooltip_title("[中转站] gpt-4o-mini").contains("DeepSeek"));
         assert_eq!(format_tokens_compact(420), "420 tok");
         assert_eq!(format_tokens_compact(12_540), "12.5K tok");
         assert_eq!(format_tokens_compact(1_240_000), "1.24M tok");
@@ -281,5 +310,42 @@ mod tests {
         assert_eq!(format_cny(0.0006), "¥0.0006");
         assert_eq!(format_cny(0.134), "¥0.134");
         assert_eq!(format_cny(2.456), "¥2.46");
+    }
+
+    #[test]
+    fn price_tooltip_title_and_body_match_model_category() {
+        for ds_model in ["deepseek-v4.1-flash", "deepseek-v4.1-flash (闲时)"] {
+            assert_eq!(
+                model_price_tooltip_title(ds_model),
+                "DeepSeek 忙时 / 闲时计费说明"
+            );
+            let body = model_price_tooltip(ds_model);
+            assert!(body.contains("忙时") && body.contains("闲时"));
+        }
+
+        for third_party in ["[DeepSeek官方] deepseek-flash", "[中转站] gpt-4o-mini"] {
+            let title = model_price_tooltip_title(third_party);
+            let body = model_price_tooltip(third_party);
+            assert_eq!(title, "未计价说明");
+            assert!(!title.contains("DeepSeek"));
+            assert!(body.contains("其他服务商"));
+            assert!(!body.contains("忙时") && !body.contains("DeepSeek"));
+        }
+
+        let local = "[本地模型] qwen3-1.7b-q4";
+        let local_title = model_price_tooltip_title(local);
+        let local_body = model_price_tooltip(local);
+        assert_eq!(local_title, "本地模型计费说明");
+        assert!(!local_title.contains("DeepSeek"));
+        assert!(local_body.contains("本地离线模型"));
+
+        for plain in [
+            "qwen-mt-flash",
+            "qwen-audio-3.1-asr-flash-streaming",
+            "custom-unknown",
+        ] {
+            assert_eq!(model_price_tooltip_title(plain), "");
+            assert_eq!(model_price_tooltip(plain), "");
+        }
     }
 }

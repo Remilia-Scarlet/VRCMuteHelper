@@ -66,6 +66,7 @@ export component SettingsWindow inherits Window {
     in-out property <int> usage-details-scope: 1; // 0=session, 1=today, 2=month, 3=total
     in property <[ModelUsageRow]> usage-detail-rows: [];
     in property <string> usage-detail-summary: "共 0 个模型 · 0 tok · ¥0.000";
+    in-out property <string> hovered-price-tip-title: "";
     in-out property <string> hovered-price-tip: "";
     in-out property <int> hovered-price-tip-row: -1;
     in-out property <length> hovered-price-tip-y: 120px;
@@ -913,11 +914,13 @@ export component SettingsWindow inherits Window {
         usage-details-scope <=> root.usage-details-scope;
         usage-detail-rows: root.usage-detail-rows;
         usage-detail-summary: root.usage-detail-summary;
+        hovered-price-tip-title <=> root.hovered-price-tip-title;
         hovered-price-tip <=> root.hovered-price-tip;
         hovered-price-tip-row <=> root.hovered-price-tip-row;
         hovered-price-tip-y <=> root.hovered-price-tip-y;
         usage-details-scope-changed(scope) => { root.usage-details-scope-changed(scope); }
         close-requested => {
+            root.hovered-price-tip-title = "";
             root.hovered-price-tip = "";
             root.hovered-price-tip-row = -1;
             root.show-usage-details-dialog = false;
