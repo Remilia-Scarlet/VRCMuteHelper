@@ -6,6 +6,8 @@ use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tokio::time::Instant;
 use tracing::warn;
 
+use crate::debug_audio::DebugAudioRecorder;
+
 /// Four 16 ms mono frames at 16 kHz, also used for Live's trailing silence.
 pub(crate) const PCM_AGGREGATE_BYTES: usize = 2048;
 
@@ -25,6 +27,7 @@ pub(crate) struct ProviderAudioTx<I> {
     session_id: u64,
     last_pcm_warning: Option<Instant>,
     pcm: Vec<u8>,
+    debug_recorder: Option<DebugAudioRecorder>,
 }
 
 impl<I> ProviderAudioTx<I> {
@@ -36,6 +39,24 @@ impl<I> ProviderAudioTx<I> {
             session_id,
             last_pcm_warning: None,
             pcm: Vec::with_capacity(PCM_AGGREGATE_BYTES),
+            debug_recorder: DebugAudioRecorder::for_session(channel, session_id),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_debug_dir(
+        tx: Sender<I>,
+        channel: &'static str,
+        session_id: u64,
+        debug_dir: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            tx,
+            channel,
+            session_id,
+            last_pcm_warning: None,
+            pcm: Vec::with_capacity(PCM_AGGREGATE_BYTES),
+            debug_recorder: Some(DebugAudioRecorder::new(debug_dir, channel, session_id)),
         }
     }
 
@@ -59,9 +80,26 @@ impl<I> ProviderAudioTx<I> {
         let len = self.pcm.len();
         if len != 0 {
             let bytes = std::mem::take(&mut self.pcm);
-            self.try_send(wrap(bytes), InputKind::Pcm);
+            self.try_send_pcm(bytes, wrap, InputKind::Pcm);
         }
         len
+    }
+
+    /// Offer raw 16 kHz mono PCM16 bytes to the provider queue, mirroring accepted chunks to the
+    /// `--debug` WAV recorder when enabled.
+    pub(crate) fn try_send_pcm(
+        &mut self,
+        bytes: Vec<u8>,
+        wrap: fn(Vec<u8>) -> I,
+        kind: InputKind,
+    ) {
+        // Only clone when `--debug` audio dumping is active; normal runs pay zero allocation.
+        let debug_copy = self.debug_recorder.as_ref().map(|_| bytes.clone());
+        if self.try_send(wrap(bytes), kind) {
+            if let (Some(recorder), Some(pcm)) = (self.debug_recorder.as_mut(), debug_copy) {
+                recorder.write_pcm(&pcm);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -72,9 +110,18 @@ impl<I> ProviderAudioTx<I> {
 
     /// Warn at most once per five seconds for PCM (including silence), always for control
     /// events. A closed receiver is normal during teardown and does not indicate congestion.
-    pub(crate) fn try_send(&mut self, input: I, kind: InputKind) {
-        if !matches!(self.tx.try_send(input), Err(TrySendError::Full(_))) {
-            return;
+    ///
+    /// Returns `true` when the item was successfully enqueued.
+    pub(crate) fn try_send(&mut self, input: I, kind: InputKind) -> bool {
+        if matches!(kind, InputKind::Finish) {
+            if let Some(recorder) = self.debug_recorder.as_mut() {
+                recorder.finish();
+            }
+        }
+        match self.tx.try_send(input) {
+            Ok(()) => return true,
+            Err(TrySendError::Closed(_)) => return false,
+            Err(TrySendError::Full(_)) => {}
         }
         if matches!(kind, InputKind::Pcm | InputKind::TrailingSilence) {
             let now = Instant::now();
@@ -82,7 +129,7 @@ impl<I> ProviderAudioTx<I> {
                 .last_pcm_warning
                 .is_some_and(|last| now - last < Duration::from_secs(5))
             {
-                return;
+                return false;
             }
             self.last_pcm_warning = Some(now);
         }
@@ -93,6 +140,7 @@ impl<I> ProviderAudioTx<I> {
             capacity = self.tx.max_capacity(),
             "Provider audio queue full; input not enqueued"
         );
+        false
     }
 }
 
@@ -116,6 +164,38 @@ mod tests {
         assert_eq!(audio.flush_pcm(std::convert::identity), 0);
         assert_eq!(rx.try_recv().unwrap(), [0, 128]);
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn debug_recorder_saves_only_enqueued_pcm_and_finalizes_on_finish() {
+        let out_dir = std::env::temp_dir().join(format!(
+            "vrc-provider-audio-wavs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut audio = ProviderAudioTx::with_debug_dir(tx, "Speak", 3, out_dir.clone());
+
+        // First chunk fits in the capacity-1 queue and must be recorded.
+        audio.try_send_pcm(vec![1, 2, 3, 4], std::convert::identity, InputKind::Pcm);
+        // Second chunk overflows the full queue and must NOT be recorded.
+        audio.try_send_pcm(vec![9, 9, 9, 9], std::convert::identity, InputKind::Pcm);
+        // Drain one item, then flush a tail and finish.
+        assert_eq!(rx.try_recv().unwrap(), vec![1, 2, 3, 4]);
+        audio.push_pcm(&[0x0506i16], std::convert::identity);
+        assert_eq!(audio.flush_pcm(std::convert::identity), 2);
+        audio.try_send(Vec::new(), InputKind::Finish);
+
+        let wav_path = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = std::fs::read(wav_path).unwrap();
+        let _ = std::fs::remove_dir_all(&out_dir);
+        assert_eq!(bytes.len(), 44 + 6);
+        assert_eq!(&bytes[44..], &[1, 2, 3, 4, 0x06, 0x05]);
     }
 
     #[tokio::test(start_paused = true)]

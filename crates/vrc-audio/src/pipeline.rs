@@ -6,7 +6,9 @@ use std::sync::Arc;
 use vrc_core::AudioConfig;
 
 use crate::output::{AudioOutput, CaptureEvent};
-use crate::{frame_level_normalized, AudioError, AudioEvent, EarshotVad, MonoResampler, VadGate};
+use crate::{
+    frame_level_normalized, AudioError, AudioEvent, EarshotVad, MonoResampler, RawPcmTap, VadGate,
+};
 
 /// Three 16 ms frames per meter update (~20.8 Hz).
 const LEVEL_INTERVAL: u32 = 3;
@@ -23,6 +25,7 @@ pub(crate) struct CapturePipeline {
     sample_rate: u32,
     channels: u16,
     silence: Vec<f32>,
+    raw_tap: Option<RawPcmTap>,
 }
 
 impl CapturePipeline {
@@ -43,7 +46,13 @@ impl CapturePipeline {
             sample_rate,
             channels,
             silence: Vec::new(),
+            raw_tap: None,
         })
+    }
+
+    pub(crate) fn with_raw_tap(mut self, raw_tap: Option<RawPcmTap>) -> Self {
+        self.raw_tap = raw_tap;
+        self
     }
 
     #[cfg(test)]
@@ -64,6 +73,7 @@ impl CapturePipeline {
             sample_rate,
             channels,
             silence: Vec::new(),
+            raw_tap: None,
         })
     }
 
@@ -120,6 +130,10 @@ impl CapturePipeline {
                 output.emit(AudioEvent::InputLevel(self.peak));
                 self.level_frames = 0;
                 self.peak = 0.0;
+            }
+
+            if let Some(tap) = &self.raw_tap {
+                tap(&frame);
             }
 
             self.gate.process_frame(frame, &mut self.events);

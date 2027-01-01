@@ -9,6 +9,7 @@
 //! Key supporting subsystems:
 //! - [`desktop_overlay`] / [`hud_layout`] / [`hud_callbacks`]: Desktop layered overlay host, HUD sizing, and shared Slint callbacks.
 //! - [`speak_session`] / [`translate_session`]: Async Speak and Translate audio/AI pipelines.
+//! - [`debug_audio`]: `--debug` per-session recognition audio WAV dumper.
 //! - [`speak_editor`] / [`speak_input`] / [`vr_keyboard`] / [`vr_ime_bridge`]: Draft editing and VR IME.
 //! - [`settings_desktop`] / [`settings_actions`] / [`config_save`]: Shared Settings UI and debounced persistence.
 //! - [`updater`]: Background GitHub Releases update checker, downloader, and restart applier.
@@ -16,6 +17,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config_save;
+mod debug_audio;
 #[cfg(windows)]
 mod desktop_mode;
 #[cfg(windows)]
@@ -108,6 +110,13 @@ fn main() -> Result<()> {
     }
     if let Some(debug_log) = &log_paths.debug_log {
         info!(path = %debug_log.display(), "Debug file logging enabled");
+    }
+    if debug_mode {
+        let debug_audio_dir = debug_audio::enable_debug_audio(&log_dir);
+        info!(
+            path = %debug_audio_dir.display(),
+            "Debug audio capture enabled; audio sent to recognition models will be saved as WAV"
+        );
     }
 
     let config_path = config_path_result?;

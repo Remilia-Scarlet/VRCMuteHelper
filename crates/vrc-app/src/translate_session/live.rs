@@ -31,8 +31,9 @@ impl LiveState {
             sess.audio_tx.flush_pcm(TranslateAudioInput::PcmBytes);
             if diarization {
                 for _ in 0..TRAILING_SILENCE_CHUNKS {
-                    sess.audio_tx.try_send(
-                        TranslateAudioInput::PcmBytes(vec![0; PCM_AGGREGATE_BYTES]),
+                    sess.audio_tx.try_send_pcm(
+                        vec![0; PCM_AGGREGATE_BYTES],
+                        TranslateAudioInput::PcmBytes,
                         InputKind::TrailingSilence,
                     );
                 }

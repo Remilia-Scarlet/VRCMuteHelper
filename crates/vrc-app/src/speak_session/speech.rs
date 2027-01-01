@@ -195,6 +195,13 @@ impl SpeakSessionManager {
     }
 
     fn handle_transcript(&mut self, ev_session_id: u64, stt: vrc_speech::SttEvent) {
+        debug!(
+            session_id = ev_session_id,
+            sentence_id = %stt.sentence_id,
+            is_final = stt.is_final,
+            text = %stt.text,
+            "Speak STT transcript"
+        );
         if self.policy.manual_edit_active() {
             let is_final = stt.is_final;
             let trimmed = self.manual.speech(ev_session_id, stt);

@@ -2,7 +2,7 @@
 
 use tokio::sync::mpsc;
 use tracing::warn;
-use vrc_audio::{AudioEvent, MicCaptureHandle, start_tagged_mic_capture};
+use vrc_audio::{AudioEvent, MicCaptureHandle, start_tagged_mic_capture_with_tap};
 use vrc_core::AudioConfig;
 use vrc_speech::format_hud_error_detail;
 
@@ -68,6 +68,7 @@ impl MicCapture {
 
     pub(super) fn stop(&mut self) {
         self.state = State::Stopped;
+        crate::debug_audio::clear_speak_origin_ring();
     }
 
     pub(super) fn disconnect(&mut self) {
@@ -78,7 +79,8 @@ impl MicCapture {
     pub(super) fn open(&mut self) -> Option<String> {
         self.stop();
         let (tx, rx) = mpsc::channel(128);
-        match start_tagged_mic_capture(&self.config, tx) {
+        let raw_tap = crate::debug_audio::speak_raw_tap();
+        match start_tagged_mic_capture_with_tap(&self.config, tx, raw_tap) {
             Ok(handle) => {
                 self.generation = 0;
                 let name = handle.device_name().to_string();

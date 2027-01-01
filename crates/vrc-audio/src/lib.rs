@@ -23,9 +23,15 @@ pub use loopback::{
     find_process_id_by_name, list_output_devices, start_loopback_capture,
     start_tagged_loopback_capture, LoopbackCaptureHandle, LoopbackStatus,
 };
-pub use mic::{list_input_devices, start_mic_capture, start_tagged_mic_capture, MicCaptureHandle};
+pub use mic::{
+    list_input_devices, start_mic_capture, start_tagged_mic_capture,
+    start_tagged_mic_capture_with_tap, MicCaptureHandle,
+};
 pub use resampler::{frame_level_normalized, pcm16_rms, MonoResampler};
 pub use vad::{EarshotVad, VadEngine, VadGate};
+
+/// Optional pre-VAD 16 kHz mono PCM16 frame tap invoked on the capture worker thread.
+pub type RawPcmTap = std::sync::Arc<dyn Fn(&[i16]) + Send + Sync>;
 
 /// Standard target sample rate (`16 kHz`) required by downstream speech/translation providers.
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;

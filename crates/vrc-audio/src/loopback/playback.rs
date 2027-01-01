@@ -58,7 +58,7 @@ pub(super) fn capture(
         .default_output_config()
         .map_err(|e| AudioError::StreamBuild(e.to_string()))?;
     // On WASAPI cpal enables LOOPBACK for an input stream on an output device.
-    let mut input = cpal_input::open(device, supported, cfg, generation, tx)?;
+    let mut input = cpal_input::open(device, supported, cfg, generation, tx, None)?;
     info!(device = %device_name, "Playback loopback capture started");
     input
         .output

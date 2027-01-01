@@ -13,7 +13,7 @@ use vrc_core::AudioConfig;
 
 use crate::output::{AudioOutput, CaptureEvent};
 use crate::pipeline::CapturePipeline;
-use crate::{AudioError, AudioEvent};
+use crate::{AudioError, AudioEvent, RawPcmTap};
 
 const PACKET_CAPACITY: usize = 8;
 const TICK: Duration = Duration::from_millis(50);
@@ -174,6 +174,7 @@ pub(crate) fn open<T: CaptureEvent>(
     cfg: &AudioConfig,
     generation: Arc<AtomicUsize>,
     tx: mpsc::Sender<T>,
+    raw_tap: Option<RawPcmTap>,
 ) -> Result<Input<T>, AudioError> {
     let format = supported.sample_format();
     let config: StreamConfig = supported.into();
@@ -182,7 +183,8 @@ pub(crate) fn open<T: CaptureEvent>(
         config.channels,
         cfg,
         generation.clone(),
-    )?;
+    )?
+    .with_raw_tap(raw_tap);
     let (packet_tx, packets) = sync_channel(PACKET_CAPACITY);
     let overrun = Arc::new(AtomicBool::new(false));
     let writer = PacketWriter {

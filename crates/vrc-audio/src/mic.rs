@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use vrc_core::AudioConfig;
 
-use crate::{cpal_input, AudioError, AudioEvent};
+use crate::{cpal_input, AudioError, AudioEvent, RawPcmTap};
 
 /// Active microphone capture handle (`Send + Sync`).
 ///
@@ -92,7 +92,7 @@ pub fn start_mic_capture(
     audio_cfg: &AudioConfig,
     event_tx: mpsc::Sender<AudioEvent>,
 ) -> Result<MicCaptureHandle, AudioError> {
-    start_capture(audio_cfg, event_tx)
+    start_capture(audio_cfg, event_tx, None)
 }
 
 /// Like `start_mic_capture`, retaining the capture epoch through the async queue.
@@ -100,12 +100,23 @@ pub fn start_tagged_mic_capture(
     audio_cfg: &AudioConfig,
     event_tx: mpsc::Sender<(usize, AudioEvent)>,
 ) -> Result<MicCaptureHandle, AudioError> {
-    start_capture(audio_cfg, event_tx)
+    start_capture(audio_cfg, event_tx, None)
+}
+
+/// Like [`start_tagged_mic_capture`], with an optional pre-VAD raw 16 kHz mono PCM16 frame tap
+/// (used in `--debug` mode to record `_origin.wav` alongside `_vad.wav`).
+pub fn start_tagged_mic_capture_with_tap(
+    audio_cfg: &AudioConfig,
+    event_tx: mpsc::Sender<(usize, AudioEvent)>,
+    raw_tap: Option<RawPcmTap>,
+) -> Result<MicCaptureHandle, AudioError> {
+    start_capture(audio_cfg, event_tx, raw_tap)
 }
 
 fn start_capture<T: crate::output::CaptureEvent>(
     audio_cfg: &AudioConfig,
     event_tx: mpsc::Sender<T>,
+    raw_tap: Option<RawPcmTap>,
 ) -> Result<MicCaptureHandle, AudioError> {
     let audio_cfg = audio_cfg.clone();
     let generation = Arc::new(AtomicUsize::new(0));
@@ -122,10 +133,25 @@ fn start_capture<T: crate::output::CaptureEvent>(
                 let supported = device
                     .default_input_config()
                     .map_err(|e| AudioError::StreamBuild(e.to_string()))?;
+                let sample_rate = supported.sample_rate().0;
+                let channels = supported.channels();
+                let sample_format = supported.sample_format();
 
-                let input =
-                    cpal_input::open(device, supported, &audio_cfg, worker_generation, event_tx)?;
-                info!(device = %device_name, "Microphone capture started");
+                let input = cpal_input::open(
+                    device,
+                    supported,
+                    &audio_cfg,
+                    worker_generation,
+                    event_tx,
+                    raw_tap,
+                )?;
+                info!(
+                    device = %device_name,
+                    sample_rate,
+                    channels,
+                    ?sample_format,
+                    "Microphone capture started"
+                );
                 Ok((input, device_name))
             };
 
